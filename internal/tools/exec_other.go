@@ -2,7 +2,11 @@
 
 package tools
 
-import "os/exec"
+import (
+	"os"
+	"os/exec"
+	"runtime"
+)
 
 func setProcessGroup(*exec.Cmd) {}
 
@@ -16,3 +20,26 @@ func killProcessGroup(cmd *exec.Cmd) error {
 func owner(any) string { return "" }
 
 func isRoot() bool { return false }
+
+// signalGroup can only kill on this platform: every signal ends the process.
+func signalGroup(pid int, _ string) error {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	return p.Kill()
+}
+
+// processAlive reports whether pid exists.
+func processAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	// On Windows FindProcess opens a handle and fails for a dead process.
+	_ = p.Release()
+	return runtime.GOOS == "windows"
+}

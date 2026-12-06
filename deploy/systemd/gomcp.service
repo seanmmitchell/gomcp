@@ -9,6 +9,7 @@
 #   # set User= below, then:
 #   systemctl daemon-reload && systemctl enable --now gomcp
 #   journalctl -u gomcp -f        # one line per tool call
+#   gomcp audit                   # as User=: the audit log of tool calls
 #
 # The token file stays root-only: systemd hands the service a private copy
 # through LoadCredential (%d is the credentials directory).
@@ -17,6 +18,9 @@
 # the tools exist to run commands, use sudo and edit the whole system as
 # User=. Restrict who can reach the port instead (firewall, see below), or
 # set GOMCP_READ_ONLY=true.
+#
+# Background jobs belong to this unit's cgroup: stopping or restarting the
+# service ends the ones still running.
 
 [Unit]
 Description=gomcp MCP server
@@ -31,6 +35,10 @@ User=CHANGEME
 EnvironmentFile=/etc/gomcp/gomcp.env
 LoadCredential=token:/etc/gomcp/token
 Environment=GOMCP_TOKEN_FILE=%d/token
+# Optional PostgreSQL audit database (GOMCP_AUDIT_DB=postgres in gomcp.env),
+# its URL in a root-only file like the token:
+#LoadCredential=audit-dsn:/etc/gomcp/audit-dsn
+#Environment=GOMCP_AUDIT_DSN_FILE=%d/audit-dsn
 # Optional firewall, loaded as root before each start (deploy/nftables/gomcp.nft):
 #ExecStartPre=+/bin/sh -c "nft delete table inet gomcp 2>/dev/null; nft -f /etc/gomcp/gomcp.nft"
 ExecStart=/usr/local/bin/gomcp serve

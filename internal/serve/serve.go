@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/seanmmitchell/gomcp/internal/tools"
 )
 
 // HTTPOptions configures the HTTP transport.
@@ -55,7 +56,13 @@ func Handler(s *mcp.Server, o HTTPOptions) (http.Handler, error) {
 		&mcp.StreamableHTTPOptions{Stateless: true, Logger: o.Logger})
 
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", bearer(o.Token, o.Logger, mcpHandler))
+	// The client address reaches the audit log through a header that only
+	// the transport sets.
+	withRemote := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set(tools.RemoteHeader, r.RemoteAddr)
+		mcpHandler.ServeHTTP(w, r)
+	})
+	mux.Handle("/mcp", bearer(o.Token, o.Logger, withRemote))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("ok\n"))

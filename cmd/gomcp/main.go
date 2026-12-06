@@ -64,6 +64,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = cmdServe(ctx, rest, stderr)
 	case "tools":
 		err = cmdTools(rest, stdout, stderr)
+	case "audit":
+		err = cmdAudit(ctx, rest, stdout, stderr)
 	case "token":
 		err = cmdToken(stdout)
 	case "version":
@@ -93,6 +95,7 @@ func usage(w io.Writer) {
 Usage:
   gomcp [serve] [flags]   serve MCP on stdio (default) or HTTP (--http)
   gomcp tools [flags]     list the tools and whether the flags enable them
+  gomcp audit [flags]     search the audit log of tool calls
   gomcp token             print a random bearer token for --token-file
   gomcp version           print the version
 
@@ -108,6 +111,26 @@ type options struct {
 	readOnly, sudo                                          bool
 	maxOutput                                               int
 	defaultTimeout, maxTimeout                              time.Duration
+	state
+}
+
+// state are the flags for the data directory and the audit database,
+// shared by serve and audit.
+type state struct {
+	dataDir, tmuxSocket, jobBackend              string
+	auditDB, auditDSN, auditDSNFile, auditRetain string
+	auditOutput                                  int
+}
+
+// addStateFlags declares the data directory and audit database flags.
+func addStateFlags(fs *flag.FlagSet, s *state) {
+	str := func(p *string, flagName, env, def, help string) {
+		fs.StringVar(p, flagName, envOr(env, def), help+" ("+env+")")
+	}
+	str(&s.dataDir, "data-dir", "GOMCP_DATA_DIR", defaultDataDir(), "directory for background jobs and the SQLite audit database")
+	str(&s.auditDB, "audit-db", "GOMCP_AUDIT_DB", "sqlite", "audit database: sqlite, postgres or off")
+	str(&s.auditDSN, "audit-dsn", "GOMCP_AUDIT_DSN", "", "SQLite file (default <data-dir>/audit.db) or PostgreSQL URL; prefer --audit-dsn-file for passwords")
+	str(&s.auditDSNFile, "audit-dsn-file", "GOMCP_AUDIT_DSN_FILE", "", "file holding the audit DSN")
 }
 
 // flagSet declares the serve flags with defaults from the environment.
@@ -130,7 +153,12 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.shell, "shell", "GOMCP_SHELL", "", `command the bash tool runs commands with (default "bash -lc", else "sh -c")`)
 	str(&o.disable, "disable", "GOMCP_DISABLE", "", "comma-separated tools to turn off")
 	str(&o.logLevel, "log-level", "GOMCP_LOG_LEVEL", "info", "debug, info, warn or error (logs go to stderr)")
-	fs.BoolVar(&o.readOnly, "read-only", envBool("GOMCP_READ_ONLY"), "turn off bash, write_file and edit_file (GOMCP_READ_ONLY)")
+	str(&o.tmuxSocket, "tmux-socket", "GOMCP_TMUX_SOCKET", "gomcp", "tmux server name (tmux -L) background jobs run on")
+	str(&o.jobBackend, "job-backend", "GOMCP_JOB_BACKEND", "auto", "background jobs run in tmux (attachable, interactive), as plain processes (pipe), or auto: tmux when installed")
+	str(&o.auditRetain, "audit-retention", "GOMCP_AUDIT_RETENTION", "", "delete audit records older than this, e.g. 90d (default: keep all)")
+	fs.IntVar(&o.auditOutput, "audit-output", envInt("GOMCP_AUDIT_OUTPUT", 65536), "most bytes of each call's output to keep in the audit log; 0 keeps none (GOMCP_AUDIT_OUTPUT)")
+	addStateFlags(fs, &o.state)
+	fs.BoolVar(&o.readOnly, "read-only", envBool("GOMCP_READ_ONLY"), "turn off bash, the job tools, write_file and edit_file (GOMCP_READ_ONLY)")
 	fs.BoolVar(&o.sudo, "sudo", envBool("GOMCP_SUDO"), "run journalctl, systemctl and ss through sudo -n for a full view (GOMCP_SUDO)")
 	fs.IntVar(&o.maxOutput, "max-output", envInt("GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
 	fs.DurationVar(&o.defaultTimeout, "timeout", envDuration("GOMCP_TIMEOUT", 5*time.Minute), "default bash timeout (GOMCP_TIMEOUT)")
@@ -147,6 +175,9 @@ func (o *options) toolsConfig(log *slog.Logger) tools.Config {
 		ReadOnly:       o.readOnly,
 		Disabled:       splitList(o.disable),
 		Sudo:           o.sudo,
+		DataDir:        o.dataDir,
+		TmuxSocket:     o.tmuxSocket,
+		JobBackend:     o.jobBackend,
 		Logger:         log,
 	}
 }
@@ -183,6 +214,22 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 
 	cfg := o.toolsConfig(log)
+	cfg.Transport, cfg.Remote = "stdio", sshClient()
+	if o.http != "" {
+		cfg.Transport, cfg.Remote = "http", ""
+	}
+	store, err := openAudit(ctx, o.state, o.auditOutput)
+	if err != nil {
+		return err
+	}
+	if store != nil {
+		defer store.Close()
+		cfg.Audit = store
+		if err := startRetention(ctx, store, o.auditRetain, log); err != nil {
+			return err
+		}
+	}
+
 	instructions := o.instructions
 	if o.instructionsFile != "" {
 		b, err := os.ReadFile(o.instructionsFile)
@@ -216,7 +263,7 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	if o.http != "" {
 		transport = "http"
 	}
-	log.Info("starting", "version", version.Short(), "transport", transport, "tools", strings.Join(names, ","))
+	log.Info("starting", "version", version.Short(), "transport", transport, "audit", o.auditDB, "data", o.dataDir, "tools", strings.Join(names, ","))
 	if o.http == "" {
 		return serve.Stdio(ctx, srv)
 	}
@@ -240,6 +287,9 @@ func cmdTools(args []string, stdout, stderr io.Writer) error {
 		return errUsage
 	}
 	cfg := o.toolsConfig(nil)
+	if o.auditDB != "off" {
+		cfg.Audit = listOnlyAudit{} // audit_log is listed as enabled
+	}
 	if _, err := tools.Register(nil, cfg); err != nil {
 		return err
 	}

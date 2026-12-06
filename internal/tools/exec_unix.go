@@ -3,6 +3,7 @@
 package tools
 
 import (
+	"fmt"
 	"os/exec"
 	"os/user"
 	"syscall"
@@ -43,3 +44,33 @@ func owner(sys any) string {
 }
 
 func isRoot() bool { return syscall.Geteuid() == 0 }
+
+var signalNumbers = map[string]syscall.Signal{
+	"INT": syscall.SIGINT, "TERM": syscall.SIGTERM, "KILL": syscall.SIGKILL, "HUP": syscall.SIGHUP,
+	"QUIT": syscall.SIGQUIT, "USR1": syscall.SIGUSR1, "USR2": syscall.SIGUSR2,
+}
+
+// signalGroup sends sig (a name such as TERM) to the process group led by
+// pid, falling back to the process alone.
+func signalGroup(pid int, sig string) error {
+	s, ok := signalNumbers[sig]
+	if !ok {
+		return fmt.Errorf("unknown signal %s", sig)
+	}
+	if pid <= 0 {
+		return fmt.Errorf("no process id recorded")
+	}
+	if err := syscall.Kill(-pid, s); err != nil {
+		return syscall.Kill(pid, s)
+	}
+	return nil
+}
+
+// processAlive reports whether pid exists.
+func processAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || err == syscall.EPERM
+}
