@@ -1005,7 +1005,9 @@ func (m *jobManager) expire(ctx context.Context) []jobMeta {
 		}
 		return groupAlive(groups[j.ID])
 	}
-	running, end := stopped, time.Now().Add(m.grace)
+	// Wait m.grace for TERM, then send KILL and wait a little longer, so
+	// the jobs have ended (and a pipe job's exit is recorded) on return.
+	running, end, killed := stopped, time.Now().Add(m.grace), false
 	for ctx.Err() == nil {
 		var still []jobMeta
 		for _, j := range running {
@@ -1017,12 +1019,15 @@ func (m *jobManager) expire(ctx context.Context) []jobMeta {
 			break
 		}
 		if !time.Now().Before(end) {
+			if killed {
+				break
+			}
 			for _, j := range running {
 				_ = signalGroup(groups[j.ID], "KILL")
 			}
-			break
+			killed, end = true, time.Now().Add(3*time.Second)
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
 	return stopped
 }
