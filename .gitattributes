@@ -1,0 +1,3 @@
+# Keep LF everywhere: install.sh and the unit files run on Linux, and gofmt expects LF.
+* text=auto eol=lf
+*.exe binary
