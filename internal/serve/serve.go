@@ -149,7 +149,13 @@ func hosts(allowed []string, log *slog.Logger, next http.Handler) http.Handler {
 	}
 	norm := make([]string, 0, len(allowed))
 	for _, h := range allowed {
-		norm = append(norm, strings.ToLower(strings.Trim(strings.TrimSpace(h), "[]")))
+		// The port is ignored, in the entries as in the requests: an entry
+		// may be written host:port or [v6]:port, like the listen address.
+		h = strings.TrimSpace(h)
+		if host, _, err := net.SplitHostPort(h); err == nil {
+			h = host
+		}
+		norm = append(norm, strings.ToLower(strings.Trim(h, "[]")))
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host

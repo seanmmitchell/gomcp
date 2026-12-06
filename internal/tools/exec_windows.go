@@ -3,6 +3,7 @@
 package tools
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"strconv"
@@ -88,4 +89,11 @@ func processStartID(pid int) (string, bool) {
 		return "", false
 	}
 	return strconv.FormatInt(created.Nanoseconds(), 10), true
+}
+
+// connRefused reports whether a dial failed because nothing listens there
+// (WSAECONNREFUSED; syscall.ECONNREFUSED is a different, invented number on
+// Windows).
+func connRefused(err error) bool {
+	return errors.Is(err, syscall.Errno(10061)) || errors.Is(err, syscall.ECONNREFUSED)
 }

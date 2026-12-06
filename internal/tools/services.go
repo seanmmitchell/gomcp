@@ -110,13 +110,11 @@ func (r *registry) serviceStatus(ctx context.Context, in serviceIn) (string, err
 	if err != nil {
 		return "", err
 	}
-	kv := map[string]string{}
-	for _, l := range strings.Split(props, "\n") {
-		if k, v, ok := strings.Cut(l, "="); ok {
-			kv[k] = v
-		}
-	}
-	if kv["LoadState"] == "not-found" {
+	// A glob (ssh*) shows every loaded unit it matches, one block of
+	// properties each, separated by a blank line; none is printed when
+	// nothing matches.
+	units := parseShowBlocks(props)
+	if len(units) == 0 || len(units) == 1 && units[0]["LoadState"] == "not-found" {
 		return "", fmt.Errorf("unit %s not found (list services with an empty name)", in.Name)
 	}
 	var b strings.Builder
@@ -125,18 +123,23 @@ func (r *registry) serviceStatus(ctx context.Context, in serviceIn) (string, err
 			fmt.Fprintf(&b, "%-10s %s\n", k+":", v)
 		}
 	}
-	field("unit", kv["Id"]+" - "+kv["Description"])
-	field("state", kv["ActiveState"]+" ("+kv["SubState"]+")")
-	field("enabled", kv["UnitFileState"])
-	if kv["MainPID"] != "0" {
-		field("main pid", kv["MainPID"])
+	for i, kv := range units {
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		field("unit", kv["Id"]+" - "+kv["Description"])
+		field("state", kv["ActiveState"]+" ("+kv["SubState"]+")")
+		field("enabled", kv["UnitFileState"])
+		if kv["MainPID"] != "0" {
+			field("main pid", kv["MainPID"])
+		}
+		field("since", kv["ActiveEnterTimestamp"])
+		field("restarts", kv["NRestarts"])
+		if n, err := strconv.ParseInt(kv["MemoryCurrent"], 10, 64); err == nil {
+			field("memory", humanSize(n)+"B")
+		}
+		field("file", kv["FragmentPath"])
 	}
-	field("since", kv["ActiveEnterTimestamp"])
-	field("restarts", kv["NRestarts"])
-	if n, err := strconv.ParseInt(kv["MemoryCurrent"], 10, 64); err == nil {
-		field("memory", humanSize(n)+"B")
-	}
-	field("file", kv["FragmentPath"])
 
 	lines := in.Lines
 	if lines <= 0 {
@@ -149,6 +152,26 @@ func (r *registry) serviceStatus(ctx context.Context, in serviceIn) (string, err
 		b.WriteString(strings.TrimRight(res.Output, "\n"))
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+// parseShowBlocks splits `systemctl show` output into one map of
+// properties per unit.
+func parseShowBlocks(out string) []map[string]string {
+	var units []map[string]string
+	var kv map[string]string
+	for _, l := range strings.Split(out, "\n") {
+		k, v, ok := strings.Cut(strings.TrimRight(l, "\r"), "=")
+		if !ok {
+			kv = nil // a blank line ends a unit's block
+			continue
+		}
+		if kv == nil {
+			kv = map[string]string{}
+			units = append(units, kv)
+		}
+		kv[k] = v
+	}
+	return units
 }
 
 func (r *registry) journal(ctx context.Context, in journalIn) (string, error) {

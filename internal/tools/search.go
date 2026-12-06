@@ -63,6 +63,14 @@ func (r *registry) addSearch() {
 func walk(ctx context.Context, root string, maxDepth int, fn func(path string, d fs.DirEntry, depth int) error) (denied int, err error) {
 	sep := string(filepath.Separator)
 	base := strings.Count(strings.TrimRight(filepath.Clean(root), sep), sep)
+	// WalkDir does not follow a root that is a symlink (/bin on merged-/usr
+	// systems, /etc and /tmp on macOS). With a trailing separator the link
+	// is resolved, and the paths still start with root as given.
+	if fi, err := os.Lstat(root); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+		if st, err := os.Stat(root); err == nil && st.IsDir() && !strings.HasSuffix(root, sep) {
+			root += sep
+		}
+	}
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -245,9 +253,13 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 		return "", pathErr(err)
 	}
 	var denied int
-	if !st.IsDir() {
+	switch {
+	case !st.IsDir() && !st.Mode().IsRegular():
+		// Opening a named pipe would block until a writer comes.
+		return "", fmt.Errorf("%s is a %s, not a regular file", root, fileType(st.Mode()))
+	case !st.IsDir():
 		err = searchFile(root)
-	} else {
+	default:
 		denied, err = walk(ctx, root, 0, func(path string, d fs.DirEntry, _ int) error {
 			if !d.Type().IsRegular() {
 				return nil
