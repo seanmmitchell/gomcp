@@ -250,6 +250,9 @@ func waitURL(in waitIn) (waitCheck, string, error) {
 		}
 		res, err := client.Do(req)
 		if err != nil {
+			if ctx.Err() != nil {
+				return false, "", nil // cut off by the wait's end: keep what was last seen
+			}
 			return false, "request: " + err.Error(), nil
 		}
 		defer res.Body.Close()
