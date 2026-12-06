@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -60,10 +61,7 @@ func (r *registry) waitFor(ctx context.Context, in waitIn) (string, error) {
 	if set != 1 {
 		return "", errors.New("give exactly one of service, port, url, file, journal or job")
 	}
-	timeout := 60 * time.Second
-	if in.Timeout > 0 {
-		timeout = min(time.Duration(in.Timeout)*time.Second, r.cfg.MaxTimeout)
-	}
+	timeout := timeoutFor(in.Timeout, 60*time.Second, r.cfg.MaxTimeout)
 	pattern, err := compileOptional(in.Pattern, "pattern")
 	if err != nil {
 		return "", err
@@ -149,7 +147,7 @@ func (r *registry) waitService(in waitIn) (waitCheck, string, error) {
 	}
 	return func(ctx context.Context) (bool, string, error) {
 		res, err := run(ctx, runOpts{Timeout: 10 * time.Second}, "systemctl", "show", "--no-pager", "-p", "ActiveState,SubState,LoadState", "--", in.Service)
-		if err != nil {
+		if done, err := helperFailed(ctx, res, err, "systemctl"); done {
 			return false, "", err
 		}
 		kv := map[string]string{}
@@ -170,13 +168,34 @@ func (r *registry) waitService(in waitIn) (waitCheck, string, error) {
 	}, fmt.Sprintf("service %s %s", in.Service, want), nil
 }
 
+// helperFailed sorts out a failed systemctl or journalctl check. A helper
+// that cannot run or exits non-zero is an error: it will not work on the
+// next try either (no systemd, sudo needs a password), and its message
+// says why. A timeout is not: the check is simply repeated, unless the
+// wait itself is over. done reports that the check must stop here.
+func helperFailed(ctx context.Context, res result, err error, name string) (done bool, _ error) {
+	switch {
+	case err != nil:
+		return true, err
+	case res.TimedOut:
+		return true, nil // seen nothing; ctx decides whether to go on
+	case res.ExitCode != 0:
+		return true, fmt.Errorf("%s exited with status %d: %s", name, res.ExitCode, clip(strings.TrimSpace(res.Output), 2000))
+	}
+	return ctx.Err() != nil, nil
+}
+
 func waitPort(in waitIn) (waitCheck, string, error) {
 	addr := in.Port
 	if _, err := strconv.Atoi(addr); err == nil {
 		addr = net.JoinHostPort("127.0.0.1", addr)
 	}
-	if _, _, err := net.SplitHostPort(addr); err != nil {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
 		return nil, "", fmt.Errorf("port %q: give a port number or host:port", in.Port)
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return nil, "", fmt.Errorf("port %q: the port must be a number from 1 to 65535", in.Port)
 	}
 	what := "port " + addr + " open"
 	if in.Closed {
@@ -186,7 +205,13 @@ func waitPort(in waitIn) (waitCheck, string, error) {
 		d := net.Dialer{Timeout: 2 * time.Second}
 		c, err := d.DialContext(ctx, "tcp", addr)
 		if err != nil {
-			return in.Closed, "connect: " + err.Error(), nil
+			if ctx.Err() != nil {
+				return false, "", nil
+			}
+			// Only a refused connection shows the port is closed. A DNS
+			// failure, an unreachable host or a dial timeout says nothing
+			// about the port: keep waiting, and report it if time runs out.
+			return in.Closed && connRefused(err), "connect: " + err.Error(), nil
 		}
 		c.Close()
 		return !in.Closed, "connected to " + addr, nil
@@ -198,8 +223,18 @@ func waitURL(in waitIn) (waitCheck, string, error) {
 		return nil, "", fmt.Errorf("url must start with http:// or https://")
 	}
 	client := &http.Client{Timeout: 10 * time.Second}
+	if in.Status >= 300 && in.Status < 400 {
+		// A redirect status can only be seen if it is not followed.
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
 	if in.Insecure {
-		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // asked for
+		// A transport of its own, like the default one (proxy from the
+		// environment) but without keep-alive: this wait is its only user,
+		// so no idle connection may outlive the call.
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // asked for
+		t.DisableKeepAlives = true
+		client.Transport = t
 	}
 	what := in.URL + " returning 2xx"
 	if in.Status != 0 {
@@ -215,6 +250,9 @@ func waitURL(in waitIn) (waitCheck, string, error) {
 		}
 		res, err := client.Do(req)
 		if err != nil {
+			if ctx.Err() != nil {
+				return false, "", nil // cut off by the wait's end: keep what was last seen
+			}
 			return false, "request: " + err.Error(), nil
 		}
 		defer res.Body.Close()
@@ -241,33 +279,123 @@ func waitFile(in waitIn, pattern *regexp.Regexp) (waitCheck, string, error) {
 			return true, fmt.Sprintf("%s exists (%s)", path, humanSize(st.Size())), nil
 		}, path + " to exist", nil
 	}
-	// Only lines written after the wait starts count, unless Existing.
-	var offset int64
-	if st, err := os.Stat(path); err == nil && !in.Existing {
-		offset = st.Size()
+	if st, err := os.Stat(path); err == nil && !st.Mode().IsRegular() {
+		// Opening a named pipe blocks until a writer comes, past any timeout.
+		return nil, "", fmt.Errorf("%s is a %s, not a regular file", path, fileType(st.Mode()))
 	}
-	return func(context.Context) (bool, string, error) {
-		data, size, _, err := readFrom(path, offset, 8<<20)
-		if err != nil {
+	t := &fileTail{path: path, pattern: pattern}
+	// Only lines written after the wait starts count, unless Existing.
+	if st, err := os.Stat(path); err == nil && !in.Existing {
+		t.offset = st.Size()
+		t.id = st
+		t.mark = t.markAt(t.offset)
+	}
+	return t.check, fmt.Sprintf("a line matching %q in %s", in.Pattern, path), nil
+}
+
+// fileTail follows a growing file for waitFile, line by line.
+type fileTail struct {
+	path    string
+	pattern *regexp.Regexp
+	offset  int64       // the next byte to read, at the start of a line unless midLine
+	midLine bool        // offset is inside a line whose start was skipped
+	id      os.FileInfo // the file offset belongs to, to notice rotation
+	mark    []byte      // the bytes just before offset, to notice a rewrite
+	partial string      // the unterminated last line seen by the previous check
+	partAt  int64       // where partial starts
+}
+
+// tailRead is how much of new output one check reads; with more, the
+// oldest part is skipped.
+const tailRead = 8 << 20
+
+// markAt returns the (up to) 64 bytes before off.
+func (t *fileTail) markAt(off int64) []byte {
+	n := min(off, 64)
+	if n == 0 {
+		return nil
+	}
+	f, err := os.Open(t.path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	b := make([]byte, n)
+	if k, err := f.ReadAt(b, off-n); err != nil || int64(k) != n {
+		return nil
+	}
+	return b
+}
+
+// restart starts over at the beginning of a new or rewritten file.
+func (t *fileTail) restart(st os.FileInfo) {
+	t.offset, t.midLine, t.id, t.mark, t.partial, t.partAt = 0, false, st, nil, "", 0
+}
+
+func (t *fileTail) check(context.Context) (bool, string, error) {
+	st, err := os.Stat(t.path)
+	if err != nil {
+		return false, "", nil
+	}
+	if !st.Mode().IsRegular() {
+		return false, "", fmt.Errorf("%s is now a %s, not a regular file", t.path, fileType(st.Mode()))
+	}
+	switch {
+	case t.id != nil && !os.SameFile(t.id, st): // rotated: a new file
+		t.restart(st)
+		return false, t.path + " was replaced; reading the new file", nil
+	case st.Size() < t.offset: // truncated
+		t.restart(st)
+		return false, t.path + " was truncated", nil
+	case t.mark != nil && !bytes.Equal(t.markAt(t.offset), t.mark):
+		// Truncated and written again past the old offset before this check.
+		t.restart(st)
+		return false, t.path + " was rewritten", nil
+	}
+	t.id = st
+
+	data, _, skipped, err := readFrom(t.path, t.offset, tailRead)
+	if err != nil {
+		return false, "", nil
+	}
+	base := t.offset + skipped
+	if skipped > 0 {
+		t.midLine = true // the data starts inside a line
+	}
+	if t.midLine {
+		// Drop the rest of a line whose start was not read: matching a
+		// fragment could match a pattern the whole line does not.
+		i := bytes.IndexByte(data, '\n')
+		if i < 0 {
+			t.offset, t.partial = base+int64(len(data)), ""
+			t.mark = t.markAt(t.offset)
 			return false, "", nil
 		}
-		if size < offset { // truncated or rotated: start over
-			offset = 0
-			return false, path + " was truncated", nil
-		}
-		// Only complete lines; a partial last line is read again next time.
-		end := strings.LastIndexByte(string(data), '\n')
-		if end < 0 {
-			return false, "", nil
-		}
+		data, base, t.midLine = data[i+1:], base+int64(i)+1, false
+	}
+
+	// Complete lines are matched once; the offset then moves past them.
+	end := bytes.LastIndexByte(data, '\n')
+	if end >= 0 {
 		for _, l := range strings.Split(string(data[:end]), "\n") {
-			if pattern.MatchString(l) {
-				return true, "matched: " + clipLine(strings.TrimRight(l, "\r"), 300), nil
+			if l = strings.TrimSuffix(l, "\r"); t.pattern.MatchString(l) {
+				return true, "matched: " + clipLine(l, 300), nil
 			}
 		}
-		offset += int64(end) + 1
-		return false, "", nil
-	}, fmt.Sprintf("a line matching %q in %s", in.Pattern, path), nil
+	}
+	t.offset = base + int64(end) + 1
+	t.mark = t.markAt(t.offset)
+
+	// An unterminated last line may still grow, so it is read again next
+	// time. It is matched once it has stayed the same for a whole interval
+	// (a file whose last line has no newline, printf "ready").
+	last := strings.TrimSuffix(string(data[end+1:]), "\r")
+	stable := last != "" && last == t.partial && t.offset == t.partAt
+	t.partial, t.partAt = last, t.offset
+	if stable && t.pattern.MatchString(last) {
+		return true, "matched: " + clipLine(last, 300), nil
+	}
+	return false, "", nil
 }
 
 func (r *registry) waitJournal(in waitIn, pattern *regexp.Regexp) (waitCheck, string, error) {
@@ -283,14 +411,16 @@ func (r *registry) waitJournal(in waitIn, pattern *regexp.Regexp) (waitCheck, st
 	since := time.Now().Add(-time.Second)
 	cursor := ""
 	return func(ctx context.Context) (bool, string, error) {
-		args := []string{"--no-pager", "-o", "short-iso", "--show-cursor", "--unit=" + in.Journal}
+		// -o cat prints the message alone, so the pattern sees what the
+		// unit logged (^ anchors at its start), not a timestamp and host.
+		args := []string{"--no-pager", "-o", "cat", "--show-cursor", "--unit=" + in.Journal}
 		if cursor != "" {
 			args = append(args, "--after-cursor="+cursor)
 		} else {
 			args = append(args, fmt.Sprintf("--since=@%d", since.Unix()))
 		}
 		res, err := run(ctx, runOpts{Timeout: 15 * time.Second, Max: 4 << 20, Sudo: r.sudo()}, "journalctl", args...)
-		if err != nil {
+		if done, err := helperFailed(ctx, res, err, "journalctl"); done {
 			return false, "", err
 		}
 		for _, l := range strings.Split(res.Output, "\n") {
@@ -298,7 +428,7 @@ func (r *registry) waitJournal(in waitIn, pattern *regexp.Regexp) (waitCheck, st
 				cursor = strings.TrimSpace(c)
 				continue
 			}
-			if l != "" && pattern.MatchString(l) {
+			if l != "" && pattern.MatchString(strings.TrimSuffix(l, "\r")) {
 				return true, "matched: " + clipLine(l, 300), nil
 			}
 		}

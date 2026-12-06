@@ -19,6 +19,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -98,26 +99,66 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 	default:
 		return nil, fmt.Errorf("unknown audit database %q (use %s)", o.Driver, strings.Join(Drivers, " or "))
 	}
+	// Several gomcp processes may open a new SQLite file at once (the
+	// service and an SSH session): switching it to WAL and the first
+	// migration race, and the losers see "database is locked" or a table
+	// the winner just created. Trying again finds the file ready.
+	// (PostgreSQL migrations take an advisory lock instead, see migrate.)
+	var (
+		db  *gorm.DB
+		err error
+	)
+	for attempt, delay := 1, 100*time.Millisecond; ; attempt, delay = attempt+1, delay*2 {
+		db, err = connect(ctx, dialector, dialect, o.Driver)
+		if err == nil || o.Driver != "sqlite" || attempt == 6 || !sqliteContended(err) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(delay):
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &Store{db: db, driver: o.Driver, maxOutput: o.MaxOutput, maxArgs: o.MaxArgs}, nil
+}
+
+// connect opens the database and migrates it.
+func connect(ctx context.Context, dialector gorm.Dialector, dialect goose.Dialect, driver string) (*gorm.DB, error) {
 	db, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Discard, SkipDefaultTransaction: true})
 	if err != nil {
-		return nil, fmt.Errorf("opening the %s audit database: %w", o.Driver, err)
+		return nil, fmt.Errorf("opening the %s audit database: %w", driver, err)
 	}
 	sqlDB, err := db.DB()
 	if err != nil {
 		return nil, err
 	}
-	if o.Driver == "sqlite" {
+	if driver == "sqlite" {
 		sqlDB.SetMaxOpenConns(1) // one writer; avoids SQLITE_BUSY between our own connections
 	}
 	if err := sqlDB.PingContext(ctx); err != nil {
 		sqlDB.Close()
-		return nil, fmt.Errorf("connecting to the %s audit database: %w", o.Driver, err)
+		return nil, fmt.Errorf("connecting to the %s audit database: %w", driver, err)
 	}
-	if err := migrate(ctx, dialect, o.Driver, sqlDB); err != nil {
+	if err := migrate(ctx, dialect, driver, sqlDB); err != nil {
 		sqlDB.Close()
 		return nil, err
 	}
-	return &Store{db: db, driver: o.Driver, maxOutput: o.MaxOutput, maxArgs: o.MaxArgs}, nil
+	return db, nil
+}
+
+// sqliteContended reports whether err comes from another process setting
+// up the same SQLite file at the same time.
+func sqliteContended(err error) bool {
+	msg := strings.ToLower(err.Error())
+	for _, s := range []string{"database is locked", "sqlite_busy", "already exists", "unique constraint"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // prepareSQLiteFile creates the database file and its directory private
@@ -139,7 +180,17 @@ func migrate(ctx context.Context, dialect goose.Dialect, driver string, db *sql.
 	if err != nil {
 		return err
 	}
-	p, err := goose.NewProvider(dialect, db, dir)
+	var opts []goose.ProviderOption
+	if driver == "postgres" {
+		// Many hosts may start against a new database at once: a session
+		// advisory lock lets one migrate while the others wait.
+		locker, err := lock.NewPostgresSessionLocker()
+		if err != nil {
+			return fmt.Errorf("audit migrations: %w", err)
+		}
+		opts = append(opts, goose.WithSessionLocker(locker))
+	}
+	p, err := goose.NewProvider(dialect, db, dir, opts...)
 	if err != nil {
 		return fmt.Errorf("audit migrations: %w", err)
 	}

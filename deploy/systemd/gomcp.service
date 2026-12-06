@@ -11,8 +11,11 @@
 #   journalctl -u gomcp -f        # one line per tool call
 #   gomcp audit                   # as User=: the audit log of tool calls
 #
-# The token file stays root-only: systemd hands the service a private copy
-# through LoadCredential (%d is the credentials directory).
+# The token file stays root-only: systemd (247 or later) hands the service
+# a private copy through LoadCredential, and gomcp reads it from
+# $CREDENTIALS_DIRECTORY when no token is configured. With an older systemd
+# install.sh replaces the LoadCredential line with GOMCP_TOKEN_FILE and makes
+# the token readable by User='s group.
 #
 # There is deliberately no sandboxing (NoNewPrivileges, ProtectSystem, ...):
 # the tools exist to run commands, use sudo and edit the whole system as
@@ -34,12 +37,17 @@ Type=simple
 User=CHANGEME
 EnvironmentFile=/etc/gomcp/gomcp.env
 LoadCredential=token:/etc/gomcp/token
-Environment=GOMCP_TOKEN_FILE=%d/token
 # Optional PostgreSQL audit database (GOMCP_AUDIT_DB=postgres in gomcp.env),
-# its URL in a root-only file like the token:
+# its URL in a root-only file like the token (read as the audit-dsn
+# credential):
 #LoadCredential=audit-dsn:/etc/gomcp/audit-dsn
-#Environment=GOMCP_AUDIT_DSN_FILE=%d/audit-dsn
-# Optional firewall, loaded as root before each start (deploy/nftables/gomcp.nft):
+# /var/lib/gomcp, owned by User=, for GOMCP_DATA_DIR=/var/lib/gomcp.
+StateDirectory=gomcp
+StateDirectoryMode=0700
+# Optional firewall, loaded as root before each start (deploy/nftables/gomcp.nft).
+# A firewall reload that flushes the ruleset removes it too: install.sh adds
+# a drop-in to nftables.service (deploy/systemd/nftables-gomcp.conf) that
+# loads it again.
 #ExecStartPre=+/bin/sh -c "nft delete table inet gomcp 2>/dev/null; nft -f /etc/gomcp/gomcp.nft"
 ExecStart=/usr/local/bin/gomcp serve
 Restart=on-failure

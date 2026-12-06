@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -139,6 +140,39 @@ type jobManager struct {
 type pipeJob struct {
 	cmd   *exec.Cmd
 	stdin io.WriteCloser
+	busy  atomic.Bool // a write to stdin is still waiting for the job to read
+}
+
+// pipeInputWait is how long job_input waits for a pipe job to take its
+// input before it returns.
+var pipeInputWait = 5 * time.Second
+
+// write sends s to the job's stdin without hanging the call: a job that
+// does not read its input (a server) blocks the write once the pipe buffer
+// is full, and a write cannot be interrupted on every platform. The write
+// goes on in the background; the call returns after pipeInputWait or when
+// ctx ends, and later input is refused until the job has read it.
+func (p *pipeJob) write(ctx context.Context, s string) error {
+	if !p.busy.CompareAndSwap(false, true) {
+		return errors.New("the job has not read its earlier input yet (its stdin is full); try again later")
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(p.stdin, s)
+		p.busy.Store(false)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("writing to the job: %w", err)
+		}
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("the job is not reading its input; it gets the rest when it reads (%w)", ctx.Err())
+	case <-time.After(pipeInputWait):
+		return fmt.Errorf("the job did not read its input within %s (its stdin is full); it gets the rest when it reads", pipeInputWait)
+	}
 }
 
 func newJobManager(dir, socket, backend string, shell []string) *jobManager {
@@ -547,6 +581,9 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	)
 	for {
 		st = m.state(ctx, j) // before reading, so the final output is included
+		if !st.Running && j.Backend == "tmux" {
+			m.settleLog(ctx, j)
+		}
 		var err error
 		data, size, skipped, err = readFrom(logPath, start, int64(o.Max)*4)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -588,10 +625,37 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	return header + "\n" + clip(strings.TrimRight(text, "\n"), o.Max), nil
 }
 
+// settleLog waits until a finished tmux job's last output is in its log.
+// The wrapper writes the exit file as soon as the command exits, but the
+// output it printed last still travels from the pane through the tmux
+// server to the pipe-pane process that appends it to the log. Once both
+// files have been quiet for a moment, it has arrived. A job that ended a
+// while ago costs nothing.
+func (m *jobManager) settleLog(ctx context.Context, j jobMeta) {
+	const quiet = 300 * time.Millisecond
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		settled := true
+		for _, ext := range []string{".exit", ".log"} {
+			if st, err := os.Stat(m.path(j.ID, ext)); err == nil && time.Since(st.ModTime()) < quiet {
+				settled = false
+			}
+		}
+		if settled {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // readFrom reads path from offset to its end, keeping at most the last
 // limit bytes. It returns the data, the file size and how many bytes it
 // skipped.
 func readFrom(path string, offset, limit int64) ([]byte, int64, int64, error) {
+	// Opening a named pipe would block until a writer comes.
+	if st, err := os.Stat(path); err == nil && !st.Mode().IsRegular() {
+		return nil, 0, 0, fmt.Errorf("%s is a %s, not a regular file", path, fileType(st.Mode()))
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, 0, 0, err
@@ -667,8 +731,8 @@ func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bo
 		if enter {
 			text += "\n"
 		}
-		if _, err := io.WriteString(p.stdin, text); err != nil {
-			return fmt.Errorf("writing to the job: %w", err)
+		if err := p.write(ctx, text); err != nil {
+			return err
 		}
 	}
 	for _, k := range keys {
@@ -680,7 +744,7 @@ func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bo
 		case "C-d":
 			p.stdin.Close()
 		case "Enter":
-			if _, err := io.WriteString(p.stdin, "\n"); err != nil {
+			if err := p.write(ctx, "\n"); err != nil {
 				return err
 			}
 		default:

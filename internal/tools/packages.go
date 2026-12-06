@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -30,8 +32,10 @@ type packageManager struct {
 var packageManagers = []packageManager{
 	{"dpkg-query", []string{"-W", "-f=${db:Status-Abbrev}\t${binary:Package}\t${Version}\n"}, func(l string) (pkg, bool) {
 		f := strings.Split(l, "\t")
-		// Status "ii " is installed; rc and friends are removed or half-installed.
-		if len(f) != 3 || !strings.HasPrefix(f[0], "ii") {
+		// The second letter of the status is the state: i is installed,
+		// whatever the wanted selection before it (ii, hi held, ri marked
+		// for removal). rc and friends are removed or half-installed.
+		if len(f) != 3 || len(f[0]) < 2 || f[0][1] != 'i' {
 			return pkg{}, false
 		}
 		return pkg{f[1], f[2]}, true
@@ -54,6 +58,16 @@ var packageManagers = []packageManager{
 	{"brew", []string{"list", "--versions"}, spacePair},
 }
 
+func countPackages(pm *packageManager, out string) int {
+	n := 0
+	for _, l := range strings.Split(out, "\n") {
+		if _, ok := pm.parse(l); ok {
+			n++
+		}
+	}
+	return n
+}
+
 func tabPair(l string) (pkg, bool) {
 	name, ver, ok := strings.Cut(l, "\t")
 	return pkg{name, ver}, ok && name != ""
@@ -74,20 +88,81 @@ func (r *registry) addPackages() {
 	}, false, r.listPackages)
 }
 
+// nativePackageManager names the package manager that owns the system:
+// Homebrew on macOS, on Linux the one /etc/os-release's ID or ID_LIKE
+// implies. Empty if unknown.
+func nativePackageManager() string {
+	if runtime.GOOS == "darwin" {
+		return "brew"
+	}
+	b, err := os.ReadFile("/etc/os-release")
+	if err != nil {
+		return ""
+	}
+	var ids []string
+	for _, l := range strings.Split(string(b), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(l), "=")
+		if ok && (k == "ID" || k == "ID_LIKE") {
+			ids = append(ids, strings.Fields(strings.Trim(v, `"'`))...)
+		}
+	}
+	byID := map[string]string{
+		"debian": "dpkg-query", "ubuntu": "dpkg-query", "kali": "dpkg-query",
+		"rhel": "rpm", "fedora": "rpm", "centos": "rpm", "suse": "rpm", "opensuse": "rpm", "amzn": "rpm", "mariner": "rpm", "azurelinux": "rpm",
+		"arch": "pacman", "manjaro": "pacman",
+		"alpine": "apk",
+	}
+	for _, id := range ids {
+		if pm := byID[id]; pm != "" {
+			return pm
+		}
+	}
+	return ""
+}
+
 func (r *registry) listPackages(ctx context.Context, in packagesIn) (string, error) {
-	var pm *packageManager
+	// The system's own package manager first. Others can be installed as
+	// ordinary packages (dpkg from Homebrew, rpm on Debian or Arch), with an
+	// empty database: one that lists nothing gives way to the next.
+	native := nativePackageManager()
+	var order []*packageManager
 	for i := range packageManagers {
-		if have(packageManagers[i].name) {
-			pm = &packageManagers[i]
+		if packageManagers[i].name == native {
+			order = append(order, &packageManagers[i])
+		}
+	}
+	for i := range packageManagers {
+		if packageManagers[i].name != native && have(packageManagers[i].name) {
+			order = append(order, &packageManagers[i])
+		}
+	}
+	var (
+		pm      *packageManager
+		out     string
+		lastErr error
+	)
+	for _, c := range order {
+		if !have(c.name) {
+			continue
+		}
+		o, err := output(ctx, runOpts{Timeout: 60 * time.Second, Max: 256 << 20}, c.name, c.args...)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if pm == nil {
+			pm, out = c, o // the first that works, if none lists anything
+		}
+		if countPackages(c, o) > 0 {
+			pm, out = c, o
 			break
 		}
 	}
 	if pm == nil {
+		if lastErr != nil {
+			return "", lastErr
+		}
 		return "", errors.New("no supported package manager (dpkg, rpm, pacman, apk, brew) found")
-	}
-	out, err := output(ctx, runOpts{Timeout: 60 * time.Second, Max: 256 << 20}, pm.name, pm.args...)
-	if err != nil {
-		return "", err
 	}
 	filter := strings.ToLower(in.Filter)
 	glob := strings.ContainsAny(filter, "*?[")

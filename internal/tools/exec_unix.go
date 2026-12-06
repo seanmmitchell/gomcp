@@ -5,6 +5,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -122,3 +123,6 @@ func processStartID(pid int) (string, bool) {
 	}
 	return "", false
 }
+
+// connRefused reports whether a dial failed because nothing listens there.
+func connRefused(err error) bool { return errors.Is(err, syscall.ECONNREFUSED) }

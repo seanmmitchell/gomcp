@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -202,6 +203,14 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	// Logs go to stderr: on stdio, stdout carries the protocol.
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
 
+	// systemd's LoadCredential (247+) hands the root-only token and DSN
+	// files to the service in $CREDENTIALS_DIRECTORY.
+	if err := pickSecret(fs, "token", &o.token, &o.tokenFile, "token"); err != nil {
+		return err
+	}
+	if err := pickSecret(fs, "audit-dsn", &o.auditDSN, &o.auditDSNFile, "audit-dsn"); err != nil {
+		return err
+	}
 	token, err := readToken(o.token, o.tokenFile)
 	if err != nil {
 		return err
@@ -300,7 +309,7 @@ func cmdTools(args []string, stdout, stderr io.Writer) error {
 		return errUsage
 	}
 	cfg := o.toolsConfig(nil)
-	if o.auditDB != "off" {
+	if !o.auditOff() {
 		cfg.Audit = listOnlyAudit{} // audit_log is listed as enabled
 	}
 	if _, err := tools.Register(nil, cfg); err != nil {
@@ -321,6 +330,41 @@ func cmdToken(stdout io.Writer) error {
 	}
 	_, err := fmt.Fprintln(stdout, hex.EncodeToString(b))
 	return err
+}
+
+// pickSecret settles where a secret comes from when it can be given as a
+// value (--token) or as a file holding it (--token-file), each with a
+// GOMCP_* variable. A flag on the command line wins over the variables, as
+// for every other flag; both flags together are an error. Between the two
+// variables the value wins (GOMCP_TOKEN set in gomcp.env beats a
+// GOMCP_TOKEN_FILE default). With neither, the file named credential in
+// systemd's $CREDENTIALS_DIRECTORY is used if it exists (credential ""
+// skips this).
+func pickSecret(fs *flag.FlagSet, name string, val, file *string, credential string) error {
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	switch {
+	case set[name] && set[name+"-file"]:
+		return fmt.Errorf("set --%s or --%s-file, not both", name, name)
+	case set[name]:
+		*file = ""
+	case set[name+"-file"]:
+		*val = ""
+	case *val != "":
+		*file = ""
+	case *file == "" && credential != "":
+		if dir := os.Getenv("CREDENTIALS_DIRECTORY"); dir != "" {
+			if p := filepath.Join(dir, credential); fileExists(p) {
+				*file = p
+			}
+		}
+	}
+	return nil
+}
+
+func fileExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.Mode().IsRegular()
 }
 
 // readToken returns the bearer token from the flag or the file (not both).

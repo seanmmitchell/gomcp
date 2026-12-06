@@ -42,10 +42,15 @@ func sshClient() string {
 	return ""
 }
 
+// auditOff reports whether --audit-db turns the audit log off.
+func (s state) auditOff() bool {
+	return s.auditDB == "off" || s.auditDB == "none" || s.auditDB == ""
+}
+
 // openAudit opens the audit database the flags select, or returns nil for
 // --audit-db off.
 func openAudit(ctx context.Context, s state, maxOutput int) (*audit.Store, error) {
-	if s.auditDB == "off" || s.auditDB == "none" || s.auditDB == "" {
+	if s.auditOff() {
 		return nil, nil
 	}
 	dsn := s.auditDSN
@@ -135,7 +140,10 @@ func cmdAudit(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		}
 		return errUsage
 	}
-	if s.auditDB == "off" {
+	if err := pickSecret(fs, "audit-dsn", &s.auditDSN, &s.auditDSNFile, ""); err != nil {
+		return err
+	}
+	if s.auditOff() {
 		return errors.New("the audit log is off (--audit-db)")
 	}
 	if s.auditDB == "sqlite" && s.auditDSN == "" && s.auditDSNFile == "" {

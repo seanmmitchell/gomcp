@@ -96,16 +96,14 @@ func (r *registry) addFiles() {
 
 func (r *registry) readFile(ctx context.Context, in readIn) (string, error) {
 	path := expandPath(in.Path)
+	if err := checkReadable(path); err != nil {
+		return "", err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "", pathErr(err)
 	}
 	defer f.Close()
-	if st, err := f.Stat(); err != nil {
-		return "", err
-	} else if st.IsDir() {
-		return "", fmt.Errorf("%s is a directory: use list_directory", path)
-	}
 
 	br := bufio.NewReaderSize(f, 64<<10)
 	if head, _ := br.Peek(8000); bytes.IndexByte(head, 0) >= 0 {
@@ -176,6 +174,22 @@ func (r *registry) readFile(ctx context.Context, in readIn) (string, error) {
 	return out.String(), nil
 }
 
+// checkReadable refuses what read_file cannot read: a directory, and
+// anything that is not a regular file. Opening a named pipe blocks until a
+// writer comes, and nothing (not even cancelling the call) ends that wait.
+func checkReadable(path string) error {
+	st, err := os.Stat(path)
+	switch {
+	case err != nil:
+		return pathErr(err)
+	case st.IsDir():
+		return fmt.Errorf("%s is a directory: use list_directory", path)
+	case !st.Mode().IsRegular():
+		return fmt.Errorf("%s is a %s, not a regular file: use bash to read it", path, fileType(st.Mode()))
+	}
+	return nil
+}
+
 // readLine reads one line (with its newline) of at most max bytes; the rest
 // of a longer line is discarded and cut is set.
 func readLine(r *bufio.Reader, max int) (line []byte, cut bool, err error) {
@@ -233,7 +247,7 @@ func (r *registry) writeFile(_ context.Context, in writeIn) (string, error) {
 		if err != nil || m > 0o7777 {
 			return "", fmt.Errorf("mode %q is not octal permissions such as 0644", in.Mode)
 		}
-		perm = fs.FileMode(m)
+		perm = octalMode(m)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", pathErr(err)
@@ -288,11 +302,16 @@ func (r *registry) editFile(_ context.Context, in editIn) (string, error) {
 	text := string(data)
 	old, repl := in.OldText, in.NewText
 	count := strings.Count(text, old)
-	if count == 0 && strings.Contains(text, "\r\n") && !strings.Contains(old, "\r\n") {
+	crlf := strings.Contains(text, "\r\n")
+	if count == 0 && crlf && !strings.Contains(old, "\r\n") {
 		// The file has CRLF line endings, the client sent LF.
 		old = strings.ReplaceAll(old, "\n", "\r\n")
-		repl = strings.ReplaceAll(strings.ReplaceAll(repl, "\r\n", "\n"), "\n", "\r\n")
 		count = strings.Count(text, old)
+	}
+	if crlf && strings.Count(text, "\n") == strings.Count(text, "\r\n") || old != in.OldText {
+		// New lines in a CRLF file end in CRLF too, however old_text
+		// matched (a one-line anchor matches without conversion).
+		repl = strings.ReplaceAll(strings.ReplaceAll(repl, "\r\n", "\n"), "\n", "\r\n")
 	}
 	switch {
 	case count == 0:
@@ -466,6 +485,23 @@ func fileType(m fs.FileMode) string {
 		return "block device"
 	}
 	return "other"
+}
+
+// octalMode turns chmod-style octal permissions into a FileMode. Go keeps
+// setuid, setgid and sticky in their own flags, not in 0o7000: os.Chmod
+// drops those bits of a plain conversion.
+func octalMode(m uint64) fs.FileMode {
+	mode := fs.FileMode(m & 0o777)
+	if m&0o4000 != 0 {
+		mode |= fs.ModeSetuid
+	}
+	if m&0o2000 != 0 {
+		mode |= fs.ModeSetgid
+	}
+	if m&0o1000 != 0 {
+		mode |= fs.ModeSticky
+	}
+	return mode
 }
 
 // setBits returns the setuid, setgid and sticky bits in octal positions.

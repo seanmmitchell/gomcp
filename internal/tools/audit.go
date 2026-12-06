@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -69,9 +70,13 @@ func (r *registry) addAudit() {
 // ParseSince turns 30m, 24h or 7d into a duration.
 func ParseSince(s string) (time.Duration, error) {
 	if n, ok := strings.CutSuffix(s, "d"); ok {
-		days, err := strconv.Atoi(n)
+		days, err := strconv.ParseInt(n, 10, 64)
 		if err != nil || days < 0 {
 			return 0, fmt.Errorf("bad duration %q", s)
+		}
+		// A larger count would overflow (and wrap to a short duration).
+		if days > int64(math.MaxInt64/(24*time.Hour)) {
+			return 0, fmt.Errorf("duration %q is too long: at most %dd", s, int64(math.MaxInt64/(24*time.Hour)))
 		}
 		return time.Duration(days) * 24 * time.Hour, nil
 	}

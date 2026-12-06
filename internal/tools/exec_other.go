@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 )
 
 func setProcessGroup(*exec.Cmd) {}
@@ -46,3 +47,8 @@ func processAlive(pid int) bool {
 
 // processStartID is not available on this platform.
 func processStartID(int) (string, bool) { return "", false }
+
+// connRefused reports whether a dial failed because nothing listens there.
+func connRefused(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "connection refused")
+}

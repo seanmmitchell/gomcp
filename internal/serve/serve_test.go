@@ -163,6 +163,29 @@ func TestAllowedHosts(t *testing.T) {
 	}
 }
 
+func TestAllowedHostsWithPort(t *testing.T) {
+	// Entries written like the listen address: the port is ignored.
+	h, err := Handler(newServer(t), HTTPOptions{Token: token, AllowedHosts: []string{"mcp-host:8765", "[::1]:8765", "[fe80::1]"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+	for host, want := range map[string]int{
+		"mcp-host:8765":   http.StatusOK,
+		"mcp-host":        http.StatusOK,
+		"[::1]:8765":      http.StatusOK,
+		"[fe80::1]:80":    http.StatusOK,
+		"other-host:8765": http.StatusForbidden,
+	} {
+		req, _ := http.NewRequest("GET", ts.URL+"/healthz", nil)
+		req.Host = host
+		if got := status(t, req); got != want {
+			t.Errorf("Host %s: status %d, want %d", host, got, want)
+		}
+	}
+}
+
 func TestHTTPShutdown(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

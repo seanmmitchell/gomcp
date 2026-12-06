@@ -7,8 +7,8 @@
 #   --user NAME       account the tools run as (default: $SUDO_USER)
 #   --listen ADDR     address:port to serve on (default: this host's first IPv4 address, port 8765);
 #                     with a kept gomcp.env it must equal its GOMCP_HTTP, unless --force
-#   --allow IP        client allowed through the nftables firewall (repeat for more);
-#                     replaces the allow-list of an earlier install
+#   --allow IP        client (IPv4 or IPv6) allowed through the nftables firewall
+#                     (repeat for more); replaces the allow-list of an earlier install
 #   --no-firewall     remove the firewall an earlier install set up
 #   --binary PATH     gomcp binary to install (default: gomcp next to this script, or in PATH)
 #   --force           overwrite an existing /etc/gomcp/gomcp.env
@@ -93,6 +93,33 @@ case "$port" in
 esac
 [ "${#port}" -le 5 ] && [ "$port" -le 65535 ] || die "port $port is out of range (1-65535)"
 
+# Every global address of this host, one per line.
+addresses() {
+	ip -o addr show scope global 2>/dev/null | awk '{split($4, a, "/"); print a[1]}'
+}
+
+# The Host allow-list and the URL clients use. A wildcard listen address
+# (0.0.0.0, ::, or none) accepts connections on every address, so clients
+# may name any of them.
+case "$host" in
+'' | 0.0.0.0 | '[::]' | '::' | '*')
+	hosts="$(addresses | paste -sd, -)"
+	hosts="${hosts:+$hosts,}localhost,127.0.0.1,::1,$(hostname)"
+	url_host="$(addresses | head -n 1)"
+	case "$url_host" in
+	'') url_host=localhost ;;
+	*:*) url_host="[$url_host]" ;;
+	esac
+	;;
+*)
+	hosts="$host,$(hostname)"
+	url_host="$host"
+	;;
+esac
+fqdn="$(hostname -f 2>/dev/null || true)"
+[ -n "$fqdn" ] && [ "$fqdn" != "$(hostname)" ] && hosts="$hosts,$fqdn"
+url="http://$url_host:$port"
+
 unit_src="$here/systemd/gomcp.service"
 env_src="$here/systemd/gomcp.env.example"
 [ -f "$unit_src" ] || die "missing $unit_src"
@@ -111,17 +138,26 @@ if [ "$nofw" -eq 1 ]; then
 	:
 elif [ -n "$allow" ]; then
 	command -v nft >/dev/null || die "--allow needs nftables (nft)"
-	cat >"$nft_new" <<EOF
-# Written by gomcp install.sh: only these clients may reach the MCP port.
-table inet gomcp {
-  chain input {
-    type filter hook input priority 0; policy accept;
-    tcp dport $port iifname "lo" accept
-    tcp dport $port ip saddr { $allow } accept comment "MCP clients"
-    tcp dport $port drop
-  }
-}
-EOF
+	# IPv6 clients need an ip6 saddr rule of their own.
+	allow4="" allow6=""
+	for a in $(echo "$allow" | tr ',' ' '); do
+		case "$a" in
+		*:*) allow6="$allow6${allow6:+, }$a" ;;
+		*) allow4="$allow4${allow4:+, }$a" ;;
+		esac
+	done
+	{
+		echo "# Written by gomcp install.sh: only these clients may reach the MCP port."
+		echo "table inet gomcp {"
+		echo "  chain input {"
+		echo "    type filter hook input priority 0; policy accept;"
+		echo "    tcp dport $port iifname \"lo\" accept"
+		[ -z "$allow4" ] || echo "    tcp dport $port ip saddr { $allow4 } accept comment \"MCP clients\""
+		[ -z "$allow6" ] || echo "    tcp dport $port ip6 saddr { $allow6 } accept comment \"MCP clients\""
+		echo "    tcp dport $port drop"
+		echo "  }"
+		echo "}"
+	} >"$nft_new"
 	firewall=1
 	fw_msg="Writing $nft_file: port $port only from loopback and $allow"
 elif [ -f "$nft_file" ]; then
@@ -130,7 +166,7 @@ elif [ -f "$nft_file" ]; then
 	# rule names; only that port number is changed, not other rules' ports.
 	old=""
 	if grep -q '^# Written by gomcp install.sh' "$nft_file"; then
-		old="$(sed -n 's/^[[:space:]]*tcp dport \([0-9][0-9]*\) ip saddr .* comment "MCP clients"[[:space:]]*$/\1/p' "$nft_file" | head -n 1)"
+		old="$(sed -n 's/^[[:space:]]*tcp dport \([0-9][0-9]*\) ip6\{0,1\} saddr .* comment "MCP clients"[[:space:]]*$/\1/p' "$nft_file" | head -n 1)"
 	fi
 	if [ -n "$old" ]; then
 		sed "s/tcp dport $old\([^0-9]\)/tcp dport $port\1/" "$nft_file" >"$nft_new"
@@ -148,6 +184,10 @@ if [ "$firewall" -eq 1 ]; then
 	fi
 fi
 
+# systemd before 247 has no LoadCredential: the service then reads the token
+# file itself, so it is made readable by the service user's group.
+sdver="$(systemctl --version 2>/dev/null | awk 'NR == 1 {print $2 + 0}')"
+
 echo "Installing $binary as /usr/local/bin/gomcp"
 install -m 0755 "$binary" /usr/local/bin/gomcp.new
 mv -f /usr/local/bin/gomcp.new /usr/local/bin/gomcp
@@ -156,11 +196,13 @@ if [ ! -s /etc/gomcp/token ]; then
 	echo "Creating the bearer token in /etc/gomcp/token (root-only)"
 	(umask 077 && /usr/local/bin/gomcp token >/etc/gomcp/token)
 fi
+if [ "${sdver:-0}" -lt 247 ]; then
+	echo "systemd ${sdver:-?} has no LoadCredential: making /etc/gomcp/token readable by $user's group"
+	chgrp "$(id -gn "$user")" /etc/gomcp/token
+	chmod 0640 /etc/gomcp/token
+fi
 
 if [ ! -f "$env_file" ] || [ "$force" -eq 1 ]; then
-	hosts="$host,$(hostname)"
-	fqdn="$(hostname -f 2>/dev/null || true)"
-	[ -n "$fqdn" ] && [ "$fqdn" != "$(hostname)" ] && hosts="$hosts,$fqdn"
 	echo "Writing $env_file (listen $listen)"
 	sed -e "s|^GOMCP_HTTP=.*|GOMCP_HTTP=$listen|" \
 		-e "s|^GOMCP_ALLOWED_HOSTS=.*|GOMCP_ALLOWED_HOSTS=$hosts|" \
@@ -171,16 +213,27 @@ else
 fi
 
 sed "s|^User=.*|User=$user|" "$unit_src" >/etc/systemd/system/gomcp.service.new
+if [ "${sdver:-0}" -lt 247 ]; then
+	sed -i -e 's|^LoadCredential=token:.*|Environment=GOMCP_TOKEN_FILE=/etc/gomcp/token|' \
+		/etc/systemd/system/gomcp.service.new
+fi
+dropin=/etc/systemd/system/nftables.service.d/gomcp.conf
 if [ "$nofw" -eq 1 ]; then
 	if [ -f "$nft_file" ]; then
 		echo "Removing the firewall ($nft_file and the inet gomcp table)"
 		rm -f "$nft_file"
 		nft delete table inet gomcp 2>/dev/null || true
 	fi
+	rm -f "$dropin"
 elif [ "$firewall" -eq 1 ]; then
 	echo "$fw_msg"
 	[ ! -f "$nft_new" ] || mv -f "$nft_new" "$nft_file"
 	sed -i 's|^#ExecStartPre=|ExecStartPre=|' /etc/systemd/system/gomcp.service.new
+	# Reload the table whenever nftables.service flushes the ruleset.
+	if [ -f "$here/systemd/nftables-gomcp.conf" ]; then
+		install -d -m 0755 "${dropin%/*}"
+		install -m 0644 "$here/systemd/nftables-gomcp.conf" "$dropin"
+	fi
 fi
 mv -f /etc/systemd/system/gomcp.service.new /etc/systemd/system/gomcp.service
 
@@ -190,9 +243,9 @@ systemctl restart gomcp
 sleep 1
 if systemctl is-active --quiet gomcp; then
 	echo
-	echo "gomcp is running as $user: http://$listen/mcp"
+	echo "gomcp is running as $user: $url/mcp"
 	echo "Bearer token: sudo cat /etc/gomcp/token"
-	echo "Health check: curl http://$listen/healthz"
+	echo "Health check: curl $url/healthz"
 	echo "Logs:         journalctl -u gomcp -f"
 else
 	journalctl -u gomcp -n 20 --no-pager >&2 || true

@@ -267,25 +267,44 @@ func (r *registry) listProcesses(ctx context.Context, in procIn) (string, error)
 	if runtime.GOOS == "linux" {
 		userCol = "user:32=" // procps truncates names at 8 characters otherwise
 	}
-	out, err := output(ctx, runOpts{Timeout: 30 * time.Second, Max: 64 << 20},
-		"ps", "-eo", "pid=,ppid=,"+userCol+",pcpu=,pmem=,rss=,etime=,args=")
+	o := runOpts{Timeout: 30 * time.Second, Max: 64 << 20}
+	out, err := output(ctx, o, "ps", "-eo", "pid=,ppid=,"+userCol+",pcpu=,pmem=,rss=,etime=,args=")
+	basic := false // BusyBox ps: no %CPU, %MEM or elapsed time
+	if err != nil && runtime.GOOS == "linux" {
+		// BusyBox ps (Alpine) rejects user:32 and, depending on its build,
+		// pcpu, pmem and etime. Fall back to the columns every ps has.
+		if b, berr := output(ctx, o, "ps", "-eo", "pid=,ppid=,user=,rss=,args="); berr == nil {
+			out, err, basic = b, nil, true
+		}
+	}
 	if err != nil {
 		return "", err
 	}
 	var procs []proc
 	filter := strings.ToLower(in.Filter)
 	for _, line := range strings.Split(out, "\n") {
-		f, rest := fieldsN(line, 7)
-		if len(f) < 7 {
-			continue
+		var p proc
+		if basic {
+			f, rest := fieldsN(line, 4)
+			if len(f) < 4 {
+				continue
+			}
+			p = proc{user: f[2], elapsed: "-", args: rest, rss: rssKiB(f[3])}
+			p.pid, _ = strconv.Atoi(f[0])
+			p.ppid, _ = strconv.Atoi(f[1])
+		} else {
+			f, rest := fieldsN(line, 7)
+			if len(f) < 7 {
+				continue
+			}
+			p = proc{user: f[2], elapsed: f[6], args: rest}
+			p.pid, _ = strconv.Atoi(f[0])
+			p.ppid, _ = strconv.Atoi(f[1])
+			p.cpu, _ = strconv.ParseFloat(f[3], 64)
+			p.mem, _ = strconv.ParseFloat(f[4], 64)
+			p.rss = rssKiB(f[5])
+			p.elapsedSeconds = etimeSeconds(f[6])
 		}
-		p := proc{user: f[2], elapsed: f[6], args: rest}
-		p.pid, _ = strconv.Atoi(f[0])
-		p.ppid, _ = strconv.Atoi(f[1])
-		p.cpu, _ = strconv.ParseFloat(f[3], 64)
-		p.mem, _ = strconv.ParseFloat(f[4], 64)
-		p.rss, _ = strconv.ParseInt(f[5], 10, 64)
-		p.elapsedSeconds = etimeSeconds(f[6])
 		if filter != "" && !strings.Contains(strings.ToLower(p.user+" "+p.args), filter) {
 			continue
 		}
@@ -316,12 +335,19 @@ func (r *registry) listProcesses(ctx context.Context, in procIn) (string, error)
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "PID\tPPID\tUSER\t%CPU\t%MEM\tRSS\tELAPSED\tCOMMAND")
 	for _, p := range procs {
-		fmt.Fprintf(tw, "%d\t%d\t%s\t%.1f\t%.1f\t%s\t%s\t%s\n", p.pid, p.ppid, p.user, p.cpu, p.mem, humanSize(p.rss*1024), p.elapsed, clipLine(p.args, 200))
+		cpu, mem := fmt.Sprintf("%.1f", p.cpu), fmt.Sprintf("%.1f", p.mem)
+		if basic {
+			cpu, mem = "-", "-"
+		}
+		fmt.Fprintf(tw, "%d\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n", p.pid, p.ppid, p.user, cpu, mem, humanSize(p.rss*1024), p.elapsed, clipLine(p.args, 200))
 	}
 	tw.Flush()
 	fmt.Fprintf(&b, "[%d of %d processes, sorted by %s", len(procs), total, key)
 	if in.Filter != "" {
 		fmt.Fprintf(&b, ", matching %q", in.Filter)
+	}
+	if basic {
+		b.WriteString("; this ps (BusyBox) shows no CPU, memory share or elapsed time")
 	}
 	b.WriteString("]")
 	return b.String(), nil
@@ -342,6 +368,22 @@ func fieldsN(s string, n int) ([]string, string) {
 		s = strings.TrimLeft(s[i:], " \t")
 	}
 	return f, s
+}
+
+// rssKiB parses a resident size in KiB. BusyBox ps prints larger sizes with
+// a unit suffix (16m, 2g).
+func rssKiB(s string) int64 {
+	mult := int64(1)
+	switch {
+	case strings.HasSuffix(s, "m"):
+		mult, s = 1<<10, strings.TrimSuffix(s, "m")
+	case strings.HasSuffix(s, "g"):
+		mult, s = 1<<20, strings.TrimSuffix(s, "g")
+	case strings.HasSuffix(s, "t"):
+		mult, s = 1<<30, strings.TrimSuffix(s, "t")
+	}
+	n, _ := strconv.ParseInt(s, 10, 64)
+	return n * mult
 }
 
 // etimeSeconds parses ps's [[dd-]hh:]mm:ss elapsed time.

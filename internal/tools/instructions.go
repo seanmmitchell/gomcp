@@ -12,9 +12,20 @@ func Instructions(h Host, cfg Config, extra string) string {
 	cfg = cfg.withDefaults()
 	var b strings.Builder
 	b.WriteString("Tools that run on " + h.Summary() + ". ")
-	if cfg.ReadOnly || slices.Contains(cfg.Disabled, "bash") {
+	shell := !cfg.ReadOnly && !slices.Contains(cfg.Disabled, "bash")
+	var writers []string
+	for _, t := range []string{"write_file", "edit_file"} {
+		if !cfg.ReadOnly && !slices.Contains(cfg.Disabled, t) {
+			writers = append(writers, t)
+		}
+	}
+	switch {
+	case !shell && len(writers) == 0:
 		b.WriteString("This server is read-only: there is no shell, and files cannot be written. ")
-	} else {
+	case !shell:
+		// --disable bash leaves the file tools: say they can change files.
+		b.WriteString("There is no shell, but files can be changed with " + strings.Join(writers, " and ") + ". ")
+	default:
 		b.WriteString("Each bash call is a fresh non-interactive `" + strings.Join(cfg.Shell, " ") +
 			"`; state like cd or exported variables does not persist between calls, so chain with && or pass cwd. " +
 			"Run long or interactive commands (servers, scans, REPLs, msfconsole, ssh) with bash background: true " +

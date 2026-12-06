@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -51,7 +52,14 @@ func run(ctx context.Context, o runOpts, name string, args ...string) (result, e
 	out := newCapWriter(o.Max)
 	cmd.Stdout, cmd.Stderr = out, out // one writer: exec serialises the writes
 	setProcessGroup(cmd)
-	cmd.Cancel = func() error { return killProcessGroup(cmd) }
+	// Cancel runs only when ctx ends before the command has exited, so it
+	// tells a real timeout from a command that exited in time but left a
+	// background child (nohup x &) holding the pipes past the deadline.
+	var cancelled atomic.Bool
+	cmd.Cancel = func() error {
+		cancelled.Store(true)
+		return killProcessGroup(cmd)
+	}
 	// A background child that inherited the pipes must not keep us waiting.
 	cmd.WaitDelay = 3 * time.Second
 
@@ -60,7 +68,7 @@ func run(ctx context.Context, o runOpts, name string, args ...string) (result, e
 	if cmd.ProcessState != nil {
 		res.ExitCode = cmd.ProcessState.ExitCode()
 	}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if cancelled.Load() && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		res.TimedOut = true
 		return res, nil
 	}
@@ -72,6 +80,20 @@ func run(ctx context.Context, o runOpts, name string, args ...string) (result, e
 		return res, err
 	}
 	return res, nil
+}
+
+// timeoutFor turns a timeout in seconds from a tool call into a duration:
+// def when sec is not positive, and never more than max. Huge values are
+// capped before they are multiplied, so they cannot overflow.
+func timeoutFor(sec int, def, max time.Duration) time.Duration {
+	d := def
+	if sec > 0 {
+		d = max
+		if int64(sec) < int64(max/time.Second) {
+			d = time.Duration(sec) * time.Second
+		}
+	}
+	return min(d, max)
 }
 
 // output runs a helper command and returns its output, or an error that
@@ -115,14 +137,23 @@ func home() string {
 }
 
 // expandPath resolves ~, ~/... and relative paths (against the home
-// directory). An empty path is the home directory.
+// directory). An empty path is the home directory. On Windows a rooted path
+// without a drive (/tmp/x, \Windows\...) is on the home directory's drive,
+// and a drive-relative one (D:foo) is resolved on its drive.
 func expandPath(p string) string {
 	switch {
 	case p == "" || p == "~":
 		return home()
 	case strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`):
 		return filepath.Join(home(), p[2:])
-	case !filepath.IsAbs(p):
+	case filepath.IsAbs(p):
+	case filepath.VolumeName(p) != "": // D:foo (Windows only)
+		if abs, err := filepath.Abs(p); err == nil {
+			return abs
+		}
+	case os.IsPathSeparator(p[0]): // \foo (Windows only: elsewhere it is absolute)
+		return filepath.Join(filepath.VolumeName(home()), p)
+	default:
 		return filepath.Join(home(), p)
 	}
 	return filepath.Clean(p)

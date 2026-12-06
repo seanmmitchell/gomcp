@@ -175,18 +175,24 @@ tool server with the URL `http://192.0.2.10:8765/mcp` and bearer authentication 
 
 See [deploy/](deploy) for the systemd unit, its environment file and the firewall
 template. The unit has no sandboxing on purpose: the tools exist to administer the
-machine. It passes the root-only token file to the service through `LoadCredential`.
+machine. It passes the root-only token file to the service through `LoadCredential`
+(systemd 247 or later; on older systemd `install.sh` makes the token readable by the
+service user's group instead). With a firewall, the installer also adds a drop-in to
+`nftables.service`, so reloading the system firewall does not drop gomcp's table.
 
 ## Configuration
 
 Every flag has a matching `GOMCP_*` environment variable. A flag beats its variable.
-`gomcp serve -h` prints the full list.
+`gomcp serve -h` prints the full list. For the token and the audit DSN, a value
+(`GOMCP_TOKEN`) beats a file (`GOMCP_TOKEN_FILE`) when both come from the environment;
+with neither, gomcp reads the `token` and `audit-dsn` credentials systemd passes in
+`$CREDENTIALS_DIRECTORY`.
 
 | Flag | Variable | Default | |
 | --- | --- | --- | --- |
 | `--http` | `GOMCP_HTTP` | (stdio) | serve HTTP on this address |
 | `--token-file` / `--token` | `GOMCP_TOKEN_FILE` / `GOMCP_TOKEN` | | bearer token (required with `--http`) |
-| `--allowed-hosts` | `GOMCP_ALLOWED_HOSTS` | any | Host header names to accept (DNS rebinding guard) |
+| `--allowed-hosts` | `GOMCP_ALLOWED_HOSTS` | any | Host header names to accept (DNS rebinding guard); a port is ignored |
 | `--tls-cert`, `--tls-key` | `GOMCP_TLS_CERT`, `GOMCP_TLS_KEY` | | serve HTTPS |
 | `--read-only` | `GOMCP_READ_ONLY` | false | turn off `bash` (and the job tools), `write_file`, `edit_file` |
 | `--disable` | `GOMCP_DISABLE` | | comma-separated tools to turn off |

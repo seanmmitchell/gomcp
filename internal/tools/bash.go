@@ -39,10 +39,7 @@ func (r *registry) addBash() {
 		if in.Background {
 			return r.startBackground(ctx, in)
 		}
-		timeout := r.cfg.DefaultTimeout
-		if in.Timeout > 0 {
-			timeout = min(time.Duration(in.Timeout)*time.Second, r.cfg.MaxTimeout)
-		}
+		timeout := timeoutFor(in.Timeout, r.cfg.DefaultTimeout, r.cfg.MaxTimeout)
 		args := append(append([]string{}, r.cfg.Shell[1:]...), in.Command)
 		res, err := run(ctx, runOpts{Dir: expandPath(in.Cwd), Timeout: timeout, Max: r.cfg.MaxOutput}, r.cfg.Shell[0], args...)
 		if err != nil {
