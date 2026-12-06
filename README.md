@@ -10,7 +10,8 @@ any other MCP client can work on that machine. There is no Python, no virtualenv
 and no runtime to install. It is built on the official
 [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk).
 
-gomcp is MIT-licensed and public on [GitHub](https://github.com/seanmmitchell/gomcp).
+gomcp is MIT-licensed and kept in a private repository on
+[GitHub](https://github.com/seanmmitchell/gomcp).
 
 > **Warning.** gomcp hands whoever can reach it a shell running as the service
 > user. Usually that user has sudo, so it amounts to root on the machine. Use it on machines and
@@ -50,7 +51,8 @@ Download the archive for your platform from the
 [releases](https://github.com/seanmmitchell/gomcp/releases), or build from source with Go 1.25+:
 
 ```sh
-go install github.com/seanmmitchell/gomcp/cmd/gomcp@latest
+# the repository is private: let Go fetch it with your git credentials
+GOPRIVATE=github.com/seanmmitchell/* go install github.com/seanmmitchell/gomcp/cmd/gomcp@latest
 # or, in a checkout:
 make build            # bin/gomcp
 make dist             # release archives for every platform into dist/
