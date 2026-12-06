@@ -63,7 +63,7 @@ When tmux is installed, each job runs in its own tmux session on a private tmux 
 
 ```sh
 tmux -L gomcp ls                         # as the service user
-tmux -L gomcp attach -t gomcp-3          # job 3; detach with Ctrl-b d
+tmux -L gomcp attach -t '=gomcp-3'       # job 3 (= is an exact match, quoted for zsh); detach with Ctrl-b d
 ```
 
 Without tmux, or with `--job-backend pipe`, jobs run as plain processes with their output in a

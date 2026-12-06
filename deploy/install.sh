@@ -5,7 +5,8 @@
 #
 # Options:
 #   --user NAME       account the tools run as (default: $SUDO_USER)
-#   --listen ADDR     address:port to serve on (default: this host's first IPv4 address, port 8765)
+#   --listen ADDR     address:port to serve on (default: this host's first IPv4 address, port 8765);
+#                     with a kept gomcp.env it must equal its GOMCP_HTTP, unless --force
 #   --allow IP        client allowed through the nftables firewall (repeat for more);
 #                     replaces the allow-list of an earlier install
 #   --no-firewall     remove the firewall an earlier install set up
@@ -80,21 +81,76 @@ if [ -z "$listen" ]; then
 fi
 host="${listen%:*}"
 port="${listen##*:}"
-# The port goes into the firewall rules: anything but digits (an inline
-# comment, a missing port) would break them or, worse, leave rules with no
-# verdict that load fine and filter nothing.
-case "$port" in
-'' | *[!0-9]*) die "no valid port in the listen address '$listen' (from --listen or GOMCP_HTTP in $env_file)" ;;
+# The port goes into the firewall rules: anything but a plain port number
+# (an inline comment, a missing port) would break them or, worse, leave
+# rules with no verdict that load fine and filter nothing.
+case "$listen" in
+*:*) ;;
+*) die "the listen address '$listen' needs host:port (from --listen or GOMCP_HTTP in $env_file)" ;;
 esac
+case "$port" in
+'' | 0* | *[!0-9]*) die "no valid port in the listen address '$listen' (from --listen or GOMCP_HTTP in $env_file)" ;;
+esac
+[ "${#port}" -le 5 ] && [ "$port" -le 65535 ] || die "port $port is out of range (1-65535)"
 
 unit_src="$here/systemd/gomcp.service"
 env_src="$here/systemd/gomcp.env.example"
 [ -f "$unit_src" ] || die "missing $unit_src"
+install -d -m 0755 /etc/gomcp
+
+# The firewall is worked out and checked before anything is installed, so a
+# rejected rule set leaves the binary, gomcp.env, the unit and gomcp.nft as
+# they were. It is written from --allow, else an earlier install's is kept
+# (an installer-written one moved to the new port), so an upgrade never
+# drops it silently. New rules go to gomcp.nft.new until they are applied.
+firewall=0
+nft_new="$nft_file.new"
+rm -f "$nft_new"
+fail_fw() { rm -f "$nft_new"; die "$@"; }
+if [ "$nofw" -eq 1 ]; then
+	:
+elif [ -n "$allow" ]; then
+	command -v nft >/dev/null || die "--allow needs nftables (nft)"
+	cat >"$nft_new" <<EOF
+# Written by gomcp install.sh: only these clients may reach the MCP port.
+table inet gomcp {
+  chain input {
+    type filter hook input priority 0; policy accept;
+    tcp dport $port iifname "lo" accept
+    tcp dport $port ip saddr { $allow } accept comment "MCP clients"
+    tcp dport $port drop
+  }
+}
+EOF
+	firewall=1
+	fw_msg="Writing $nft_file: port $port only from loopback and $allow"
+elif [ -f "$nft_file" ]; then
+	command -v nft >/dev/null || die "$nft_file exists but nft is missing; reinstall nftables or pass --no-firewall"
+	# The MCP port of an installer-written file is the one its "MCP clients"
+	# rule names; only that port number is changed, not other rules' ports.
+	old=""
+	if grep -q '^# Written by gomcp install.sh' "$nft_file"; then
+		old="$(sed -n 's/^[[:space:]]*tcp dport \([0-9][0-9]*\) ip saddr .* comment "MCP clients"[[:space:]]*$/\1/p' "$nft_file" | head -n 1)"
+	fi
+	if [ -n "$old" ]; then
+		sed "s/tcp dport $old\([^0-9]\)/tcp dport $port\1/" "$nft_file" >"$nft_new"
+		fw_msg="Keeping the firewall in $nft_file, for port $port (--allow replaces it, --no-firewall removes it)"
+	else
+		fw_msg="Keeping the firewall in $nft_file unchanged (not as install.sh writes it: check that it guards port $port)"
+	fi
+	firewall=1
+fi
+if [ "$firewall" -eq 1 ]; then
+	if [ -f "$nft_new" ]; then
+		nft -c -f "$nft_new" || fail_fw "the new firewall rules do not load; nothing was changed"
+	else
+		nft -c -f "$nft_file" || die "the firewall rules in $nft_file do not load; nothing was changed"
+	fi
+fi
 
 echo "Installing $binary as /usr/local/bin/gomcp"
 install -m 0755 "$binary" /usr/local/bin/gomcp.new
 mv -f /usr/local/bin/gomcp.new /usr/local/bin/gomcp
-install -d -m 0755 /etc/gomcp
 
 if [ ! -s /etc/gomcp/token ]; then
 	echo "Creating the bearer token in /etc/gomcp/token (root-only)"
@@ -115,51 +171,15 @@ else
 fi
 
 sed "s|^User=.*|User=$user|" "$unit_src" >/etc/systemd/system/gomcp.service.new
-
-# The firewall: written from --allow, else an earlier install's is kept
-# (with its port updated), so an upgrade never drops it silently. New
-# rules go to gomcp.nft.new and replace gomcp.nft only once they load.
-firewall=0
-nft_new="$nft_file.new"
-rm -f "$nft_new"
 if [ "$nofw" -eq 1 ]; then
 	if [ -f "$nft_file" ]; then
 		echo "Removing the firewall ($nft_file and the inet gomcp table)"
 		rm -f "$nft_file"
 		nft delete table inet gomcp 2>/dev/null || true
 	fi
-elif [ -n "$allow" ]; then
-	command -v nft >/dev/null || die "--allow needs nftables (nft)"
-	echo "Writing $nft_file: port $port only from loopback and $allow"
-	cat >"$nft_new" <<EOF
-# Written by gomcp install.sh: only these clients may reach the MCP port.
-table inet gomcp {
-  chain input {
-    type filter hook input priority 0; policy accept;
-    tcp dport $port iifname "lo" accept
-    tcp dport $port ip saddr { $allow } accept comment "MCP clients"
-    tcp dport $port drop
-  }
-}
-EOF
-	firewall=1
-elif [ -f "$nft_file" ]; then
-	command -v nft >/dev/null || die "$nft_file exists but nft is missing; reinstall nftables or pass --no-firewall"
-	if grep -q '^# Written by gomcp install.sh' "$nft_file"; then
-		echo "Keeping the firewall in $nft_file for port $port (--allow replaces it, --no-firewall removes it)"
-		sed "s/tcp dport [0-9][0-9]*/tcp dport $port/" "$nft_file" >"$nft_new"
-	else
-		echo "Keeping the firewall in $nft_file unchanged (not written by install.sh: check that it guards port $port)"
-	fi
-	firewall=1
-fi
-if [ "$firewall" -eq 1 ]; then
-	if [ -f "$nft_new" ]; then
-		nft -c -f "$nft_new" || die "the new firewall rules in $nft_new do not load; $nft_file is unchanged"
-		mv -f "$nft_new" "$nft_file"
-	else
-		nft -c -f "$nft_file" || die "the firewall rules in $nft_file do not load"
-	fi
+elif [ "$firewall" -eq 1 ]; then
+	echo "$fw_msg"
+	[ ! -f "$nft_new" ] || mv -f "$nft_new" "$nft_file"
 	sed -i 's|^#ExecStartPre=|ExecStartPre=|' /etc/systemd/system/gomcp.service.new
 fi
 mv -f /etc/systemd/system/gomcp.service.new /etc/systemd/system/gomcp.service

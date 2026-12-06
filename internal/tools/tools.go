@@ -215,14 +215,19 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 	}
 	log, max := r.cfg.Logger, r.cfg.MaxOutput
 	mcp.AddTool(r.server, t, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
-		ctx, done := r.cfg.Calls.begin(ctx)
+		ctx, done, err := r.cfg.Calls.begin(ctx)
 		defer done() // after the call is recorded
 		start := time.Now()
-		out, err := fn(ctx, in)
-		elapsed := time.Since(start)
-		if err != nil && r.cfg.Calls.stopping() && ctx.Err() != nil {
-			err = fmt.Errorf("stopped because gomcp is shutting down: %w", err)
+		var out string
+		if err == nil { // else shutting down: the call is refused, not run
+			out, err = fn(ctx, in)
+			if err != nil && stoppedByShutdown(ctx) {
+				// The tool may have failed because of the shutdown or on its
+				// own; say only that it happened during it.
+				err = fmt.Errorf("while gomcp was shutting down: %w", err)
+			}
 		}
+		elapsed := time.Since(start)
 		var args string
 		if req != nil && req.Params != nil {
 			args = string(req.Params.Arguments)

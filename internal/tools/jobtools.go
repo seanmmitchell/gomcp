@@ -164,7 +164,7 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\n", j.ID, st.Text, duration(time.Since(j.Started)), j.Cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
 	}
 	tw.Flush()
-	backend := "tmux: watch a job with `tmux -L " + r.jobs.socket + " attach -t gomcp-<id>` as " + currentUser()
+	backend := "tmux: watch a job with `tmux -L " + r.jobs.socket + " attach -t '=gomcp-<id>'` as " + currentUser()
 	if !r.jobs.tmux {
 		backend = "no tmux: jobs are plain processes; install tmux for attachable, interactive jobs"
 	}

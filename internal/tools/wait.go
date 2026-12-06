@@ -102,7 +102,10 @@ func (r *registry) waitFor(ctx context.Context, in waitIn) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if seen != "" {
+		// A check cut short by the end of the wait saw nothing of the
+		// target (a request "context deadline exceeded"): keep what the
+		// last full check saw.
+		if seen != "" && (ok || ctx.Err() == nil) {
 			last = seen
 		}
 		if ok {

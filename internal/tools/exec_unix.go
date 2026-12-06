@@ -104,7 +104,14 @@ func processStartID(pid int) (string, bool) {
 		if len(f) < 20 {
 			return "", false
 		}
-		return f[19], true
+		// starttime counts clock ticks since boot, and job records outlive
+		// a reboot: qualify it with the boot, so a process of a later boot
+		// that reuses the PID at the same tick is not taken for the job.
+		boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+		if err != nil {
+			return "", false
+		}
+		return strings.TrimSpace(string(boot)) + ":" + f[19], true
 	}
 	// lstart is printed in the local time zone and language: pin both, so
 	// every gomcp process (service, SSH sessions) gets the same text.

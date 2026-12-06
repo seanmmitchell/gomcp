@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/glebarez/sqlite"
 	"github.com/pressly/goose/v3"
@@ -164,10 +165,10 @@ func (s *Store) Record(ctx context.Context, c tools.CallRecord) error {
 		DurationMs:  c.Duration.Milliseconds(),
 		Host:        text(c.Host),
 		Tool:        text(c.Tool),
-		Args:        limit(text(c.Args), s.maxArgs),
+		Args:        text(limit(c.Args, s.maxArgs)),
 		OK:          c.OK,
 		Error:       text(c.Error),
-		Output:      limit(text(c.Output), s.maxOutput),
+		Output:      text(limit(c.Output, s.maxOutput)),
 		OutputBytes: int64(len(c.Output)),
 		Client:      text(c.Client),
 		SessionID:   text(c.Session),
@@ -179,14 +180,18 @@ func (s *Store) Record(ctx context.Context, c tools.CallRecord) error {
 
 // text makes s storable in every dialect: PostgreSQL rejects a NUL byte or
 // invalid UTF-8 in a TEXT column, which would drop the whole record. NUL
-// bytes become the visible escape \x00 and invalid bytes U+FFFD, so the
-// record still shows that they were there.
+// bytes become ␀ (U+2400, SYMBOL FOR NULL) and invalid bytes U+FFFD, so the
+// record shows that they were there; output_bytes keeps the raw size.
+// Query filters go through it too, so a search for a NUL finds them.
 func text(s string) string {
 	s = strings.ToValidUTF8(s, "\uFFFD")
-	return strings.ReplaceAll(s, "\x00", `\x00`)
+	return strings.ReplaceAll(s, "\x00", "\u2400")
 }
 
-// limit keeps the first max bytes of s (all if max < 0, none if 0).
+// limit keeps the first max bytes of s (all if max < 0, none if 0), cut
+// at a character boundary, and notes how many bytes it dropped. It works
+// on the raw bytes, before text(), so --audit-output counts what the tool
+// returned and the note agrees with output_bytes.
 func limit(s string, max int) string {
 	switch {
 	case max < 0 || len(s) <= max:
@@ -194,7 +199,11 @@ func limit(s string, max int) string {
 	case max == 0:
 		return ""
 	}
-	return strings.ToValidUTF8(s[:max], "") + fmt.Sprintf("\n… [%d more bytes not stored]", len(s)-max)
+	cut := max
+	for k := 0; k < utf8.UTFMax-1 && cut > 0 && !utf8.RuneStart(s[cut]); k++ {
+		cut-- // do not split a UTF-8 sequence
+	}
+	return s[:cut] + fmt.Sprintf("\n… [%d more bytes not stored]", len(s)-cut)
 }
 
 // Query returns the matching calls, newest first.

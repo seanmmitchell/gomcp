@@ -73,8 +73,14 @@ func TestCallsShutdown(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Error("the client got no reply")
 	}
-	// A call after shutdown fails at once.
-	if _, isErr := call(t, cs, "bash", map[string]any{"command": "sleep 30"}); !isErr {
-		t.Error("a call after shutdown ran")
+	// A call after shutdown is refused, not run: write_file ignores its
+	// context, so running it would still change the host. It is recorded.
+	path := filepath.Join(t.TempDir(), "late.txt")
+	fails(t, cs, "write_file", map[string]any{"path": path, "content": "x"}, "shutting down")
+	if _, err := os.Stat(path); err == nil {
+		t.Error("write_file ran after shutdown")
+	}
+	if recs := audit.all(); len(recs) != 2 || recs[1].Tool != "write_file" || recs[1].OK {
+		t.Errorf("audit records after a refused call = %+v", recs)
 	}
 }

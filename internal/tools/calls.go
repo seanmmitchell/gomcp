@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -27,32 +28,39 @@ func NewCalls() *Calls {
 	return &Calls{ctx: ctx, cancel: cancel}
 }
 
+// errShutdown is the cause of the cancellation of calls on shutdown, and
+// the error of calls that arrive after it.
+var errShutdown = errors.New("gomcp is shutting down")
+
 // begin registers a call. The returned context ends when ctx does or when
-// Cancel is called; done must be called once the call has been recorded.
-func (c *Calls) begin(ctx context.Context) (context.Context, func()) {
+// Cancel is called (with cause errShutdown); done must be called once the
+// call has been recorded. After Cancel, begin fails with errShutdown and
+// the call must not run: a tool that ignores its context (write_file,
+// edit_file) would otherwise still change the host during shutdown.
+func (c *Calls) begin(ctx context.Context) (context.Context, func(), error) {
 	if c == nil {
-		return ctx, func() {}
+		return ctx, func() {}, nil
 	}
-	ctx, cancel := context.WithCancel(ctx)
 	c.mu.Lock()
 	if c.stopped {
 		c.mu.Unlock()
-		cancel() // shutting down: the call fails at once
-		return ctx, func() {}
+		return ctx, func() {}, errShutdown
 	}
 	c.wg.Add(1)
 	c.mu.Unlock()
-	stop := context.AfterFunc(c.ctx, cancel)
+	ctx, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(c.ctx, func() { cancel(errShutdown) })
 	return ctx, func() {
 		stop()
-		cancel()
+		cancel(nil)
 		c.wg.Done()
-	}
+	}, nil
 }
 
-// stopping reports whether Cancel has been called.
-func (c *Calls) stopping() bool {
-	return c != nil && c.ctx.Err() != nil
+// stoppedByShutdown reports whether ctx (from begin) was cancelled because
+// the server is shutting down.
+func stoppedByShutdown(ctx context.Context) bool {
+	return errors.Is(context.Cause(ctx), errShutdown)
 }
 
 // Cancel cancels every call in flight and every later one.
