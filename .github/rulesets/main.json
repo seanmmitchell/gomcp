@@ -1,0 +1,45 @@
+{
+  "name": "main",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": {
+      "include": ["refs/heads/main"],
+      "exclude": []
+    }
+  },
+  "bypass_actors": [],
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    { "type": "required_signatures" },
+    {
+      "type": "pull_request",
+      "parameters": {
+        "required_approving_review_count": 0,
+        "dismiss_stale_reviews_on_push": true,
+        "require_code_owner_review": false,
+        "require_last_push_approval": false,
+        "required_review_thread_resolution": true,
+        "allowed_merge_methods": ["merge"]
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": false,
+        "do_not_enforce_on_create": false,
+        "required_status_checks": [
+          { "context": "Release PR source", "integration_id": 15368 },
+          { "context": "Lint, vulnerabilities, release build", "integration_id": 15368 },
+          { "context": "Test (ubuntu-latest)", "integration_id": 15368 },
+          { "context": "Test (macos-latest)", "integration_id": 15368 },
+          { "context": "Test (windows-latest)", "integration_id": 15368 },
+          { "context": "No DO NOT MERGE label", "integration_id": 15368 },
+          { "context": "Socket Security: Pull Request Alerts", "integration_id": 156372 },
+          { "context": "GitGuardian Security Checks", "integration_id": 46505 }
+        ]
+      }
+    }
+  ]
+}
