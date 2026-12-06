@@ -28,10 +28,21 @@ type Config struct {
 	// MaxOutput is the most bytes of text a tool returns; longer output is
 	// elided from the middle. Default 100000.
 	MaxOutput int
-	// DefaultTimeout and MaxTimeout bound the bash tool. Defaults 5m and 1h.
-	// MaxTimeout also bounds wait_for.
+	// DefaultTimeout and MaxTimeout bound a foreground bash call. Defaults
+	// 15m and 24h.
 	DefaultTimeout time.Duration
 	MaxTimeout     time.Duration
+	// WaitTimeout and WaitMaxTimeout bound wait_for. Defaults 60s and 2h:
+	// it is for an agent's next step, not for long waits (a background job
+	// is).
+	WaitTimeout    time.Duration
+	WaitMaxTimeout time.Duration
+	// JobTimeout is how long a background job runs before it is stopped,
+	// unless its call asks for another limit: 0 means 7 days, a negative
+	// value no limit. JobMaxTimeout, if positive, caps every job, including
+	// one that asks for no limit; 0 or negative allows any limit.
+	JobTimeout    time.Duration
+	JobMaxTimeout time.Duration
 	// Shell is the command the bash tool runs the command string with, e.g.
 	// ["bash", "-lc"]. Empty picks bash -lc, else sh -c (PowerShell on
 	// Windows without bash).
@@ -73,13 +84,27 @@ func (c Config) withDefaults() Config {
 		c.MaxOutput = 100_000
 	}
 	if c.DefaultTimeout <= 0 {
-		c.DefaultTimeout = 5 * time.Minute
+		c.DefaultTimeout = 15 * time.Minute
 	}
 	if c.MaxTimeout <= 0 {
-		c.MaxTimeout = time.Hour
+		c.MaxTimeout = 24 * time.Hour
 	}
-	if c.DefaultTimeout > c.MaxTimeout {
-		c.DefaultTimeout = c.MaxTimeout
+	c.DefaultTimeout = min(c.DefaultTimeout, c.MaxTimeout)
+	if c.WaitTimeout <= 0 {
+		c.WaitTimeout = time.Minute
+	}
+	if c.WaitMaxTimeout <= 0 {
+		c.WaitMaxTimeout = 2 * time.Hour
+	}
+	c.WaitTimeout = min(c.WaitTimeout, c.WaitMaxTimeout)
+	if c.JobTimeout == 0 {
+		c.JobTimeout = 7 * 24 * time.Hour
+	}
+	if c.JobMaxTimeout < 0 {
+		c.JobMaxTimeout = 0
+	}
+	if c.JobMaxTimeout > 0 && (c.JobTimeout < 0 || c.JobTimeout > c.JobMaxTimeout) {
+		c.JobTimeout = c.JobMaxTimeout
 	}
 	if len(c.Shell) == 0 {
 		c.Shell = defaultShell()
@@ -140,6 +165,17 @@ func Register(s *mcp.Server, cfg Config) ([]string, error) {
 		}
 	}
 	return names, nil
+}
+
+// WatchJobs stops background jobs that pass their time limit, checking
+// every minute until ctx ends. It covers the jobs of every gomcp process
+// that shares cfg's data directory. With bash turned off it returns at once.
+func WatchJobs(ctx context.Context, cfg Config) {
+	r := newRegistry(nil, cfg)
+	if !r.enabled("bash", true) {
+		return
+	}
+	r.jobs.watch(ctx, time.Minute, r.cfg.Logger)
 }
 
 // List describes every tool and whether cfg enables it.

@@ -218,7 +218,7 @@ func TestTmuxTargetsAreExact(t *testing.T) {
 	if err := os.WriteFile(m.dir+"/next", []byte("10"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	live, err := m.start(ctx, "sleep 60", t.TempDir())
+	live, err := m.start(ctx, "sleep 60", t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestTmuxTargetsAreExact(t *testing.T) {
 func TestTmuxJobPane(t *testing.T) {
 	m, tm := tmuxManager(t, "pane")
 	ctx := context.Background()
-	j, err := m.start(ctx, "sleep 60", t.TempDir())
+	j, err := m.start(ctx, "sleep 60", t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func TestTmuxDuplicateSession(t *testing.T) {
 	if _, err := tm("-f", os.DevNull, "new-session", "-d", "-s", "gomcp-1", "sleep 300"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.start(context.Background(), "sleep 60", t.TempDir()); err == nil || !strings.Contains(err.Error(), "duplicate session") {
+	if _, err := m.start(context.Background(), "sleep 60", t.TempDir(), 0); err == nil || !strings.Contains(err.Error(), "duplicate session") {
 		t.Fatalf("starting job 1 over another gomcp's session: %v", err)
 	}
 	if _, err := tm("has-session", "-t", "=gomcp-1"); err != nil {
@@ -307,7 +307,7 @@ func TestTmuxDuplicateSession(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := m.start(cancelled, "sleep 60", t.TempDir()); err == nil {
+	if _, err := m.start(cancelled, "sleep 60", t.TempDir(), 0); err == nil {
 		t.Fatal("a start with a cancelled request succeeded")
 	}
 	if b, _ := os.ReadFile(m.dir + "/next"); strings.TrimSpace(string(b)) != "3" {
@@ -335,7 +335,7 @@ func TestTmuxOddPaths(t *testing.T) {
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	j, err := m.start(ctx, "pwd; echo out-ok", cwd)
+	j, err := m.start(ctx, "pwd; echo out-ok", cwd, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ func TestTmuxRelativeDataDir(t *testing.T) {
 	t.Chdir(t.TempDir())
 	m := newJobManager(filepath.Join("state", "jobs"), base.socket, "tmux", []string{"sh", "-c"})
 	ctx := context.Background()
-	j, err := m.start(ctx, "echo rel-ok; exit 3", t.TempDir())
+	j, err := m.start(ctx, "echo rel-ok; exit 3", t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -406,7 +406,7 @@ func TestTmuxStartAfterLastSessionRemoved(t *testing.T) {
 	cwd := t.TempDir()
 	// The window is a few milliseconds wide: sweep across it.
 	for i := 0; i < 40; i++ {
-		j, err := m.start(ctx, "sleep 30", cwd)
+		j, err := m.start(ctx, "sleep 30", cwd, 0)
 		if err != nil {
 			t.Fatalf("start %d: %v", i, err)
 		}
@@ -424,7 +424,7 @@ func TestTmuxStartAfterLastSessionRemoved(t *testing.T) {
 func TestTmuxRemoveAfterJobPaneClosed(t *testing.T) {
 	m, tm := tmuxManager(t, "closed")
 	ctx := context.Background()
-	j, err := m.start(ctx, "sleep 60", t.TempDir())
+	j, err := m.start(ctx, "sleep 60", t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -510,7 +510,7 @@ func TestTmuxSameNameOtherGomcp(t *testing.T) {
 
 	// A job of this gomcp that has exited keeps its (dead) pane, which
 	// still counts as the job's, so removing the job ends its session.
-	j, err := m.start(ctx, "true", t.TempDir())
+	j, err := m.start(ctx, "true", t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -535,7 +535,7 @@ func TestTmuxSameNameOtherGomcp(t *testing.T) {
 func TestTmuxUnknownState(t *testing.T) {
 	m, _ := tmuxManager(t, "unknown")
 	ctx := context.Background()
-	j, err := m.start(ctx, "sleep 60", t.TempDir())
+	j, err := m.start(ctx, "sleep 60", t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -580,7 +580,7 @@ func TestStateJobEndsDuringCheck(t *testing.T) {
 	check := func(t *testing.T, m *jobManager) {
 		ctx := context.Background()
 		gate := filepath.Join(t.TempDir(), "go")
-		j, err := m.start(ctx, "while [ ! -e '"+gate+"' ]; do sleep 0.02; done; exit 3", t.TempDir())
+		j, err := m.start(ctx, "while [ ! -e '"+gate+"' ]; do sleep 0.02; done; exit 3", t.TempDir(), 0)
 		if err != nil {
 			t.Fatal(err)
 		}

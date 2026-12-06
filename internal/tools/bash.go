@@ -5,32 +5,31 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type bashIn struct {
 	Command    string `json:"command" jsonschema:"the shell command to run"`
-	Timeout    int    `json:"timeout,omitempty" jsonschema:"seconds before the command and everything it started are killed"`
+	Timeout    int    `json:"timeout,omitempty" jsonschema:"seconds before the command and everything it started are killed. With background: the job's time limit, -1 for none"`
 	Cwd        string `json:"cwd,omitempty" jsonschema:"working directory (default: the server user's home)"`
 	Background bool   `json:"background,omitempty" jsonschema:"start the command as a background job and return its id at once: for long-running or interactive commands (servers, scans, REPLs, msfconsole, ssh)"`
 }
 
 func (r *registry) addBash() {
 	shell := strings.Join(r.cfg.Shell, " ")
-	def, max := int(r.cfg.DefaultTimeout/time.Second), int(r.cfg.MaxTimeout/time.Second)
 	add(r, &mcp.Tool{
 		Name:  "bash",
 		Title: "Run a shell command",
 		Description: fmt.Sprintf("Run a shell command with `%s` and return its combined stdout and stderr, "+
 			"followed by the exit code. Each call is a fresh non-interactive shell: cd and exported "+
 			"variables do not persist, so chain commands with && or pass cwd. stdin is empty. Use sudo for "+
-			"root. The command and its children are killed after timeout seconds (default %d, max %d). "+
+			"root. The command and its children are killed after timeout seconds (default %s, max %s). "+
 			"Long output is elided from the middle. For anything long-running or interactive set "+
 			"background: the command becomes a job (in tmux when installed, so a person can watch) that "+
-			"you read with job_output, type into with job_input and stop with job_kill. Prefer the "+
-			"dedicated tools (read_file, edit_file, search_text, wait_for, journal, ...) when one fits.", shell, def, max),
+			"you read with job_output, type into with job_input and stop with job_kill. %s Prefer the "+
+			"dedicated tools (read_file, edit_file, search_text, wait_for, journal, ...) when one fits.",
+			shell, FormatDuration(r.cfg.DefaultTimeout), FormatDuration(r.cfg.MaxTimeout), jobLimitText(r.cfg)),
 		Annotations: &mcp.ToolAnnotations{Title: "Run a shell command", DestructiveHint: ptr(true), OpenWorldHint: ptr(true)},
 	}, true, func(ctx context.Context, in bashIn) (string, error) {
 		if strings.TrimSpace(in.Command) == "" {

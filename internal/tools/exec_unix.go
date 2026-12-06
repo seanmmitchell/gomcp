@@ -74,6 +74,17 @@ func signalGroup(pid int, sig string) error {
 	return nil
 }
 
+// groupAlive reports whether the process group pgid still has a member:
+// one that outlived the group's leader (a tmux job's shell) is still the
+// job.
+func groupAlive(pgid int) bool {
+	if pgid <= 0 {
+		return false
+	}
+	err := syscall.Kill(-pgid, 0)
+	return err == nil || err == syscall.EPERM
+}
+
 // processAlive reports whether pid exists.
 func processAlive(pid int) bool {
 	if pid <= 0 {
