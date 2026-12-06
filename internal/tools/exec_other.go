@@ -31,6 +31,9 @@ func signalGroup(pid int, _ string) error {
 	return p.Kill()
 }
 
+// groupAlive is false: there are no process groups to outlive a leader.
+func groupAlive(int) bool { return false }
+
 // processAlive reports whether pid exists.
 func processAlive(pid int) bool {
 	if pid <= 0 {

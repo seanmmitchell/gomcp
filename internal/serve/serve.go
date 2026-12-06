@@ -88,7 +88,7 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
-		// No write timeout: a bash call may run for up to an hour.
+		// No write timeout: a bash call may run for up to a day (--max-timeout).
 	}
 	scheme := "http"
 	if o.TLSCert != "" {

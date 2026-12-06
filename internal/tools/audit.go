@@ -87,6 +87,23 @@ func ParseSince(s string) (time.Duration, error) {
 	return d, nil
 }
 
+// FormatDuration writes d the way ParseSince reads it: 7d for whole days
+// from two days up, else 15m, 24h, 1h30m or 90s.
+func FormatDuration(d time.Duration) string {
+	const day = 24 * time.Hour
+	if d >= 2*day && d%day == 0 {
+		return fmt.Sprintf("%dd", d/day)
+	}
+	s := d.String()
+	if t, ok := strings.CutSuffix(s, "m0s"); ok {
+		s = t + "m"
+	}
+	if t, ok := strings.CutSuffix(s, "h0m"); ok {
+		s = t + "h"
+	}
+	return s
+}
+
 func (r *registry) auditLog(ctx context.Context, in auditIn) (string, error) {
 	q := AuditQuery{ID: in.ID, Tool: in.Tool, Host: in.Host, Failed: in.Failed, Contains: in.Contains, Limit: in.Limit}
 	if in.ID == 0 {

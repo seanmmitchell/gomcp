@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"text/tabwriter"
@@ -68,7 +69,7 @@ func (r *registry) addJobs() {
 		Name:  "job_list",
 		Title: "List background jobs",
 		Description: "List background jobs (from this and earlier sessions) with id, state, exit code, age, " +
-			"working directory and command, plus the tmux command a person can use to watch each one.",
+			"time limit, working directory and command, plus the tmux command a person can use to watch each one.",
 	}, false, r.jobList)
 }
 
@@ -152,16 +153,17 @@ func (r *registry) jobKill(ctx context.Context, in jobKillIn) (string, error) {
 }
 
 func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
+	r.jobs.expire(ctx) // so no job past its limit is listed as running
 	jobs := r.jobs.list()
 	if len(jobs) == 0 {
 		return "no background jobs (start one with bash and background: true)", nil
 	}
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tSTATE\tAGE\tCWD\tCOMMAND")
+	fmt.Fprintln(tw, "ID\tSTATE\tAGE\tLIMIT\tCWD\tCOMMAND")
 	for _, j := range jobs {
 		st := r.jobs.state(ctx, j)
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\n", j.ID, st.Text, duration(time.Since(j.Started)), j.Cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st), j.Cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
 	}
 	tw.Flush()
 	backend := "tmux: watch a job with `tmux -L " + r.jobs.socket + " attach -t '=gomcp-<id>'` as " + currentUser()
@@ -171,9 +173,56 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	return b.String() + "[" + backend + "]", nil
 }
 
+// limitText is a job's time limit for job_list: what is left while it
+// runs.
+func limitText(j jobMeta, st jobState) string {
+	switch {
+	case j.Deadline == nil:
+		return "none"
+	case !st.Running && !st.Unknown:
+		return FormatDuration(j.limit())
+	}
+	if left := time.Until(*j.Deadline); left > 0 {
+		return duration(left) + " left"
+	}
+	return "due"
+}
+
+// jobLimitText tells the model how long background jobs may run.
+func jobLimitText(cfg Config) string {
+	def, max := cfg.JobTimeout, cfg.JobMaxTimeout
+	switch {
+	case def < 0:
+		return "A job runs until it ends or is stopped; timeout gives it a time limit."
+	case max > 0:
+		return fmt.Sprintf("A job is stopped after %s, or after timeout seconds (at most %s).", FormatDuration(def), FormatDuration(max))
+	}
+	return fmt.Sprintf("A job is stopped after %s, or after timeout seconds; timeout -1 lets it run with no limit, "+
+		"for something that must keep going after your work is done.", FormatDuration(def))
+}
+
+// jobLimit is the time limit of a job started with timeout sec (0: the
+// default, negative: none), or 0 for no limit. note says why the server
+// gave it a shorter one.
+func (r *registry) jobLimit(sec int) (limit time.Duration, note string) {
+	limit = max(r.cfg.JobTimeout, 0)
+	switch {
+	case sec < 0:
+		limit = 0
+	case sec > 0:
+		// Capped before multiplying, so a huge value cannot overflow.
+		limit = time.Duration(min(int64(sec), int64(math.MaxInt64/time.Second))) * time.Second
+	}
+	if c := r.cfg.JobMaxTimeout; c > 0 && (limit == 0 || limit > c) {
+		return c, "this server allows at most " + FormatDuration(c)
+	}
+	return limit, ""
+}
+
 // startBackground is bash with background set.
 func (r *registry) startBackground(ctx context.Context, in bashIn) (string, error) {
-	j, err := r.jobs.start(ctx, in.Command, expandPath(in.Cwd))
+	limit, note := r.jobLimit(in.Timeout)
+	j, err := r.jobs.start(ctx, in.Command, expandPath(in.Cwd), limit)
 	if err != nil {
 		return "", err
 	}
@@ -185,8 +234,14 @@ func (r *registry) startBackground(ctx context.Context, in bashIn) (string, erro
 	if hint := r.jobs.attachHint(j); hint != "" {
 		msg += fmt.Sprintf(" A person can watch it with: %s (as %s)", hint, currentUser())
 	}
-	if in.Timeout > 0 {
-		msg += " Note: timeout does not apply to background jobs."
+	if j.Deadline != nil {
+		msg += fmt.Sprintf(" It is stopped after %s, at %s", FormatDuration(limit), j.Deadline.Format(time.RFC3339))
+		if note != "" {
+			msg += " (" + note + ")"
+		}
+		msg += "."
+	} else {
+		msg += " It has no time limit: stop it with job_kill once it is no longer needed."
 	}
 	return msg + "\n" + first, nil
 }
