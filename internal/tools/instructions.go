@@ -16,7 +16,13 @@ func Instructions(h Host, cfg Config, extra string) string {
 		b.WriteString("This server is read-only: there is no shell, and files cannot be written. ")
 	} else {
 		b.WriteString("Each bash call is a fresh non-interactive `" + strings.Join(cfg.Shell, " ") +
-			"`; state like cd or exported variables does not persist between calls, so chain with && or pass cwd. ")
+			"`; state like cd or exported variables does not persist between calls, so chain with && or pass cwd. " +
+			"Run long or interactive commands (servers, scans, REPLs, msfconsole, ssh) with bash background: true " +
+			"and drive them with job_output, job_input and job_kill. ")
+	}
+	b.WriteString("Use wait_for instead of sleep loops to wait for a service, port, URL, log line or job. ")
+	if cfg.Audit != nil && !slices.Contains(cfg.Disabled, "audit_log") {
+		b.WriteString("Every tool call is recorded; audit_log shows what earlier sessions did on this host. ")
 	}
 	b.WriteString("Relative paths are resolved against " + h.Home + ". " +
 		"Prefer the dedicated tools (guest_health, read_file, edit_file, search_text, journal, service_status, ...) " +

@@ -1,0 +1,188 @@
+package tools
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type jobOutputIn struct {
+	ID       int    `json:"id" jsonschema:"job id from bash (background) or job_list"`
+	Offset   *int64 `json:"offset,omitempty" jsonschema:"byte offset to read from (default: continue after the last read; 0 rereads everything)"`
+	Wait     int    `json:"wait,omitempty" jsonschema:"seconds to wait for new output, a wait_for match or the job's end (default 0, max 300)"`
+	WaitFor  string `json:"wait_for,omitempty" jsonschema:"regular expression: stop waiting once the new output matches it, e.g. a prompt such as 'msf6.*> $'"`
+	Screen   bool   `json:"screen,omitempty" jsonschema:"return the visible terminal screen instead of the output stream (tmux jobs; for full-screen programs like top or vim)"`
+	MaxBytes int    `json:"max_bytes,omitempty" jsonschema:"most bytes of output to return (default: the server limit)"`
+}
+
+type jobInputIn struct {
+	ID      int      `json:"id" jsonschema:"job id"`
+	Input   string   `json:"input,omitempty" jsonschema:"text to type into the job"`
+	NoEnter bool     `json:"no_enter,omitempty" jsonschema:"do not press Enter after input"`
+	Keys    []string `json:"keys,omitempty" jsonschema:"keys to press after the input, as tmux names: C-c, C-d, C-z, Escape, Tab, Up, Down, F1, ..."`
+	Wait    int      `json:"wait,omitempty" jsonschema:"seconds to wait for the reply (default 2, max 300)"`
+	WaitFor string   `json:"wait_for,omitempty" jsonschema:"regular expression: return as soon as the new output matches it"`
+}
+
+type jobKillIn struct {
+	ID     int    `json:"id" jsonschema:"job id"`
+	Signal string `json:"signal,omitempty" jsonschema:"INT, TERM (default), KILL, HUP, QUIT, USR1 or USR2; sent to the job's whole process group"`
+	Remove bool   `json:"remove,omitempty" jsonschema:"also delete the finished job's session and output"`
+}
+
+type jobListIn struct{}
+
+func (r *registry) addJobs() {
+	add(r, &mcp.Tool{
+		Name:  "job_output",
+		Title: "Read a background job's output",
+		Description: "Read new output from a background job (started by bash with background set), with its " +
+			"state and exit code once it ends. Each call continues where the last one stopped; offset rereads. " +
+			"wait and wait_for block until output arrives, a pattern such as a prompt appears, or the job " +
+			"ends. screen returns the visible terminal of a tmux job.",
+	}, false, r.jobOutput)
+
+	add(r, &mcp.Tool{
+		Name:  "job_input",
+		Title: "Type into a background job",
+		Description: "Send input to a running background job, as typed at its terminal: a line of text " +
+			"(Enter is pressed unless no_enter) and/or keys such as C-c. Drives REPLs, msfconsole, ssh, " +
+			"database shells and prompts. Returns the job's reply, waiting up to wait seconds or until " +
+			"wait_for matches.",
+	}, true, r.jobInput)
+
+	add(r, &mcp.Tool{
+		Name:  "job_kill",
+		Title: "Stop a background job",
+		Description: "Send a signal (TERM by default) to a background job's whole process group and report " +
+			"whether it ended. remove also deletes a finished job's session and output. To interrupt a " +
+			"program gently use job_input with keys [\"C-c\"].",
+	}, true, r.jobKill)
+
+	add(r, &mcp.Tool{
+		Name:  "job_list",
+		Title: "List background jobs",
+		Description: "List background jobs (from this and earlier sessions) with id, state, exit code, age, " +
+			"working directory and command, plus the tmux command a person can use to watch each one.",
+	}, false, r.jobList)
+}
+
+func (r *registry) job(id int) (jobMeta, error) {
+	if id <= 0 {
+		return jobMeta{}, fmt.Errorf("id is required (job_list shows the jobs)")
+	}
+	return r.jobs.load(id)
+}
+
+func (r *registry) waitDuration(sec, def int) time.Duration {
+	if sec <= 0 {
+		sec = def
+	}
+	return time.Duration(min(sec, 300)) * time.Second
+}
+
+func compileOptional(expr, name string) (*regexp.Regexp, error) {
+	if expr == "" {
+		return nil, nil
+	}
+	re, err := regexp.Compile(expr)
+	if err != nil {
+		return nil, fmt.Errorf("bad %s pattern: %w", name, err)
+	}
+	return re, nil
+}
+
+func (r *registry) jobOutput(ctx context.Context, in jobOutputIn) (string, error) {
+	j, err := r.job(in.ID)
+	if err != nil {
+		return "", err
+	}
+	until, err := compileOptional(in.WaitFor, "wait_for")
+	if err != nil {
+		return "", err
+	}
+	maxBytes := r.cfg.MaxOutput
+	if in.MaxBytes > 0 {
+		maxBytes = min(in.MaxBytes, r.cfg.MaxOutput)
+	}
+	wait := time.Duration(0)
+	if in.Wait > 0 || until != nil {
+		wait = r.waitDuration(in.Wait, 30)
+	}
+	return r.jobs.output(ctx, j, outputOpts{Offset: in.Offset, Wait: wait, Until: until, Screen: in.Screen, Max: maxBytes})
+}
+
+func (r *registry) jobInput(ctx context.Context, in jobInputIn) (string, error) {
+	j, err := r.job(in.ID)
+	if err != nil {
+		return "", err
+	}
+	if in.Input == "" && len(in.Keys) == 0 && in.NoEnter {
+		return "", fmt.Errorf("nothing to send: give input or keys")
+	}
+	until, err := compileOptional(in.WaitFor, "wait_for")
+	if err != nil {
+		return "", err
+	}
+	// Discard output from before this input, so the reply stands alone.
+	if _, err := r.jobs.output(ctx, j, outputOpts{Max: 1}); err != nil {
+		return "", err
+	}
+	if err := r.jobs.input(ctx, j, in.Input, !in.NoEnter, in.Keys); err != nil {
+		return "", err
+	}
+	return r.jobs.output(ctx, j, outputOpts{Wait: r.waitDuration(in.Wait, 2), Until: until, Max: r.cfg.MaxOutput})
+}
+
+func (r *registry) jobKill(ctx context.Context, in jobKillIn) (string, error) {
+	j, err := r.job(in.ID)
+	if err != nil {
+		return "", err
+	}
+	return r.jobs.kill(ctx, j, in.Signal, in.Remove)
+}
+
+func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
+	jobs := r.jobs.list()
+	if len(jobs) == 0 {
+		return "no background jobs (start one with bash and background: true)", nil
+	}
+	var b strings.Builder
+	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tSTATE\tAGE\tCWD\tCOMMAND")
+	for _, j := range jobs {
+		st := r.jobs.state(ctx, j)
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\n", j.ID, st.Text, duration(time.Since(j.Started)), j.Cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
+	}
+	tw.Flush()
+	backend := "tmux: watch a job with `tmux -L " + r.jobs.socket + " attach -t gomcp-<id>` as " + currentUser()
+	if !r.jobs.tmux {
+		backend = "no tmux: jobs are plain processes; install tmux for attachable, interactive jobs"
+	}
+	return b.String() + "[" + backend + "]", nil
+}
+
+// startBackground is bash with background set.
+func (r *registry) startBackground(ctx context.Context, in bashIn) (string, error) {
+	j, err := r.jobs.start(ctx, in.Command, expandPath(in.Cwd))
+	if err != nil {
+		return "", err
+	}
+	first, err := r.jobs.output(ctx, j, outputOpts{Wait: time.Second, Max: r.cfg.MaxOutput / 4})
+	if err != nil {
+		first = "(could not read output: " + err.Error() + ")"
+	}
+	msg := fmt.Sprintf("started background job %d (%s backend). Use job_output to read it, job_input to type into it and job_kill to stop it.", j.ID, j.Backend)
+	if hint := r.jobs.attachHint(j); hint != "" {
+		msg += fmt.Sprintf(" A person can watch it with: %s (as %s)", hint, currentUser())
+	}
+	if in.Timeout > 0 {
+		msg += " Note: timeout does not apply to background jobs."
+	}
+	return msg + "\n" + first, nil
+}

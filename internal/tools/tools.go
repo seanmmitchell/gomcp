@@ -1,6 +1,7 @@
-// Package tools implements the gomcp tool set: a shell, file tools and
-// read-only views of the host (health, processes, services, the journal,
-// the network and installed packages).
+// Package tools implements the gomcp tool set: a shell with background
+// jobs, file tools, a wait primitive, read-only views of the host (health,
+// processes, services, the journal, the network and installed packages)
+// and the audit log of past tool calls.
 //
 // Tools run as the user the server runs as. Paths may start with ~ and
 // relative paths are resolved against that user's home directory. Every
@@ -12,6 +13,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -26,21 +29,38 @@ type Config struct {
 	// elided from the middle. Default 100000.
 	MaxOutput int
 	// DefaultTimeout and MaxTimeout bound the bash tool. Defaults 5m and 1h.
+	// MaxTimeout also bounds wait_for.
 	DefaultTimeout time.Duration
 	MaxTimeout     time.Duration
 	// Shell is the command the bash tool runs the command string with, e.g.
 	// ["bash", "-lc"]. Empty picks bash -lc, else sh -c (PowerShell on
 	// Windows without bash).
 	Shell []string
-	// ReadOnly disables the tools that change the host: bash, write_file
-	// and edit_file.
+	// ReadOnly disables the tools that change the host: bash and its job
+	// tools, write_file and edit_file.
 	ReadOnly bool
-	// Disabled names tools to leave out.
+	// Disabled names tools to leave out. Disabling bash also disables the
+	// job tools.
 	Disabled []string
 	// Sudo runs the privileged read-only helpers (journalctl, systemctl
 	// status, ss) through `sudo -n` when the server is not root, so they see
 	// every unit, log and socket owner. Needs passwordless sudo.
 	Sudo bool
+	// DataDir holds background job state (DataDir/jobs). Default: a gomcp
+	// directory under the system temp directory.
+	DataDir string
+	// TmuxSocket names the private tmux server jobs run on (tmux -L).
+	// Default "gomcp".
+	TmuxSocket string
+	// JobBackend is "tmux", "pipe" or "auto" (default: tmux when installed).
+	JobBackend string
+	// Audit records every tool call and serves audit_log. Nil records
+	// nothing and leaves audit_log out.
+	Audit Audit
+	// Transport ("stdio" or "http") and Remote (the client address for
+	// stdio, e.g. from SSH_CONNECTION) are stored with each audit record.
+	Transport string
+	Remote    string
 	// Logger receives one line per tool call. Nil discards.
 	Logger *slog.Logger
 }
@@ -61,6 +81,12 @@ func (c Config) withDefaults() Config {
 	if len(c.Shell) == 0 {
 		c.Shell = defaultShell()
 	}
+	if c.DataDir == "" {
+		c.DataDir = filepath.Join(os.TempDir(), "gomcp")
+	}
+	if c.TmuxSocket == "" {
+		c.TmuxSocket = "gomcp"
+	}
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.DiscardHandler)
 	}
@@ -71,29 +97,38 @@ func (c Config) withDefaults() Config {
 type Info struct {
 	Name     string
 	Title    string
-	Mutating bool // changes the host (bash, write_file, edit_file)
+	Mutating bool // changes the host
 	Enabled  bool
 }
 
-// Mutating lists the tools --read-only turns off.
-var Mutating = []string{"bash", "write_file", "edit_file"}
+// Mutating lists the tools --read-only turns off (with job_output and
+// job_list, which need bash).
+var Mutating = []string{"bash", "job_input", "job_kill", "write_file", "edit_file"}
 
 // Names lists every tool in the order they are registered.
 var Names = []string{
-	"guest_health", "bash", "read_file", "write_file", "edit_file",
-	"list_directory", "file_info", "find_files", "search_text",
-	"list_processes", "service_status", "journal", "network_info", "list_packages",
+	"guest_health", "bash", "job_output", "job_input", "job_kill", "job_list", "wait_for",
+	"read_file", "write_file", "edit_file", "list_directory", "file_info", "find_files", "search_text",
+	"list_processes", "service_status", "journal", "network_info", "list_packages", "audit_log",
 }
 
 // Register adds the enabled tools to s and returns their names. It fails on
 // an unknown name in cfg.Disabled.
 func Register(s *mcp.Server, cfg Config) ([]string, error) {
+	switch cfg.JobBackend {
+	case "", "auto", "tmux", "pipe":
+	default:
+		return nil, fmt.Errorf("job backend %q: use auto, tmux or pipe", cfg.JobBackend)
+	}
+	if cfg.JobBackend == "tmux" && !have("tmux") {
+		return nil, fmt.Errorf("job backend tmux: tmux is not installed")
+	}
 	for _, d := range cfg.Disabled {
 		if !slices.Contains(Names, d) {
 			return nil, fmt.Errorf("unknown tool %q (tools: %s)", d, strings.Join(Names, ", "))
 		}
 	}
-	r := &registry{server: s, cfg: cfg.withDefaults()}
+	r := newRegistry(s, cfg)
 	r.addAll()
 	var names []string
 	for _, i := range r.infos {
@@ -106,7 +141,7 @@ func Register(s *mcp.Server, cfg Config) ([]string, error) {
 
 // List describes every tool and whether cfg enables it.
 func List(cfg Config) []Info {
-	r := &registry{cfg: cfg.withDefaults()}
+	r := newRegistry(nil, cfg)
 	r.addAll()
 	return r.infos
 }
@@ -115,17 +150,33 @@ type registry struct {
 	server *mcp.Server // nil when only listing
 	cfg    Config
 	infos  []Info
+	jobs   *jobManager
+	host   string
+}
+
+func newRegistry(s *mcp.Server, cfg Config) *registry {
+	cfg = cfg.withDefaults()
+	host, _ := os.Hostname()
+	return &registry{
+		server: s,
+		cfg:    cfg,
+		jobs:   newJobManager(filepath.Join(cfg.DataDir, "jobs"), cfg.TmuxSocket, cfg.JobBackend, cfg.Shell),
+		host:   host,
+	}
 }
 
 func (r *registry) addAll() {
 	r.addHealth()
 	r.addBash()
+	r.addJobs()
+	r.addWait()
 	r.addFiles()
 	r.addSearch()
 	r.addProcesses()
 	r.addServices()
 	r.addNetwork()
 	r.addPackages()
+	r.addAudit()
 	sort.SliceStable(r.infos, func(a, b int) bool {
 		return slices.Index(Names, r.infos[a].Name) < slices.Index(Names, r.infos[b].Name)
 	})
@@ -135,11 +186,18 @@ func (r *registry) enabled(name string, mutating bool) bool {
 	if mutating && r.cfg.ReadOnly {
 		return false
 	}
+	if strings.HasPrefix(name, "job_") && !r.enabled("bash", true) {
+		return false // jobs are started by bash
+	}
+	if name == "audit_log" && r.cfg.Audit == nil {
+		return false
+	}
 	return !slices.Contains(r.cfg.Disabled, name)
 }
 
 // add registers one tool whose handler returns text. A returned error
-// becomes a tool error result (isError) carrying the message.
+// becomes a tool error result (isError) carrying the message. Every call
+// is logged and, with an Audit store, recorded.
 func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Context, In) (string, error)) {
 	on := r.enabled(t.Name, mutating)
 	r.infos = append(r.infos, Info{Name: t.Name, Title: t.Title, Mutating: mutating, Enabled: on})
@@ -156,17 +214,68 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 	mcp.AddTool(r.server, t, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 		start := time.Now()
 		out, err := fn(ctx, in)
-		args := ""
+		elapsed := time.Since(start)
+		var args string
 		if req != nil && req.Params != nil {
-			args = clip(string(req.Params.Arguments), 512)
+			args = string(req.Params.Arguments)
 		}
 		if err != nil {
-			log.Warn("tool call failed", "tool", t.Name, "args", args, "duration", time.Since(start).Round(time.Millisecond), "error", err)
+			log.Warn("tool call failed", "tool", t.Name, "args", clip(args, 512), "duration", elapsed.Round(time.Millisecond), "error", err)
+		} else {
+			out = clip(out, max)
+			log.Info("tool call", "tool", t.Name, "args", clip(args, 512), "duration", elapsed.Round(time.Millisecond), "bytes", len(out))
+		}
+		r.record(req, t.Name, args, start, elapsed, out, err)
+		if err != nil {
 			return nil, nil, err
 		}
-		log.Info("tool call", "tool", t.Name, "args", args, "duration", time.Since(start).Round(time.Millisecond), "bytes", len(out))
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: clip(out, max)}}}, nil, nil
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: out}}}, nil, nil
 	})
+}
+
+// RemoteHeader carries the HTTP client's address from the transport to the
+// audit record (the transport sets it; clients cannot).
+const RemoteHeader = "X-Gomcp-Remote-Addr"
+
+// record stores one call in the audit log, if there is one. A failure to
+// record is logged, never returned: auditing must not break the tools.
+func (r *registry) record(req *mcp.CallToolRequest, tool, args string, start time.Time, elapsed time.Duration, out string, callErr error) {
+	if r.cfg.Audit == nil {
+		return
+	}
+	c := CallRecord{
+		Started:   start.UTC(),
+		Duration:  elapsed,
+		Host:      r.host,
+		Tool:      tool,
+		Args:      args,
+		OK:        callErr == nil,
+		Output:    out,
+		Transport: r.cfg.Transport,
+		Remote:    r.cfg.Remote,
+	}
+	if callErr != nil {
+		c.Error = callErr.Error()
+	}
+	if req != nil {
+		if req.Extra != nil && req.Extra.Header != nil {
+			if a := req.Extra.Header.Get(RemoteHeader); a != "" {
+				c.Remote = a
+			}
+		}
+		if req.Session != nil {
+			c.Session = req.Session.ID()
+			if p := req.Session.InitializeParams(); p != nil && p.ClientInfo != nil {
+				c.Client = strings.TrimSpace(p.ClientInfo.Name + " " + p.ClientInfo.Version)
+			}
+		}
+	}
+	// Record even when the client went away mid-call.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.cfg.Audit.Record(ctx, c); err != nil {
+		r.cfg.Logger.Warn("audit: recording the call failed", "tool", tool, "error", err)
+	}
 }
 
 func ptr[T any](v T) *T { return &v }

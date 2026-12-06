@@ -7,6 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/seanmmitchell/gomcp/internal/audit"
+	"github.com/seanmmitchell/gomcp/internal/tools"
 )
 
 func runArgs(args ...string) (int, string, string) {
@@ -23,7 +27,7 @@ func TestCommands(t *testing.T) {
 		t.Errorf("token: %d %q", code, out)
 	}
 	code, out, _ := runArgs("tools", "--read-only")
-	if code != 0 || !strings.Contains(out, "guest_health") || strings.Count(out, "\n") != 15 {
+	if code != 0 || !strings.Contains(out, "guest_health") || strings.Count(out, "\n") != 21 {
 		t.Errorf("tools: %d\n%s", code, out)
 	}
 	if !strings.Contains(out, "bash            no") {
@@ -81,5 +85,40 @@ func TestEnvDefaults(t *testing.T) {
 	cfg := o.toolsConfig(nil)
 	if !cfg.ReadOnly || len(cfg.Disabled) != 2 || cfg.Disabled[1] != "list_packages" || cfg.MaxOutput != 7000 {
 		t.Errorf("config from env and flags = %+v", cfg)
+	}
+}
+
+func TestAuditCommand(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GOMCP_DATA_DIR", dir)
+	if code, _, errOut := runArgs("audit"); code != 1 || !strings.Contains(errOut, "no audit database") {
+		t.Fatalf("audit without a database: %d %q", code, errOut)
+	}
+	st, err := audit.Open(context.Background(), audit.Options{Driver: "sqlite", DSN: filepath.Join(dir, "audit.db"), MaxOutput: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Record(context.Background(), tools.CallRecord{Started: time.Now(), Host: "h1", Tool: "bash", Args: `{"command":"uptime"}`, OK: true, Output: "up 3 days"})
+	st.Record(context.Background(), tools.CallRecord{Started: time.Now(), Host: "h1", Tool: "read_file", Args: `{"path":"/x"}`, Error: "no such file"})
+	st.Close()
+
+	code, out, errOut := runArgs("audit")
+	if code != 0 || !strings.Contains(out, "bash") || !strings.Contains(out, "read_file") {
+		t.Fatalf("audit: %d %q %q", code, out, errOut)
+	}
+	if _, out, _ := runArgs("audit", "--failed"); strings.Contains(out, "uptime") || !strings.Contains(out, "FAILED") {
+		t.Errorf("audit --failed:\n%s", out)
+	}
+	if _, out, _ := runArgs("audit", "--id", "1"); !strings.Contains(out, "up 3 days") {
+		t.Errorf("audit --id 1:\n%s", out)
+	}
+	if code, _, _ := runArgs("audit", "--id", "9"); code != 1 {
+		t.Errorf("audit --id 9: exit %d, want 1", code)
+	}
+	if code, _, _ := runArgs("audit", "--audit-db", "off"); code != 1 {
+		t.Errorf("audit with the log off: exit %d, want 1", code)
+	}
+	if code, _, errOut := runArgs("serve", "--audit-db", "mongo"); code != 1 || !strings.Contains(errOut, "unknown audit database") {
+		t.Errorf("serve --audit-db mongo: %d %q", code, errOut)
 	}
 }

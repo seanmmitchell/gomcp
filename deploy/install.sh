@@ -38,6 +38,7 @@ done
 
 [ "$(id -u)" -eq 0 ] || die "run as root (sudo)"
 command -v systemctl >/dev/null || die "systemd is required"
+command -v tmux >/dev/null || echo "install.sh: note: tmux is not installed, so background jobs get no terminal to attach to (apt install tmux)" >&2
 [ -n "$user" ] || die "--user is required"
 id "$user" >/dev/null 2>&1 || die "no such user: $user"
 

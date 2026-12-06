@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,6 +18,12 @@ import (
 func connect(t *testing.T, cfg Config) *mcp.ClientSession {
 	t.Helper()
 	ctx := context.Background()
+	if cfg.DataDir == "" {
+		cfg.DataDir = t.TempDir()
+	}
+	if cfg.TmuxSocket == "" {
+		cfg.TmuxSocket = fmt.Sprintf("gomcp-test-%d", time.Now().UnixNano())
+	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "test"}, nil)
 	if _, err := Register(srv, cfg); err != nil {
 		t.Fatal(err)
@@ -77,7 +84,7 @@ func contains(t *testing.T, got string, want ...string) {
 }
 
 func TestToolList(t *testing.T) {
-	cs := connect(t, Config{})
+	cs := connect(t, Config{Audit: &memAudit{}})
 	res, err := cs.ListTools(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -95,26 +102,36 @@ func TestToolList(t *testing.T) {
 	slices.Sort(names)
 	want := slices.Clone(Names)
 	slices.Sort(want)
-	if !slices.Equal(names, want) || len(names) != 14 {
-		t.Fatalf("tools = %v, want the 14 %v", names, want)
+	if !slices.Equal(names, want) || len(names) != 20 {
+		t.Fatalf("tools = %v, want the 20 %v", names, want)
 	}
 
-	ro := connect(t, Config{ReadOnly: true, Disabled: []string{"journal"}})
+	// Without an audit store there is no audit_log.
+	res, err = connect(t, Config{}).ListTools(context.Background(), nil)
+	if err != nil || len(res.Tools) != 19 {
+		t.Fatalf("without audit: %d tools (%v), want 19", len(res.Tools), err)
+	}
+
+	// Read-only drops bash, the job tools and the file writers.
+	ro := connect(t, Config{ReadOnly: true, Disabled: []string{"journal"}, Audit: &memAudit{}})
 	res, err = ro.ListTools(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Tools) != 10 {
-		t.Fatalf("read-only without journal: %d tools, want 10", len(res.Tools))
+	if len(res.Tools) != 12 {
+		t.Fatalf("read-only without journal: %d tools, want 12", len(res.Tools))
 	}
 	for _, tool := range res.Tools {
-		if slices.Contains(Mutating, tool.Name) || tool.Name == "journal" {
+		if slices.Contains(Mutating, tool.Name) || strings.HasPrefix(tool.Name, "job_") || tool.Name == "journal" {
 			t.Fatalf("%s should be disabled", tool.Name)
 		}
 	}
 
 	if _, err := Register(nil, Config{Disabled: []string{"nope"}}); err == nil {
 		t.Fatal("an unknown disabled tool was accepted")
+	}
+	if _, err := Register(nil, Config{JobBackend: "screen"}); err == nil {
+		t.Fatal("an unknown job backend was accepted")
 	}
 }
 
@@ -135,11 +152,16 @@ func TestFileTools(t *testing.T) {
 	fails(t, cs, "read_file", map[string]any{"path": path, "offset": 9}, "past the end")
 	fails(t, cs, "read_file", map[string]any{"path": dir}, "is a directory")
 
-	contains(t, ok(t, cs, "edit_file", map[string]any{"path": path, "old_text": "beta", "new_text": "BETA"}), "replaced 1 occurrence", "line 2")
+	dry := ok(t, cs, "edit_file", map[string]any{"path": path, "old_text": "beta", "new_text": "BETA", "dry_run": true})
+	contains(t, dry, "dry run, nothing written", "@@ -1,4 +1,4 @@", "-beta\n+BETA", " alpha\n")
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), "beta") {
+		t.Fatal("dry run changed the file")
+	}
+	contains(t, ok(t, cs, "edit_file", map[string]any{"path": path, "old_text": "beta", "new_text": "BETA"}), "replaced 1 occurrence", "line 2", "-beta\n+BETA")
 	fails(t, cs, "edit_file", map[string]any{"path": path, "old_text": "nothere", "new_text": "x"}, "not found")
 	ok(t, cs, "write_file", map[string]any{"path": path, "content": "a a a\n"})
 	fails(t, cs, "edit_file", map[string]any{"path": path, "old_text": "a", "new_text": "b"}, "occurs 3 times")
-	contains(t, ok(t, cs, "edit_file", map[string]any{"path": path, "old_text": "a", "new_text": "b", "replace_all": true}), "replaced 3 occurrences")
+	contains(t, ok(t, cs, "edit_file", map[string]any{"path": path, "old_text": "a", "new_text": "b", "replace_all": true}), "replaced 3 occurrences", "-a a a\n+b b b")
 	if b, _ := os.ReadFile(path); string(b) != "b b b\n" {
 		t.Fatalf("after replace_all: %q", b)
 	}
@@ -315,5 +337,6 @@ func TestInstructions(t *testing.T) {
 	h := Host{Hostname: "box", OS: "Kali GNU/Linux Rolling", Arch: "amd64", CPUs: 4, MemTotal: 16 << 30, User: "localadmin", Sudo: "passwordless", Home: "/home/localadmin"}
 	got := Instructions(h, Config{Shell: []string{"bash", "-lc"}}, "Ollama is at 10.0.0.4.")
 	contains(t, got, "box (Kali GNU/Linux Rolling, amd64, 4 vCPU, 16GB RAM)", "passwordless sudo", "`bash -lc`", "/home/localadmin", "Ollama is at 10.0.0.4.")
-	contains(t, Instructions(h, Config{ReadOnly: true}, ""), "read-only")
+	contains(t, Instructions(h, Config{ReadOnly: true}, ""), "read-only", "wait_for")
+	contains(t, Instructions(h, Config{Audit: &memAudit{}}, ""), "background: true", "audit_log")
 }

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aymanbagabas/go-udiff"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -39,6 +40,7 @@ type editIn struct {
 	OldText    string `json:"old_text" jsonschema:"exact text to replace, including whitespace and indentation; must occur exactly once unless replace_all is set"`
 	NewText    string `json:"new_text" jsonschema:"replacement text (empty deletes old_text)"`
 	ReplaceAll bool   `json:"replace_all,omitempty" jsonschema:"replace every occurrence"`
+	DryRun     bool   `json:"dry_run,omitempty" jsonschema:"show the diff without changing the file"`
 }
 
 type listIn struct {
@@ -70,8 +72,9 @@ func (r *registry) addFiles() {
 	add(r, &mcp.Tool{
 		Name:  "edit_file",
 		Title: "Edit a file",
-		Description: "Replace exact text in a file. old_text must match the file exactly (whitespace included) " +
-			"and occur exactly once, unless replace_all is set; read the file first. The file keeps its " +
+		Description: "Replace exact text in a file and return a unified diff of the change. old_text must " +
+			"match the file exactly (whitespace included) and occur exactly once, unless replace_all is set; " +
+			"read the file first. Set dry_run to preview the diff without writing. The file keeps its " +
 			"permissions. Files with CRLF line endings match old_text written with LF.",
 	}, true, r.editFile)
 
@@ -298,19 +301,35 @@ func (r *registry) editFile(_ context.Context, in editIn) (string, error) {
 		return "", fmt.Errorf("old_text occurs %d times in %s: include more surrounding text to make it unique, or set replace_all", count, path)
 	}
 	line := strings.Count(text[:strings.Index(text, old)], "\n") + 1
+	edited := strings.Replace(text, old, repl, 1)
 	if in.ReplaceAll {
-		text = strings.ReplaceAll(text, old, repl)
-	} else {
-		text = strings.Replace(text, old, repl, 1)
+		edited = strings.ReplaceAll(text, old, repl)
 	}
-	// WriteFile truncates the existing file, which keeps its mode and owner.
-	if err := os.WriteFile(path, []byte(text), st.Mode().Perm()); err != nil {
+	verb := "replaced"
+	if in.DryRun {
+		verb = "dry run, nothing written: would replace"
+	} else if err := os.WriteFile(path, []byte(edited), st.Mode().Perm()); err != nil {
+		// WriteFile truncates the existing file, which keeps its mode and owner.
 		return "", pathErr(err)
 	}
-	if count == 1 {
-		return fmt.Sprintf("replaced 1 occurrence in %s (line %d)", path, line), nil
+	summary := fmt.Sprintf("%s 1 occurrence in %s (line %d)", verb, path, line)
+	if count > 1 {
+		summary = fmt.Sprintf("%s %d occurrences in %s (first at line %d)", verb, count, path, line)
 	}
-	return fmt.Sprintf("replaced %d occurrences in %s (first at line %d)", count, path, line), nil
+	return summary + "\n\n" + unifiedDiff(path, text, edited, r.cfg.MaxOutput/2), nil
+}
+
+// unifiedDiff renders the change from before to after as a unified diff
+// with three lines of context, clipped to max bytes. CRLF is shown as LF.
+func unifiedDiff(path, before, after string, max int) string {
+	before = strings.ReplaceAll(before, "\r\n", "\n")
+	after = strings.ReplaceAll(after, "\r\n", "\n")
+	p := filepath.ToSlash(path)
+	d := udiff.Unified("a/"+strings.TrimPrefix(p, "/"), "b/"+strings.TrimPrefix(p, "/"), before, after)
+	if d == "" {
+		return "(no textual change)"
+	}
+	return clip(strings.TrimRight(d, "\n"), max)
 }
 
 func (r *registry) listDirectory(ctx context.Context, in listIn) (string, error) {

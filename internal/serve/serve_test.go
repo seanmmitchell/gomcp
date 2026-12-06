@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,13 +17,32 @@ import (
 
 const token = "s3cret-token"
 
-func newServer(t *testing.T) *mcp.Server {
+func newServer(t *testing.T) *mcp.Server { return newAuditedServer(t, nil) }
+
+func newAuditedServer(t *testing.T, a tools.Audit) *mcp.Server {
 	t.Helper()
 	s := mcp.NewServer(&mcp.Implementation{Name: "gomcp-test", Version: "test"}, &mcp.ServerOptions{Instructions: "test host"})
-	if _, err := tools.Register(s, tools.Config{}); err != nil {
+	if _, err := tools.Register(s, tools.Config{Audit: a, Transport: "http", DataDir: t.TempDir()}); err != nil {
 		t.Fatal(err)
 	}
 	return s
+}
+
+// recorder keeps audit records in memory.
+type recorder struct {
+	mu   sync.Mutex
+	recs []tools.CallRecord
+}
+
+func (r *recorder) Record(_ context.Context, c tools.CallRecord) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.recs = append(r.recs, c)
+	return nil
+}
+
+func (r *recorder) Query(context.Context, tools.AuditQuery) ([]tools.CallRecord, error) {
+	return nil, nil
 }
 
 // withToken adds the bearer header to every request.
@@ -34,6 +54,7 @@ type withToken struct {
 func (w withToken) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	r.Header.Set("Authorization", "Bearer "+w.token)
+	r.Header.Set(tools.RemoteHeader, "203.0.113.66:1") // must be overwritten
 	return w.next.RoundTrip(r)
 }
 
@@ -52,7 +73,8 @@ func TestHandlerAuth(t *testing.T) {
 	if _, err := Handler(newServer(t), HTTPOptions{}); err == nil {
 		t.Fatal("a handler without a token was created")
 	}
-	h, err := Handler(newServer(t), HTTPOptions{Token: token})
+	rec := &recorder{}
+	h, err := Handler(newAuditedServer(t, rec), HTTPOptions{Token: token})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,8 +120,8 @@ func TestHandlerAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Tools) != 14 {
-		t.Errorf("%d tools over HTTP, want 14", len(list.Tools))
+	if len(list.Tools) != len(tools.Names) {
+		t.Errorf("%d tools over HTTP, want %d", len(list.Tools), len(tools.Names))
 	}
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "guest_health"})
 	if err != nil || res.IsError {
@@ -107,6 +129,16 @@ func TestHandlerAuth(t *testing.T) {
 	}
 	if text := res.Content[0].(*mcp.TextContent).Text; !strings.HasPrefix(text, "status:") {
 		t.Errorf("guest_health = %q", text)
+	}
+	// The audit record carries the real client address, not a spoofed one.
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.recs) != 1 {
+		t.Fatalf("%d audit records, want 1", len(rec.recs))
+	}
+	r := rec.recs[0]
+	if r.Tool != "guest_health" || r.Transport != "http" || !strings.HasPrefix(r.Remote, "127.0.0.1:") {
+		t.Errorf("audit record = %+v", r)
 	}
 }
 
