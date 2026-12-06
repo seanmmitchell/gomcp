@@ -40,9 +40,40 @@ func TestPostgres(t *testing.T) {
 	st := open(t, Options{Driver: "postgres", DSN: dsn, MaxOutput: 10, MaxArgs: -1})
 	st.db.Exec("DELETE FROM tool_calls")
 	exercise(t, st)
+	exerciseBinary(t, st)
 	st.Close()
 	st = open(t, Options{Driver: "postgres", DSN: dsn}) // migrations are idempotent
 	st.db.Exec("DELETE FROM tool_calls")
+}
+
+func TestSQLiteBinary(t *testing.T) {
+	st := open(t, Options{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "audit.db"), MaxOutput: -1, MaxArgs: -1})
+	exerciseBinary(t, st)
+}
+
+// exerciseBinary records a call whose output and error hold NUL bytes and
+// invalid UTF-8, which PostgreSQL refuses in TEXT: the call must still be
+// recorded, with those bytes made visible.
+func exerciseBinary(t *testing.T, st *Store) {
+	t.Helper()
+	ctx := context.Background()
+	c := tools.CallRecord{Started: time.Now().UTC(), Host: "kali", Tool: "bash", Args: `{"command":"printf 'a\0b\377c'"}`,
+		Output: "a\x00b\xffc", Error: "bad\x00", Client: "x\xfe"}
+	if err := st.Record(ctx, c); err != nil {
+		t.Fatalf("recording binary output: %v", err)
+	}
+	recs, err := st.Query(ctx, tools.AuditQuery{Contains: "printf"})
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("query: %d records (%v)", len(recs), err)
+	}
+	r := recs[0]
+	if r.Output != `a\x00b`+"\uFFFD"+"c" || r.Error != `bad\x00` || r.Client != "x\uFFFD" {
+		t.Errorf("stored output %q, error %q, client %q", r.Output, r.Error, r.Client)
+	}
+	// A search for the raw bytes finds the record.
+	if recs, err := st.Query(ctx, tools.AuditQuery{Contains: "a\x00b"}); err != nil || len(recs) != 1 {
+		t.Errorf("searching for a NUL: %d records (%v)", len(recs), err)
+	}
 }
 
 func TestOpenErrors(t *testing.T) {

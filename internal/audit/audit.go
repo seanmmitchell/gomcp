@@ -162,19 +162,28 @@ func (s *Store) Record(ctx context.Context, c tools.CallRecord) error {
 	row := toolCall{
 		StartedAt:   c.Started.UTC(),
 		DurationMs:  c.Duration.Milliseconds(),
-		Host:        c.Host,
-		Tool:        c.Tool,
-		Args:        limit(c.Args, s.maxArgs),
+		Host:        text(c.Host),
+		Tool:        text(c.Tool),
+		Args:        limit(text(c.Args), s.maxArgs),
 		OK:          c.OK,
-		Error:       c.Error,
-		Output:      limit(c.Output, s.maxOutput),
+		Error:       text(c.Error),
+		Output:      limit(text(c.Output), s.maxOutput),
 		OutputBytes: int64(len(c.Output)),
-		Client:      c.Client,
-		SessionID:   c.Session,
-		RemoteAddr:  c.Remote,
-		Transport:   c.Transport,
+		Client:      text(c.Client),
+		SessionID:   text(c.Session),
+		RemoteAddr:  text(c.Remote),
+		Transport:   text(c.Transport),
 	}
 	return s.db.WithContext(ctx).Create(&row).Error
+}
+
+// text makes s storable in every dialect: PostgreSQL rejects a NUL byte or
+// invalid UTF-8 in a TEXT column, which would drop the whole record. NUL
+// bytes become the visible escape \x00 and invalid bytes U+FFFD, so the
+// record still shows that they were there.
+func text(s string) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	return strings.ReplaceAll(s, "\x00", `\x00`)
 }
 
 // limit keeps the first max bytes of s (all if max < 0, none if 0).
@@ -191,6 +200,9 @@ func limit(s string, max int) string {
 // Query returns the matching calls, newest first.
 func (s *Store) Query(ctx context.Context, q tools.AuditQuery) ([]tools.CallRecord, error) {
 	tx := s.db.WithContext(ctx).Model(&toolCall{})
+	// Filters go through text() like the stored values, so a search for a
+	// NUL byte matches its stored \x00 form (and PostgreSQL accepts it).
+	q.Tool, q.Host, q.Contains = text(q.Tool), text(q.Host), text(q.Contains)
 	if q.ID != 0 {
 		tx = tx.Where("id = ?", q.ID)
 	}

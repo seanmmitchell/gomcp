@@ -229,6 +229,19 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 			return err
 		}
 	}
+	// On shutdown, cancel the tool calls in flight (killing the commands
+	// they run), and let each finish and be recorded before the audit
+	// store closes (this defer runs before store.Close). The 15s count from
+	// the signal and include the HTTP drain, so the whole shutdown stays
+	// within the unit's TimeoutStopSec=20s.
+	calls := tools.NewCalls()
+	cfg.Calls = calls
+	defer context.AfterFunc(ctx, calls.Cancel)()
+	defer func() {
+		if !calls.Wait(15 * time.Second) {
+			log.Warn("tool calls were still running at exit; they may be missing from the audit log")
+		}
+	}()
 
 	instructions := o.instructions
 	if o.instructionsFile != "" {

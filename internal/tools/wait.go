@@ -310,6 +310,8 @@ func (r *registry) waitJob(in waitIn) (waitCheck, string, error) {
 	}
 	return func(ctx context.Context) (bool, string, error) {
 		st := r.jobs.state(ctx, j)
-		return !st.Running, fmt.Sprintf("job %d %s", j.ID, st.Text), nil
+		// An unknown state (tmux did not answer, a PID that cannot be
+		// verified) is not an end: keep waiting, so a timeout is reported.
+		return !st.Running && !st.Unknown, fmt.Sprintf("job %d %s", j.ID, st.Text), nil
 	}, fmt.Sprintf("job %d to end", j.ID), nil
 }

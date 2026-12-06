@@ -23,7 +23,7 @@ type jobOutputIn struct {
 type jobInputIn struct {
 	ID      int      `json:"id" jsonschema:"job id"`
 	Input   string   `json:"input,omitempty" jsonschema:"text to type into the job"`
-	NoEnter bool     `json:"no_enter,omitempty" jsonschema:"do not press Enter after input"`
+	NoEnter bool     `json:"no_enter,omitempty" jsonschema:"do not press Enter after input. With only keys, Enter is not pressed"`
 	Keys    []string `json:"keys,omitempty" jsonschema:"keys to press after the input, as tmux names: C-c, C-d, C-z, Escape, Tab, Up, Down, F1, ..."`
 	Wait    int      `json:"wait,omitempty" jsonschema:"seconds to wait for the reply (default 2, max 300)"`
 	WaitFor string   `json:"wait_for,omitempty" jsonschema:"regular expression: return as soon as the new output matches it"`
@@ -51,7 +51,7 @@ func (r *registry) addJobs() {
 		Name:  "job_input",
 		Title: "Type into a background job",
 		Description: "Send input to a running background job, as typed at its terminal: a line of text " +
-			"(Enter is pressed unless no_enter) and/or keys such as C-c. Drives REPLs, msfconsole, ssh, " +
+			"(Enter is pressed after it unless no_enter) and/or keys such as C-c (sent without Enter). Drives REPLs, msfconsole, ssh, " +
 			"database shells and prompts. Returns the job's reply, waiting up to wait seconds or until " +
 			"wait_for matches.",
 	}, true, r.jobInput)
@@ -133,7 +133,11 @@ func (r *registry) jobInput(ctx context.Context, in jobInputIn) (string, error) 
 	if _, err := r.jobs.output(ctx, j, outputOpts{Max: 1}); err != nil {
 		return "", err
 	}
-	if err := r.jobs.input(ctx, j, in.Input, !in.NoEnter, in.Keys); err != nil {
+	// Enter follows typed input, or is the whole input when nothing else is
+	// given. With keys alone it is not pressed: keys: ["C-c"] must not
+	// first press Enter and so answer a pending prompt.
+	enter := !in.NoEnter && (in.Input != "" || len(in.Keys) == 0)
+	if err := r.jobs.input(ctx, j, in.Input, enter, in.Keys); err != nil {
 		return "", err
 	}
 	return r.jobs.output(ctx, j, outputOpts{Wait: r.waitDuration(in.Wait, 2), Until: until, Max: r.cfg.MaxOutput})

@@ -43,3 +43,6 @@ func processAlive(pid int) bool {
 	_ = p.Release()
 	return runtime.GOOS == "windows"
 }
+
+// processStartID is not available on this platform.
+func processStartID(int) (string, bool) { return "", false }

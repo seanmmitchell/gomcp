@@ -38,13 +38,36 @@ import (
 
 // jobMeta is a job's <id>.json.
 type jobMeta struct {
-	ID      int       `json:"id"`
-	Command string    `json:"command"`
-	Cwd     string    `json:"cwd"`
-	Backend string    `json:"backend"` // tmux or pipe
-	Session string    `json:"session,omitempty"`
-	PID     int       `json:"pid"` // process group leader
+	ID      int    `json:"id"`
+	Command string `json:"command"`
+	Cwd     string `json:"cwd"`
+	Backend string `json:"backend"` // tmux or pipe
+	Session string `json:"session,omitempty"`
+	PID     int    `json:"pid"` // process group leader
+	// StartID identifies the pipe job's process beyond its PID (its start
+	// time), so a reused PID is not taken for the job. Empty if unknown.
+	StartID string    `json:"start_id,omitempty"`
 	Started time.Time `json:"started"`
+}
+
+// tmuxPane and tmuxSession are exact tmux targets for a job's session.
+// A bare name would fall back to a prefix match: once gomcp-1 is gone,
+// "-t gomcp-1" would reach gomcp-10.
+func tmuxPane(session string) string    { return "=" + session + ":" }
+func tmuxSession(session string) string { return "=" + session }
+
+// tmuxNoSession reports whether a failed tmux command failed because the
+// session (or the whole tmux server) does not exist, as opposed to a
+// timeout, a cancelled request or a broken tmux.
+func tmuxNoSession(err error) bool {
+	msg := err.Error()
+	// "is not installed": without tmux its sessions are unreachable too.
+	for _, s := range []string{"can't find session", "no server running", "error connecting to", "server exited unexpectedly", "is not installed"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
 }
 
 type jobManager struct {
@@ -99,7 +122,8 @@ func (m *jobManager) allocate() (int, error) {
 	if b, err := os.ReadFile(filepath.Join(m.dir, "next")); err == nil {
 		next, _ = strconv.Atoi(strings.TrimSpace(string(b)))
 	}
-	next = max(next, 1)
+	// Never go below the jobs that exist, even if next was unreadable.
+	next = max(next, m.maxID()+1, 1)
 	for id := next; id < next+10000; id++ {
 		f, err := os.OpenFile(m.path(id, ".json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if errors.Is(err, os.ErrExist) {
@@ -109,7 +133,13 @@ func (m *jobManager) allocate() (int, error) {
 			return 0, err
 		}
 		f.Close()
-		_ = os.WriteFile(filepath.Join(m.dir, "next"), []byte(strconv.Itoa(id+1)), 0o600)
+		// Write and rename, so another process never reads a torn file.
+		tmp := filepath.Join(m.dir, fmt.Sprintf("next.%d.tmp", id))
+		if err := os.WriteFile(tmp, []byte(strconv.Itoa(id+1)), 0o600); err == nil {
+			if os.Rename(tmp, filepath.Join(m.dir, "next")) != nil {
+				_ = os.Remove(tmp)
+			}
+		}
 		return id, nil
 	}
 	return 0, errors.New("no free job id")
@@ -180,19 +210,27 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 		"sh", "-c", script, "sh", channel, m.path(j.ID, ".exit"),
 	}
 	args = append(append(args, m.shell...), j.Command)
+	// On any failure, end the session (if tmux created it before failing):
+	// the job is not recorded, so nothing may be left running.
+	// context.WithoutCancel: this must happen even if the request was
+	// cancelled. The target is exact, so it cannot reach another job.
+	abandon := func() {
+		_, _ = m.tmuxCmd(context.WithoutCancel(ctx), "kill-session", "-t", tmuxSession(j.Session))
+	}
 	if _, err := m.tmuxCmd(ctx, args...); err != nil {
+		abandon()
 		return fmt.Errorf("starting tmux session: %w", err)
 	}
 	logCmd := "cat >> " + shellQuote(m.path(j.ID, ".log"))
-	_, perr := m.tmuxCmd(ctx, "pipe-pane", "-o", "-t", j.Session, logCmd)
-	// Release the pane even if pipe-pane failed, so the job is not stuck.
+	if _, err := m.tmuxCmd(ctx, "pipe-pane", "-o", "-t", tmuxPane(j.Session), logCmd); err != nil {
+		abandon()
+		return fmt.Errorf("recording output: %w", err)
+	}
 	if _, err := m.tmuxCmd(ctx, "wait-for", "-S", channel); err != nil {
+		abandon()
 		return fmt.Errorf("releasing the job: %w", err)
 	}
-	if perr != nil {
-		return fmt.Errorf("recording output: %w", perr)
-	}
-	pid, err := m.tmuxCmd(ctx, "display-message", "-p", "-t", j.Session, "#{pane_pid}")
+	pid, err := m.tmuxCmd(ctx, "display-message", "-p", "-t", tmuxPane(j.Session), "#{pane_pid}")
 	if err == nil {
 		j.PID, _ = strconv.Atoi(strings.TrimSpace(pid))
 	}
@@ -223,6 +261,7 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 	}
 	logf.Close() // the child has its own copy
 	j.PID = cmd.Process.Pid
+	j.StartID, _ = processStartID(j.PID)
 	m.mu.Lock()
 	m.pipes[j.ID] = &pipeJob{cmd: cmd, stdin: stdin}
 	m.mu.Unlock()
@@ -243,7 +282,12 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 // jobState is a job's status for display.
 type jobState struct {
 	Running bool
+	// Unknown is set when the state could not be determined (tmux timed
+	// out, the request was cancelled, or a PID cannot be verified). Such a
+	// job is neither signalled nor removed.
+	Unknown bool
 	Exit    *int   // set when the exit code is known
+	PID     int    // the process group to signal while Running
 	Text    string // e.g. "running", "exited 0", "killed"
 }
 
@@ -255,25 +299,46 @@ func (m *jobManager) state(ctx context.Context, j jobMeta) jobState {
 	}
 	switch j.Backend {
 	case "tmux":
-		out, err := m.tmuxCmd(ctx, "display-message", "-p", "-t", j.Session, "#{pane_dead}")
-		switch {
-		case err != nil:
-			return jobState{Text: "gone (its tmux session no longer exists)"}
-		case strings.TrimSpace(out) == "1":
+		gone := jobState{Text: "gone (its tmux session no longer exists)"}
+		out, err := m.tmuxCmd(ctx, "display-message", "-p", "-t", tmuxPane(j.Session), "#{session_name}\t#{pane_dead}\t#{pane_pid}")
+		if err != nil {
+			if ctx.Err() == nil && tmuxNoSession(err) {
+				return gone
+			}
+			return jobState{Unknown: true, Text: fmt.Sprintf("unknown (asking tmux failed: %v)", err)}
+		}
+		// For a missing target display-message may succeed with empty
+		// fields, so the session name must match.
+		f := strings.Split(strings.TrimSpace(out), "\t")
+		if len(f) != 3 || f[0] != j.Session {
+			return gone
+		}
+		if f[1] == "1" {
 			return jobState{Text: "ended (killed by a signal)"}
 		}
-		return jobState{Running: true, Text: "running"}
+		pid, _ := strconv.Atoi(f[2])
+		return jobState{Running: true, PID: pid, Text: "running"}
 	default:
 		m.mu.Lock()
 		_, mine := m.pipes[j.ID]
 		m.mu.Unlock()
 		if mine {
-			return jobState{Running: true, Text: "running"}
+			return jobState{Running: true, PID: j.PID, Text: "running"}
 		}
-		if processAlive(j.PID) {
-			return jobState{Running: true, Text: "running (started by another gomcp process: no input)"}
+		if !processAlive(j.PID) {
+			return jobState{Text: "ended (exit code unknown)"}
 		}
-		return jobState{Text: "ended (exit code unknown)"}
+		// The process that started the job has exited, so the job's PID
+		// may now belong to an unrelated program: trust it only if the
+		// process's start time still matches.
+		id, ok := processStartID(j.PID)
+		switch {
+		case ok && j.StartID != "" && id == j.StartID:
+			return jobState{Running: true, PID: j.PID, Text: "running (started by another gomcp process: no input)"}
+		case ok && j.StartID != "":
+			return jobState{Text: "ended (exit code unknown)"}
+		}
+		return jobState{Unknown: true, Text: fmt.Sprintf("unknown (started by another gomcp process; process %d exists but may not be this job)", j.PID)}
 	}
 }
 
@@ -292,7 +357,7 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 		if j.Backend != "tmux" {
 			return "", errors.New("screen needs a tmux job")
 		}
-		scr, err := m.tmuxCmd(ctx, "capture-pane", "-p", "-J", "-t", j.Session)
+		scr, err := m.tmuxCmd(ctx, "capture-pane", "-p", "-J", "-t", tmuxPane(j.Session))
 		if err != nil {
 			return "", err
 		}
@@ -335,7 +400,9 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 			matched = true
 		}
 		quiet := o.Until == nil && len(data) > 0 && now.Sub(lastGrown) >= settle
-		if matched || quiet || !st.Running || !now.Before(deadline) || ctx.Err() != nil {
+		// An unknown state is not an end: keep waiting for output.
+		ended := !st.Running && !st.Unknown
+		if matched || quiet || ended || !now.Before(deadline) || ctx.Err() != nil {
 			break
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -350,7 +417,7 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	if o.Until != nil {
 		if matched {
 			header += "; wait_for matched"
-		} else if st.Running {
+		} else if st.Running || st.Unknown {
 			header += "; wait_for not matched yet"
 		}
 	}
@@ -406,17 +473,17 @@ func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bo
 	}
 	if j.Backend == "tmux" {
 		if text != "" {
-			if _, err := m.tmuxCmd(ctx, "send-keys", "-t", j.Session, "-l", "--", text); err != nil {
+			if _, err := m.tmuxCmd(ctx, "send-keys", "-t", tmuxPane(j.Session), "-l", "--", text); err != nil {
 				return err
 			}
 		}
 		if enter {
-			if _, err := m.tmuxCmd(ctx, "send-keys", "-t", j.Session, "Enter"); err != nil {
+			if _, err := m.tmuxCmd(ctx, "send-keys", "-t", tmuxPane(j.Session), "Enter"); err != nil {
 				return err
 			}
 		}
 		if len(keys) > 0 {
-			if _, err := m.tmuxCmd(ctx, append([]string{"send-keys", "-t", j.Session}, keys...)...); err != nil {
+			if _, err := m.tmuxCmd(ctx, append([]string{"send-keys", "-t", tmuxPane(j.Session)}, keys...)...); err != nil {
 				return err
 			}
 		}
@@ -468,9 +535,20 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 		return "", fmt.Errorf("signal must be one of %s", strings.Join(signals, ", "))
 	}
 	st := m.state(ctx, j)
+	if st.Unknown {
+		// Never signal a process that may not be the job. A pipe job's
+		// record can still be removed: that deletes only its files and
+		// touches no process. A tmux job is left alone until tmux answers.
+		msg := fmt.Sprintf("job %d is in an %s state: not signalled", j.ID, st.Text)
+		if !remove || j.Backend == "tmux" {
+			return "", errors.New(msg + " or removed")
+		}
+		m.removeFiles(j.ID)
+		return msg + "; removed its record and output (its process, if any, was not touched)", nil
+	}
 	msg := ""
 	if st.Running {
-		if err := signalGroup(j.PID, sig); err != nil {
+		if err := signalGroup(st.PID, sig); err != nil {
 			return "", fmt.Errorf("signalling job %d: %w", j.ID, err)
 		}
 		deadline := time.Now().Add(3 * time.Second)
@@ -488,8 +566,8 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 		msg = fmt.Sprintf("job %d is not running (%s)", j.ID, st.Text)
 	}
 	if remove {
-		if st.Running {
-			return msg, errors.New(msg + "; not removed while it runs")
+		if st.Running || st.Unknown {
+			return msg, errors.New(msg + "; not removed while it may still run")
 		}
 		m.removeJob(ctx, j)
 		msg += "; removed its session and output"
@@ -499,7 +577,7 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 
 func (m *jobManager) removeJob(ctx context.Context, j jobMeta) {
 	if j.Backend == "tmux" {
-		_, _ = m.tmuxCmd(ctx, "kill-session", "-t", j.Session)
+		_, _ = m.tmuxCmd(ctx, "kill-session", "-t", tmuxSession(j.Session))
 	}
 	m.removeFiles(j.ID)
 }
@@ -531,13 +609,35 @@ func (m *jobManager) list() []jobMeta {
 	return jobs
 }
 
-// prune removes the oldest finished jobs beyond m.keep.
+// maxID is the highest job id with a metadata file, or 0.
+func (m *jobManager) maxID() int {
+	entries, _ := os.ReadDir(m.dir)
+	top := 0
+	for _, e := range entries {
+		if name, ok := strings.CutSuffix(e.Name(), ".json"); ok {
+			if id, err := strconv.Atoi(name); err == nil {
+				top = max(top, id)
+			}
+		}
+	}
+	return top
+}
+
+// prune removes the oldest finished jobs beyond m.keep. Only jobs known to
+// have finished count: a job whose state could not be read (tmux timed out,
+// the request was cancelled) is kept.
 func (m *jobManager) prune(ctx context.Context) {
 	var finished []jobMeta
 	for _, j := range m.list() {
-		if !m.state(ctx, j).Running {
+		if ctx.Err() != nil {
+			return
+		}
+		if st := m.state(ctx, j); !st.Running && !st.Unknown {
 			finished = append(finished, j)
 		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	for i := 0; i < len(finished)-m.keep; i++ {
 		m.removeJob(ctx, finished[i])

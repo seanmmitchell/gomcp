@@ -158,6 +158,11 @@ sudo ./deploy/install.sh --user localadmin --listen 192.0.2.10:8765 --allow 192.
 sudo cat /etc/gomcp/token
 ```
 
+Running it again upgrades the binary and unit. It keeps the token, `/etc/gomcp/gomcp.env` (unless
+`--force`) and the firewall. A firewall written by the installer moves to the port `gomcp.env`
+listens on; a hand-written `/etc/gomcp/gomcp.nft` is kept as is. `--allow` replaces the allow-list
+and `--no-firewall` removes the firewall.
+
 To do it by hand or try it out:
 
 ```sh

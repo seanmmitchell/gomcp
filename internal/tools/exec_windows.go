@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"syscall"
 )
 
 func setProcessGroup(*exec.Cmd) {}
@@ -38,16 +39,53 @@ func isRoot() bool { return false }
 // signalGroup can only kill on Windows: every signal ends the process tree.
 func signalGroup(pid int, _ string) error { return killTree(pid) }
 
-// processAlive reports whether pid exists: on Windows FindProcess opens a
-// handle, which fails for a process that has exited.
-func processAlive(pid int) bool {
+// processQueryLimited is PROCESS_QUERY_LIMITED_INFORMATION.
+const processQueryLimited = 0x1000
+
+// stillActive is the exit code GetExitCodeProcess reports for a process
+// that has not exited (STILL_ACTIVE).
+const stillActive = 259
+
+// openRunning opens pid for querying if it is a process that has not
+// exited. A process that exited can still be opened while another handle
+// to it is open, so the exit code is checked as well.
+func openRunning(pid int) (syscall.Handle, bool) {
 	if pid <= 0 {
-		return false
+		return 0, false
 	}
-	p, err := os.FindProcess(pid)
+	h, err := syscall.OpenProcess(processQueryLimited, false, uint32(pid))
 	if err != nil {
-		return false
+		return 0, false
 	}
-	_ = p.Release()
-	return true
+	var code uint32
+	if err := syscall.GetExitCodeProcess(h, &code); err != nil || code != stillActive {
+		syscall.CloseHandle(h)
+		return 0, false
+	}
+	return h, true
+}
+
+// processAlive reports whether pid is a running process.
+func processAlive(pid int) bool {
+	h, ok := openRunning(pid)
+	if ok {
+		syscall.CloseHandle(h)
+	}
+	return ok
+}
+
+// processStartID identifies the process with this pid by its creation
+// time, so a pid reused by another program is not mistaken for the
+// original. ok is false when it cannot be read.
+func processStartID(pid int) (string, bool) {
+	h, ok := openRunning(pid)
+	if !ok {
+		return "", false
+	}
+	defer syscall.CloseHandle(h)
+	var created, exited, kernel, user syscall.Filetime
+	if err := syscall.GetProcessTimes(h, &created, &exited, &kernel, &user); err != nil {
+		return "", false
+	}
+	return strconv.FormatInt(created.Nanoseconds(), 10), true
 }
