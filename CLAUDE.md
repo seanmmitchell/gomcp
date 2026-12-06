@@ -7,4 +7,6 @@
 - Prefer the standard library. Direct dependencies: the MCP Go SDK, GORM with pure-Go SQLite (glebarez, no cgo) and pgx Postgres drivers, goose, go-udiff. Keep builds `CGO_ENABLED=0`.
 - Schema changes: add a new numbered goose file in both `internal/audit/migrations/sqlite` and `postgres`; never edit an applied one.
 - Job tests need tmux for the tmux backend (skipped without it); `GOMCP_TEST_POSTGRES_DSN` enables the Postgres audit test.
+- Branches: pull requests target `dev` (squash-merged); `main` only receives release merges from `dev`, and releases are `v*` tags on `main` (`docs/releasing.md`). The rulesets live in `.github/rulesets/`: renaming a CI job or changing its matrix means updating the required checks in `dev.json` and `main.json`.
+- The repository is public: never commit secrets, hostnames, tokens or other private details in code, tests, docs or commit messages.
 - Before you finish: `gofmt -w cmd internal`, `go vet ./...`, `go test -race ./...`.

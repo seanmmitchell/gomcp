@@ -1,8 +1,10 @@
-# One weekly pull request for Go modules and GitHub Actions. Updates wait 14
-# days after a release (supply-chain cooldown); security updates do not.
+# One weekly pull request for Go modules and GitHub Actions. Like every
+# change, it targets dev (docs/releasing.md). Updates wait 14 days after a
+# release (supply-chain cooldown); security updates do not.
 version: 2
 multi-ecosystem-groups:
   weekly-dependencies:
+    target-branch: dev
     schedule:
       interval: weekly
     open-pull-requests-limit: 1

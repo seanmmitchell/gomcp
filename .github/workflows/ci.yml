@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   workflow_dispatch:
 
@@ -32,7 +32,7 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
       - name: shellcheck
-        run: shellcheck deploy/install.sh
+        run: shellcheck deploy/install.sh .github/rulesets/apply.sh
       - name: Cross-compile every release platform
         run: make dist
       - name: Binary size
