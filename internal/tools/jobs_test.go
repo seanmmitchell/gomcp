@@ -86,7 +86,7 @@ func TestJobsTmux(t *testing.T) {
 
 	// An interactive prompt: wait for it, answer it, read the screen.
 	got := ok(t, cs, "bash", map[string]any{"command": "read -p 'name? ' n; echo hi $n; sleep 60", "background": true})
-	contains(t, got, "tmux -L "+socket+" attach -t gomcp-")
+	contains(t, got, "tmux -L "+socket+" attach -t '=gomcp-")
 	id := jobID(t, got)
 	contains(t, ok(t, cs, "job_output", map[string]any{"id": id, "offset": 0, "wait_for": `name\? $`, "wait": 10}), "name? ", "wait_for matched")
 	contains(t, ok(t, cs, "job_input", map[string]any{"id": id, "input": "bob", "wait_for": "hi bob"}), "hi bob")
@@ -95,6 +95,25 @@ func TestJobsTmux(t *testing.T) {
 	ok(t, cs, "job_input", map[string]any{"id": id, "keys": []string{"C-c"}, "no_enter": true})
 	contains(t, ok(t, cs, "wait_for", map[string]any{"job": id, "timeout": 10}), "yes")
 	fails(t, cs, "job_input", map[string]any{"id": id, "keys": []string{"rm -rf"}}, "not a key name")
+	contains(t, ok(t, cs, "job_list", nil), "attach -t '=gomcp-<id>'` as ")
+
+	// tmux takes an argument that ends in ";" for the end of a command: a
+	// command or input that ends in one must reach the job whole.
+	id = jobID(t, ok(t, cs, "bash", map[string]any{"command": `find /dev/null -exec echo found {} \;`, "background": true}))
+	contains(t, ok(t, cs, "wait_for", map[string]any{"job": id, "timeout": 10}), "yes")
+	contains(t, ok(t, cs, "job_output", map[string]any{"id": id, "offset": 0}), "exited 0", "found /dev/null")
+	id = jobID(t, ok(t, cs, "bash", map[string]any{"command": "cat", "background": true}))
+	contains(t, ok(t, cs, "job_input", map[string]any{"id": id, "input": "semi;", "wait_for": `semi;\s+semi;`, "wait": 10}), "wait_for matched")
+	contains(t, ok(t, cs, "job_input", map[string]any{"id": id, "keys": []string{";", "Enter"}, "wait_for": `;\s+;`, "wait": 10}), "wait_for matched")
+	ok(t, cs, "job_kill", map[string]any{"id": id, "signal": "KILL", "remove": true})
+}
+
+func TestTmuxArg(t *testing.T) {
+	for in, want := range map[string]string{"": "", "ls": "ls", "ls;": `ls\;`, `x \;`: `x \\;`, ";": `\;`, "a;b": "a;b"} {
+		if got := tmuxArg(in); got != want {
+			t.Errorf("tmuxArg(%q) = %q, want %q", in, got, want)
+		}
+	}
 }
 
 // testJobs runs the backend-independent job checks and returns the session.

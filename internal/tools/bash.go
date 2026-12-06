@@ -56,7 +56,9 @@ func (r *registry) addBash() {
 			return fmt.Sprintf("%s[killed after %s timeout]", out, timeout), nil
 		}
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			// The output so far goes to the audit record as output (not in
+			// the error, which --audit-output does not limit).
+			return out, ctx.Err()
 		}
 		return fmt.Sprintf("%s[exit code %d]", out, res.ExitCode), nil
 	})

@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,13 +40,89 @@ import (
 
 // jobMeta is a job's <id>.json.
 type jobMeta struct {
-	ID      int       `json:"id"`
-	Command string    `json:"command"`
-	Cwd     string    `json:"cwd"`
-	Backend string    `json:"backend"` // tmux or pipe
-	Session string    `json:"session,omitempty"`
-	PID     int       `json:"pid"` // process group leader
+	ID      int    `json:"id"`
+	Command string `json:"command"`
+	Cwd     string `json:"cwd"`
+	Backend string `json:"backend"` // tmux or pipe
+	Session string `json:"session,omitempty"`
+	// Pane is the tmux pane the job's command runs in (e.g. %3). A person
+	// may split the window or open more; the job is this pane, not the
+	// active one. Empty in jobs started by older versions.
+	Pane string `json:"pane,omitempty"`
+	PID  int    `json:"pid"` // process group leader
+	// StartID identifies the pipe job's process beyond its PID (its start
+	// time), so a reused PID is not taken for the job. Empty if unknown.
+	StartID string    `json:"start_id,omitempty"`
 	Started time.Time `json:"started"`
+}
+
+// tmuxPane and tmuxSession are exact tmux targets for a job's session.
+// A bare name would fall back to a prefix match: once gomcp-1 is gone,
+// "-t gomcp-1" would reach gomcp-10.
+func tmuxPane(session string) string    { return "=" + session + ":" }
+func tmuxSession(session string) string { return "=" + session }
+
+// tmuxOwner is the session option that marks a tmux session as a job's
+// (see ownerMark): other gomcp processes (other data directories) on the
+// same tmux socket use the same session names for their own jobs.
+const tmuxOwner = "@gomcp-job"
+
+// ownerMark is the tmuxOwner value of this gomcp's job id: a hash of the
+// job's exit file, whose path names the data directory. A hash, not the
+// path: without a UTF-8 locale (a systemd service, say) tmux prints each
+// non-ASCII byte as "_", and the mark must read back as it was written.
+func (m *jobManager) ownerMark(id int) string {
+	sum := sha256.Sum256([]byte(m.path(id, ".exit")))
+	return hex.EncodeToString(sum[:16])
+}
+
+// noHash rewrites a shell command passed to tmux where tmux expands it as a
+// format (pipe-pane): "#" starts a format there, so a path with
+// "C#Projects" would become "C0rojects". Every "#" in cmd must be inside
+// single quotes (shellQuote); each is produced by printf instead, which
+// works on every tmux version, unlike doubling it.
+func noHash(cmd string) string {
+	if !strings.Contains(cmd, "#") {
+		return cmd
+	}
+	return `h=$(printf '\043'); ` + strings.ReplaceAll(cmd, "#", `'"$h"'`)
+}
+
+// tmuxArg protects an argument from tmux's command parser, which takes a
+// trailing ";" for the end of a command (and turns a trailing "\;" into ";"):
+// "echo hi;" would run, or be typed, as "echo hi".
+func tmuxArg(s string) string {
+	if strings.HasSuffix(s, ";") {
+		return s[:len(s)-1] + `\;`
+	}
+	return s
+}
+
+// paneTarget is the tmux target of the job's own pane. Pane ids restart
+// on a new tmux server, so callers must have checked (with state) that
+// the pane still belongs to the job's session before they act on it.
+func (j jobMeta) paneTarget() string {
+	if j.Pane != "" {
+		return j.Pane
+	}
+	return tmuxPane(j.Session)
+}
+
+// tmuxNoSession reports whether a failed tmux command failed because the
+// session or pane (or the whole tmux server) does not exist, as opposed to
+// a timeout, a cancelled request, a permission error or a broken tmux.
+func tmuxNoSession(err error) bool {
+	msg := err.Error()
+	// "is not installed": without tmux its sessions are unreachable too.
+	for _, s := range []string{"can't find session", "can't find pane", "no server running", "server exited unexpectedly", "is not installed"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	// "error connecting to <socket> (<reason>)": only a missing socket or
+	// a dead server means no session; Permission denied and the like do not.
+	return strings.Contains(msg, "error connecting to") &&
+		(strings.Contains(msg, "(No such file or directory)") || strings.Contains(msg, "(Connection refused)"))
 }
 
 type jobManager struct {
@@ -64,6 +142,13 @@ type pipeJob struct {
 }
 
 func newJobManager(dir, socket, backend string, shell []string) *jobManager {
+	// Absolute: a tmux job's wrapper writes its exit file after changing to
+	// the job's directory, the pipe-pane log is written from the tmux
+	// server's directory, and ownerMark must tell apart gomcp processes
+	// that were given the same relative data directory from different places.
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
 	useTmux := runtime.GOOS != "windows" && have("tmux")
 	if backend == "pipe" {
 		useTmux = false
@@ -87,7 +172,9 @@ func (m *jobManager) attachHint(j jobMeta) string {
 	if j.Backend != "tmux" {
 		return ""
 	}
-	return fmt.Sprintf("tmux -L %s attach -t %s", m.socket, j.Session)
+	// Quoted: zsh (the default shell on Kali and macOS) expands a word
+	// that starts with = to a command's path.
+	return fmt.Sprintf("tmux -L %s attach -t '%s'", m.socket, tmuxSession(j.Session))
 }
 
 // allocate reserves the next job id by creating its metadata file.
@@ -99,7 +186,8 @@ func (m *jobManager) allocate() (int, error) {
 	if b, err := os.ReadFile(filepath.Join(m.dir, "next")); err == nil {
 		next, _ = strconv.Atoi(strings.TrimSpace(string(b)))
 	}
-	next = max(next, 1)
+	// Never go below the jobs that exist, even if next was unreadable.
+	next = max(next, m.maxID()+1, 1)
 	for id := next; id < next+10000; id++ {
 		f, err := os.OpenFile(m.path(id, ".json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if errors.Is(err, os.ErrExist) {
@@ -109,7 +197,13 @@ func (m *jobManager) allocate() (int, error) {
 			return 0, err
 		}
 		f.Close()
-		_ = os.WriteFile(filepath.Join(m.dir, "next"), []byte(strconv.Itoa(id+1)), 0o600)
+		// Write and rename, so another process never reads a torn file.
+		tmp := filepath.Join(m.dir, fmt.Sprintf("next.%d.tmp", id))
+		if err := os.WriteFile(tmp, []byte(strconv.Itoa(id+1)), 0o600); err == nil {
+			if os.Rename(tmp, filepath.Join(m.dir, "next")) != nil {
+				_ = os.Remove(tmp)
+			}
+		}
 		return id, nil
 	}
 	return 0, errors.New("no free job id")
@@ -141,6 +235,11 @@ func (m *jobManager) tmuxCmd(ctx context.Context, args ...string) (string, error
 
 // start launches command in the background.
 func (m *jobManager) start(ctx context.Context, command, cwd string) (jobMeta, error) {
+	// Absolute, so a tmux job (which changes to it from its pane's own
+	// start directory) and a pipe job resolve it the same way.
+	if abs, err := filepath.Abs(cwd); err == nil {
+		cwd = abs
+	}
 	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
 		return jobMeta{}, fmt.Errorf("cwd %s is not a directory", cwd)
 	}
@@ -167,34 +266,77 @@ func (m *jobManager) start(ctx context.Context, command, cwd string) (jobMeta, e
 
 // startTmux runs the command in a new session. The pane first waits on a
 // tmux channel, so pipe-pane is recording before the command prints
-// anything; the wrapper then records the exit code.
+// anything; the wrapper then changes to the job's directory (in the shell,
+// not with new-session -c, which tmux expands as a format: "#" in a path
+// would change it), runs the command and records its exit code.
 func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 	j.Backend, j.Session = "tmux", fmt.Sprintf("gomcp-%d", j.ID)
 	channel := fmt.Sprintf("gomcp-go-%d", j.ID)
-	script := `tmux wait-for "$1"; exitf="$2"; shift 2; "$@"; echo $? > "$exitf"`
+	script := `tmux wait-for "$1"; exitf="$2"; cd -- "$3" || { echo 1 > "$exitf"; exit 1; }; shift 3; "$@"; echo $? > "$exitf"`
 	args := []string{
 		"-f", os.DevNull, "start-server", ";",
 		"set-option", "-g", "remain-on-exit", "on", ";",
 		"set-option", "-g", "history-limit", "100000", ";",
-		"new-session", "-d", "-s", j.Session, "-x", "200", "-y", "50", "-c", j.Cwd,
-		"sh", "-c", script, "sh", channel, m.path(j.ID, ".exit"),
+		"new-session", "-d", "-s", j.Session, "-x", "200", "-y", "50",
 	}
-	args = append(append(args, m.shell...), j.Command)
-	if _, err := m.tmuxCmd(ctx, args...); err != nil {
+	cmd := []string{"sh", "-c", script, "sh", channel, m.path(j.ID, ".exit"), j.Cwd}
+	cmd = append(append(cmd, m.shell...), j.Command)
+	for _, a := range cmd {
+		args = append(args, tmuxArg(a))
+	}
+	// Marked as this job's in the same command list, so the mark is there
+	// whenever the session is. tmux skips the rest of the list when
+	// new-session fails, so a session of the same name that belongs to
+	// another gomcp ("duplicate session") is not marked.
+	args = append(args, ";", "set-option", "-t", tmuxPane(j.Session), tmuxOwner, m.ownerMark(j.ID))
+	// Once the session exists, end it on any later failure: the job is not
+	// recorded, so nothing may be left running. That includes a timeout or a
+	// cancelled request, after which the server may still have created it.
+	// Only a session marked as this job's is ended. context.WithoutCancel:
+	// this must happen even if the request was cancelled.
+	abandon := func() {
+		actx := context.WithoutCancel(ctx)
+		if m.ownSession(actx, *j) {
+			_, _ = m.tmuxCmd(actx, "kill-session", "-t", tmuxSession(j.Session))
+		}
+	}
+	for attempt := 1; ; attempt++ {
+		_, err := m.tmuxCmd(ctx, args...)
+		if err == nil {
+			break
+		}
+		// The tmux server exits once its last session is gone (say, the
+		// job just removed); a client that reaches it then is told so, and
+		// the next one starts a new server.
+		if attempt < 3 && ctx.Err() == nil && strings.Contains(err.Error(), "server exited unexpectedly") {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		abandon()
 		return fmt.Errorf("starting tmux session: %w", err)
 	}
-	logCmd := "cat >> " + shellQuote(m.path(j.ID, ".log"))
-	_, perr := m.tmuxCmd(ctx, "pipe-pane", "-o", "-t", j.Session, logCmd)
-	// Release the pane even if pipe-pane failed, so the job is not stuck.
+	// The job's own pane, before anyone can add another to the session.
+	// Fields are separated by spaces: without a UTF-8 locale tmux prints a
+	// tab (as any control or non-ASCII byte) as "_".
+	ids, err := m.tmuxCmd(ctx, "display-message", "-p", "-t", tmuxPane(j.Session), "#{pane_id} #{pane_pid}")
+	if f := strings.Fields(ids); err == nil && len(f) == 2 && strings.HasPrefix(f[0], "%") {
+		j.Pane = f[0]
+		j.PID, _ = strconv.Atoi(f[1])
+	} else {
+		abandon()
+		if err == nil {
+			err = fmt.Errorf("unexpected reply %q", ids)
+		}
+		return fmt.Errorf("finding the job's pane: %w", err)
+	}
+	logCmd := noHash("cat >> " + shellQuote(m.path(j.ID, ".log")))
+	if _, err := m.tmuxCmd(ctx, "pipe-pane", "-o", "-t", j.Pane, logCmd); err != nil {
+		abandon()
+		return fmt.Errorf("recording output: %w", err)
+	}
 	if _, err := m.tmuxCmd(ctx, "wait-for", "-S", channel); err != nil {
+		abandon()
 		return fmt.Errorf("releasing the job: %w", err)
-	}
-	if perr != nil {
-		return fmt.Errorf("recording output: %w", perr)
-	}
-	pid, err := m.tmuxCmd(ctx, "display-message", "-p", "-t", j.Session, "#{pane_pid}")
-	if err == nil {
-		j.PID, _ = strconv.Atoi(strings.TrimSpace(pid))
 	}
 	return nil
 }
@@ -223,6 +365,7 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 	}
 	logf.Close() // the child has its own copy
 	j.PID = cmd.Process.Pid
+	j.StartID, _ = processStartID(j.PID)
 	m.mu.Lock()
 	m.pipes[j.ID] = &pipeJob{cmd: cmd, stdin: stdin}
 	m.mu.Unlock()
@@ -243,7 +386,14 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 // jobState is a job's status for display.
 type jobState struct {
 	Running bool
+	// Unknown is set when the state could not be determined (tmux timed
+	// out, the request was cancelled, or a PID cannot be verified). Such a
+	// job is never signalled, prune never removes it and waiting does not
+	// take it for ended. job_kill with remove deletes a pipe job's files
+	// (touching no process) and refuses a tmux job.
+	Unknown bool
 	Exit    *int   // set when the exit code is known
+	PID     int    // the process group to signal while Running
 	Text    string // e.g. "running", "exited 0", "killed"
 }
 
@@ -255,26 +405,98 @@ func (m *jobManager) state(ctx context.Context, j jobMeta) jobState {
 	}
 	switch j.Backend {
 	case "tmux":
-		out, err := m.tmuxCmd(ctx, "display-message", "-p", "-t", j.Session, "#{pane_dead}")
+		owned, dead, pid, err := m.pane(ctx, j)
 		switch {
 		case err != nil:
+			if ctx.Err() == nil && tmuxNoSession(err) {
+				return jobState{Text: "gone (its tmux session no longer exists)"}
+			}
+			return jobState{Unknown: true, Text: fmt.Sprintf("unknown (asking tmux failed: %v)", err)}
+		case !owned:
 			return jobState{Text: "gone (its tmux session no longer exists)"}
-		case strings.TrimSpace(out) == "1":
+		case dead:
 			return jobState{Text: "ended (killed by a signal)"}
 		}
-		return jobState{Running: true, Text: "running"}
+		return jobState{Running: true, PID: pid, Text: "running"}
 	default:
 		m.mu.Lock()
 		_, mine := m.pipes[j.ID]
 		m.mu.Unlock()
 		if mine {
-			return jobState{Running: true, Text: "running"}
+			return jobState{Running: true, PID: j.PID, Text: "running"}
 		}
-		if processAlive(j.PID) {
-			return jobState{Running: true, Text: "running (started by another gomcp process: no input)"}
+		if !processAlive(j.PID) {
+			return jobState{Text: "ended (exit code unknown)"}
 		}
-		return jobState{Text: "ended (exit code unknown)"}
+		// The process that started the job has exited, so the job's PID
+		// may now belong to an unrelated program: trust it only if the
+		// process's start time still matches.
+		id, ok := processStartID(j.PID)
+		switch {
+		case ok && j.StartID != "" && id == j.StartID:
+			return jobState{Running: true, PID: j.PID, Text: "running (started by another gomcp process: no input)"}
+		case ok && j.StartID != "":
+			return jobState{Text: "ended (exit code unknown)"}
+		}
+		return jobState{Unknown: true, Text: fmt.Sprintf("unknown (started by another gomcp process; process %d exists but may not be this job)", j.PID)}
 	}
+}
+
+// pane asks tmux about a tmux job's own pane. owned is false when the pane
+// is gone or is no longer the job's: pane ids restart with the tmux server,
+// and a later server (shared by another gomcp, say) may give the same id,
+// or even the same session name, to another job. For a missing target
+// display-message may also succeed with empty fields. Jobs recorded before
+// pane ids were kept are matched by session name alone.
+func (m *jobManager) pane(ctx context.Context, j jobMeta) (owned, dead bool, pid int, err error) {
+	// Space-separated, as in startTmux: no field holds a space (a session
+	// name that did would not be the job's anyway).
+	out, err := m.tmuxCmd(ctx, "display-message", "-p", "-t", j.paneTarget(), "#{session_name} #{pane_dead} #{pane_pid}")
+	if err != nil {
+		return false, false, 0, err
+	}
+	f := strings.Fields(out)
+	if len(f) != 3 || f[0] != j.Session {
+		return false, false, 0, nil
+	}
+	pid, _ = strconv.Atoi(f[2])
+	if j.Pane != "" {
+		if pid != j.PID {
+			return false, false, 0, nil
+		}
+	} else if mark, ok := m.sessionMark(ctx, j); ok && mark != m.ownerMark(j.ID) {
+		// Recorded before pane ids were kept: matched by name, unless the
+		// session is marked as another job's.
+		return false, false, 0, nil
+	}
+	return true, f[1] == "1", pid, nil
+}
+
+// sessionMark returns the tmuxOwner mark of the job's session; ok is false
+// when it cannot be read (no such session, or a session that is unmarked:
+// one started by an older gomcp).
+func (m *jobManager) sessionMark(ctx context.Context, j jobMeta) (mark string, ok bool) {
+	out, err := m.tmuxCmd(ctx, "show-options", "-v", "-t", tmuxPane(j.Session), tmuxOwner)
+	return strings.TrimRight(out, "\r\n"), err == nil
+}
+
+// ownSession reports whether the job's session exists and is marked as
+// this job's.
+func (m *jobManager) ownSession(ctx context.Context, j jobMeta) bool {
+	mark, ok := m.sessionMark(ctx, j)
+	return ok && mark == m.ownerMark(j.ID)
+}
+
+// ownPane checks that the job's pane still exists and is the job's.
+func (m *jobManager) ownPane(ctx context.Context, j jobMeta) error {
+	owned, _, _, err := m.pane(ctx, j)
+	if err != nil {
+		return err
+	}
+	if !owned {
+		return fmt.Errorf("job %d: its tmux session no longer exists", j.ID)
+	}
+	return nil
 }
 
 // outputOpts selects what jobOutput returns.
@@ -292,7 +514,10 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 		if j.Backend != "tmux" {
 			return "", errors.New("screen needs a tmux job")
 		}
-		scr, err := m.tmuxCmd(ctx, "capture-pane", "-p", "-J", "-t", j.Session)
+		if err := m.ownPane(ctx, j); err != nil {
+			return "", err
+		}
+		scr, err := m.tmuxCmd(ctx, "capture-pane", "-p", "-J", "-t", j.paneTarget())
 		if err != nil {
 			return "", err
 		}
@@ -335,7 +560,9 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 			matched = true
 		}
 		quiet := o.Until == nil && len(data) > 0 && now.Sub(lastGrown) >= settle
-		if matched || quiet || !st.Running || !now.Before(deadline) || ctx.Err() != nil {
+		// An unknown state is not an end: keep waiting for output.
+		ended := !st.Running && !st.Unknown
+		if matched || quiet || ended || !now.Before(deadline) || ctx.Err() != nil {
 			break
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -350,7 +577,7 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	if o.Until != nil {
 		if matched {
 			header += "; wait_for matched"
-		} else if st.Running {
+		} else if st.Running || st.Unknown {
 			header += "; wait_for not matched yet"
 		}
 	}
@@ -401,22 +628,29 @@ func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bo
 			return fmt.Errorf("%q is not a key name such as C-c, C-d, Enter, Escape, Tab, Up or F1", k)
 		}
 	}
-	if st := m.state(ctx, j); !st.Running {
+	switch st := m.state(ctx, j); {
+	case st.Unknown:
+		return fmt.Errorf("job %d may still be running, but its state is %s; try again", j.ID, st.Text)
+	case !st.Running:
 		return fmt.Errorf("job %d is not running (%s)", j.ID, st.Text)
 	}
 	if j.Backend == "tmux" {
 		if text != "" {
-			if _, err := m.tmuxCmd(ctx, "send-keys", "-t", j.Session, "-l", "--", text); err != nil {
+			if _, err := m.tmuxCmd(ctx, "send-keys", "-t", j.paneTarget(), "-l", "--", tmuxArg(text)); err != nil {
 				return err
 			}
 		}
 		if enter {
-			if _, err := m.tmuxCmd(ctx, "send-keys", "-t", j.Session, "Enter"); err != nil {
+			if _, err := m.tmuxCmd(ctx, "send-keys", "-t", j.paneTarget(), "Enter"); err != nil {
 				return err
 			}
 		}
 		if len(keys) > 0 {
-			if _, err := m.tmuxCmd(ctx, append([]string{"send-keys", "-t", j.Session}, keys...)...); err != nil {
+			args := []string{"send-keys", "-t", j.paneTarget()}
+			for _, k := range keys {
+				args = append(args, tmuxArg(k)) // the key ";"
+			}
+			if _, err := m.tmuxCmd(ctx, args...); err != nil {
 				return err
 			}
 		}
@@ -468,9 +702,20 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 		return "", fmt.Errorf("signal must be one of %s", strings.Join(signals, ", "))
 	}
 	st := m.state(ctx, j)
+	if st.Unknown {
+		// Never signal a process that may not be the job. A pipe job's
+		// record can still be removed: that deletes only its files and
+		// touches no process. A tmux job is left alone until tmux answers.
+		msg := fmt.Sprintf("job %d is in an %s state: not signalled", j.ID, st.Text)
+		if !remove || j.Backend == "tmux" {
+			return "", errors.New(msg + " or removed")
+		}
+		m.removeFiles(j.ID)
+		return msg + "; removed its record and output (its process, if any, was not touched)", nil
+	}
 	msg := ""
 	if st.Running {
-		if err := signalGroup(j.PID, sig); err != nil {
+		if err := signalGroup(st.PID, sig); err != nil {
 			return "", fmt.Errorf("signalling job %d: %w", j.ID, err)
 		}
 		deadline := time.Now().Add(3 * time.Second)
@@ -488,8 +733,8 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 		msg = fmt.Sprintf("job %d is not running (%s)", j.ID, st.Text)
 	}
 	if remove {
-		if st.Running {
-			return msg, errors.New(msg + "; not removed while it runs")
+		if st.Running || st.Unknown {
+			return msg, errors.New(msg + "; not removed while it may still run")
 		}
 		m.removeJob(ctx, j)
 		msg += "; removed its session and output"
@@ -498,8 +743,12 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 }
 
 func (m *jobManager) removeJob(ctx context.Context, j jobMeta) {
-	if j.Backend == "tmux" {
-		_, _ = m.tmuxCmd(ctx, "kill-session", "-t", j.Session)
+	// Only the job's own session is ended: one of the same name may belong
+	// to another gomcp on the same tmux socket. Its mark says so even when
+	// the job's pane was closed and a pane a person added remains; a job
+	// from before sessions were marked is matched by its pane.
+	if j.Backend == "tmux" && (m.ownSession(ctx, j) || m.ownPane(ctx, j) == nil) {
+		_, _ = m.tmuxCmd(ctx, "kill-session", "-t", tmuxSession(j.Session))
 	}
 	m.removeFiles(j.ID)
 }
@@ -531,13 +780,35 @@ func (m *jobManager) list() []jobMeta {
 	return jobs
 }
 
-// prune removes the oldest finished jobs beyond m.keep.
+// maxID is the highest job id with a metadata file, or 0.
+func (m *jobManager) maxID() int {
+	entries, _ := os.ReadDir(m.dir)
+	top := 0
+	for _, e := range entries {
+		if name, ok := strings.CutSuffix(e.Name(), ".json"); ok {
+			if id, err := strconv.Atoi(name); err == nil {
+				top = max(top, id)
+			}
+		}
+	}
+	return top
+}
+
+// prune removes the oldest finished jobs beyond m.keep. Only jobs known to
+// have finished count: a job whose state could not be read (tmux timed out,
+// the request was cancelled) is kept.
 func (m *jobManager) prune(ctx context.Context) {
 	var finished []jobMeta
 	for _, j := range m.list() {
-		if !m.state(ctx, j).Running {
+		if ctx.Err() != nil {
+			return
+		}
+		if st := m.state(ctx, j); !st.Running && !st.Unknown {
 			finished = append(finished, j)
 		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	for i := 0; i < len(finished)-m.keep; i++ {
 		m.removeJob(ctx, finished[i])

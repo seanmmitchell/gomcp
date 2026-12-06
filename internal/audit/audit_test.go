@@ -40,9 +40,85 @@ func TestPostgres(t *testing.T) {
 	st := open(t, Options{Driver: "postgres", DSN: dsn, MaxOutput: 10, MaxArgs: -1})
 	st.db.Exec("DELETE FROM tool_calls")
 	exercise(t, st)
+	exerciseBinary(t, st)
 	st.Close()
 	st = open(t, Options{Driver: "postgres", DSN: dsn}) // migrations are idempotent
 	st.db.Exec("DELETE FROM tool_calls")
+}
+
+func TestSQLiteBinary(t *testing.T) {
+	st := open(t, Options{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "audit.db"), MaxOutput: -1, MaxArgs: -1})
+	exerciseBinary(t, st)
+}
+
+// exerciseBinary records a call whose output and error hold NUL bytes and
+// invalid UTF-8, which PostgreSQL refuses in TEXT: the call must still be
+// recorded, with those bytes made visible (NUL as U+2400, invalid
+// bytes as U+FFFD).
+func exerciseBinary(t *testing.T, st *Store) {
+	t.Helper()
+	ctx := context.Background()
+	c := tools.CallRecord{Started: time.Now().UTC(), Host: "kali", Tool: "bash", Args: `{"command":"printf 'a\0b\377c'"}`,
+		Output: "a\x00b\xffc", Error: "bad\x00", Client: "x\xfe"}
+	if err := st.Record(ctx, c); err != nil {
+		t.Fatalf("recording binary output: %v", err)
+	}
+	recs, err := st.Query(ctx, tools.AuditQuery{Contains: "printf"})
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("query: %d records (%v)", len(recs), err)
+	}
+	r := recs[0]
+	if r.Output != "a\u2400b\uFFFDc" || r.Error != "bad\u2400" || r.Client != "x\uFFFD" {
+		t.Errorf("stored output %q, error %q, client %q", r.Output, r.Error, r.Client)
+	}
+	// A search for the raw bytes finds the record.
+	if recs, err := st.Query(ctx, tools.AuditQuery{Contains: "a\x00b"}); err != nil || len(recs) != 1 {
+		t.Errorf("searching for a NUL: %d records (%v)", len(recs), err)
+	}
+}
+
+// TestLimitAndText checks that a value is cut at its raw size, on a rune
+// boundary, before it is made storable: escaping first could let the marker
+// that replaces a byte grow a value past its limit, or cut one in half.
+func TestLimitAndText(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		max  int
+		want string
+	}{
+		{"hello", -1, "hello"},
+		{"hello", 5, "hello"},
+		{"hello", 0, ""},
+		{"hello", 2, "he\n… [3 more bytes not stored]"},
+		{"h\u00e9llo", 2, "h\n… [5 more bytes not stored]"},   // é is 2 bytes: not split
+		{"a\U0001F600b", 3, "a\n… [5 more bytes not stored]"}, // a 4-byte rune
+		{"\x00\x00\x00\x00", 2, "\u2400\u2400\n… [2 more bytes not stored]"},
+		{"ok\xff", 3, "ok\uFFFD"},
+	} {
+		if got := text(limit(c.in, c.max)); got != c.want {
+			t.Errorf("text(limit(%q, %d)) = %q, want %q", c.in, c.max, got, c.want)
+		}
+	}
+}
+
+// Record cuts Args and Output at their raw size before it escapes them.
+func TestRecordLimitsRawBytes(t *testing.T) {
+	st := open(t, Options{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "audit.db"), MaxOutput: 4, MaxArgs: 4})
+	ctx := context.Background()
+	c := tools.CallRecord{Started: time.Now().UTC(), Host: "h", Tool: "bash", Args: "\x00\x00\x00\x00\x00\x00", Output: "abé\x00\x00"}
+	if err := st.Record(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := st.Query(ctx, tools.AuditQuery{})
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("query: %d records (%v)", len(recs), err)
+	}
+	if want := "␀␀␀␀\n… [2 more bytes not stored]"; recs[0].Args != want {
+		t.Errorf("args %q, want %q", recs[0].Args, want)
+	}
+	if want := "abé\n… [2 more bytes not stored]"; recs[0].Output != want {
+		t.Errorf("output %q, want %q", recs[0].Output, want)
+	}
 }
 
 func TestOpenErrors(t *testing.T) {

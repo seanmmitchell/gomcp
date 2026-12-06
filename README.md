@@ -63,7 +63,7 @@ When tmux is installed, each job runs in its own tmux session on a private tmux 
 
 ```sh
 tmux -L gomcp ls                         # as the service user
-tmux -L gomcp attach -t gomcp-3          # job 3; detach with Ctrl-b d
+tmux -L gomcp attach -t '=gomcp-3'       # job 3 (= is an exact match, quoted for zsh); detach with Ctrl-b d
 ```
 
 Without tmux, or with `--job-backend pipe`, jobs run as plain processes with their output in a
@@ -157,6 +157,11 @@ tar xzf gomcp_v0.1.0_linux_amd64.tar.gz && cd gomcp_v0.1.0_linux_amd64
 sudo ./deploy/install.sh --user localadmin --listen 192.0.2.10:8765 --allow 192.0.2.20
 sudo cat /etc/gomcp/token
 ```
+
+Running it again upgrades the binary and unit. It keeps the token, `/etc/gomcp/gomcp.env` (unless
+`--force`) and the firewall. A firewall written by the installer moves to the port `gomcp.env`
+listens on; a hand-written `/etc/gomcp/gomcp.nft` is kept as is. `--allow` replaces the allow-list
+and `--no-firewall` removes the firewall.
 
 To do it by hand or try it out:
 

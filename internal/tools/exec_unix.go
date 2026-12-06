@@ -3,10 +3,17 @@
 package tools
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"os/user"
+	"runtime"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 )
 
 // setProcessGroup starts the command in a new process group, so a timeout
@@ -73,4 +80,45 @@ func processAlive(pid int) bool {
 	}
 	err := syscall.Kill(pid, 0)
 	return err == nil || err == syscall.EPERM
+}
+
+// processStartID identifies the process with this pid by its start time,
+// so a pid reused by another program is not mistaken for the original.
+// ok is false when it cannot be read (no such process, no /proc, no ps).
+func processStartID(pid int) (string, bool) {
+	if pid <= 0 {
+		return "", false
+	}
+	if runtime.GOOS == "linux" {
+		b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if err != nil {
+			return "", false
+		}
+		// The command name in parentheses may hold spaces; the fields
+		// after it start with the state (field 3). starttime is field 22.
+		i := bytes.LastIndexByte(b, ')')
+		if i < 0 {
+			return "", false
+		}
+		f := strings.Fields(string(b[i+1:]))
+		if len(f) < 20 {
+			return "", false
+		}
+		// starttime counts clock ticks since boot, and job records outlive
+		// a reboot: qualify it with the boot, so a process of a later boot
+		// that reuses the PID at the same tick is not taken for the job.
+		boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+		if err != nil {
+			return "", false
+		}
+		return strings.TrimSpace(string(boot)) + ":" + f[19], true
+	}
+	// lstart is printed in the local time zone and language: pin both, so
+	// every gomcp process (service, SSH sessions) gets the same text.
+	out, err := output(context.Background(), runOpts{Timeout: 5 * time.Second, Max: 256},
+		"env", "LC_ALL=C", "TZ=UTC0", "ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
+	if s := strings.TrimSpace(out); err == nil && s != "" {
+		return s, true
+	}
+	return "", false
 }

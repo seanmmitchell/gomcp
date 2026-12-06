@@ -63,6 +63,9 @@ type Config struct {
 	Remote    string
 	// Logger receives one line per tool call. Nil discards.
 	Logger *slog.Logger
+	// Calls, if set, tracks the calls in flight so the server can cancel
+	// and wait for them on shutdown (see Calls).
+	Calls *Calls
 }
 
 func (c Config) withDefaults() Config {
@@ -212,17 +215,29 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 	}
 	log, max := r.cfg.Logger, r.cfg.MaxOutput
 	mcp.AddTool(r.server, t, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+		ctx, done, err := r.cfg.Calls.begin(ctx)
+		defer done() // after the call is recorded
 		start := time.Now()
-		out, err := fn(ctx, in)
+		var out string
+		if err == nil { // else shutting down: the call is refused, not run
+			out, err = fn(ctx, in)
+			if err != nil && stoppedByShutdown(ctx) {
+				// The tool may have failed because of the shutdown or on its
+				// own; say only that it happened during it.
+				err = fmt.Errorf("while gomcp was shutting down: %w", err)
+			}
+		}
 		elapsed := time.Since(start)
 		var args string
 		if req != nil && req.Params != nil {
 			args = string(req.Params.Arguments)
 		}
+		// A failed call may return the output it had so far (bash when it
+		// is stopped): it is recorded as output, under --audit-output.
+		out = clip(out, max)
 		if err != nil {
-			log.Warn("tool call failed", "tool", t.Name, "args", clip(args, 512), "duration", elapsed.Round(time.Millisecond), "error", err)
+			log.Warn("tool call failed", "tool", t.Name, "args", clip(args, 512), "duration", elapsed.Round(time.Millisecond), "bytes", len(out), "error", clip(err.Error(), 1024))
 		} else {
-			out = clip(out, max)
 			log.Info("tool call", "tool", t.Name, "args", clip(args, 512), "duration", elapsed.Round(time.Millisecond), "bytes", len(out))
 		}
 		r.record(req, t.Name, args, start, elapsed, out, err)
