@@ -572,3 +572,44 @@ func TestWaitForUnknownJob(t *testing.T) {
 	cs := connect(t, Config{DataDir: dir, JobBackend: "pipe"})
 	fails(t, cs, "wait_for", map[string]any{"job": 1, "timeout": 1}, "unknown")
 }
+
+// A job that records its exit code and ends between state's read of the exit
+// file and its look at the process must still report that exit code, not
+// "ended" without one.
+func TestStateJobEndsDuringCheck(t *testing.T) {
+	check := func(t *testing.T, m *jobManager) {
+		ctx := context.Background()
+		gate := filepath.Join(t.TempDir(), "go")
+		j, err := m.start(ctx, "while [ ! -e '"+gate+"' ]; do sleep 0.02; done; exit 3", t.TempDir(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = m.kill(context.Background(), j, "KILL", true) })
+		afterExitRead = func() {
+			afterExitRead = nil
+			if err := os.WriteFile(gate, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for deadline := time.Now().Add(10 * time.Second); m.liveState(ctx, j).Running; time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the job did not end")
+				}
+			}
+		}
+		t.Cleanup(func() { afterExitRead = nil })
+		st := m.state(ctx, j)
+		if st.Exit == nil || *st.Exit != 3 {
+			t.Fatalf("state of a job that ended during the check: %+v, want exited 3", st)
+		}
+	}
+	t.Run("tmux", func(t *testing.T) {
+		m, _ := tmuxManager(t, "endcheck")
+		check(t, m)
+	})
+	t.Run("pipe", func(t *testing.T) {
+		if !have("sh") {
+			t.Skip("needs sh")
+		}
+		check(t, newJobManager(t.TempDir(), "unused", "pipe", []string{"sh", "-c"}))
+	})
+}

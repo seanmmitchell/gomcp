@@ -453,10 +453,14 @@ type jobState struct {
 	Text    string // e.g. "running", "exited 0", "killed"
 }
 
+// afterExitRead, when set by a test, runs between state's first read of the
+// exit file and its look at the process.
+var afterExitRead func()
+
 // state is the job's status, saying so when the job was stopped at its
 // time limit.
 func (m *jobManager) state(ctx context.Context, j jobMeta) jobState {
-	st := m.liveState(ctx, j)
+	st := m.endState(ctx, j)
 	if !st.Running && !st.Unknown {
 		if b, err := os.ReadFile(m.path(j.ID, ".expired")); err == nil {
 			st.Text += "; stopped at its time limit of " + strings.TrimSpace(string(b))
@@ -465,12 +469,42 @@ func (m *jobManager) state(ctx context.Context, j jobMeta) jobState {
 	return st
 }
 
-func (m *jobManager) liveState(ctx context.Context, j jobMeta) jobState {
-	if b, err := os.ReadFile(m.path(j.ID, ".exit")); err == nil {
-		if code, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
-			return jobState{Exit: &code, Text: fmt.Sprintf("exited %d", code)}
+// endState is the job's status from its exit file, or else from tmux or
+// the process table.
+func (m *jobManager) endState(ctx context.Context, j jobMeta) jobState {
+	if st, ok := m.exitState(j); ok {
+		return st
+	}
+	if afterExitRead != nil {
+		afterExitRead()
+	}
+	st := m.liveState(ctx, j)
+	if !st.Running && !st.Unknown {
+		// The job may have recorded its exit code and ended after the
+		// read above: look again before reporting it ended without one.
+		if xs, ok := m.exitState(j); ok {
+			return xs
 		}
 	}
+	return st
+}
+
+// exitState reads the exit code the job recorded when it ended.
+func (m *jobManager) exitState(j jobMeta) (jobState, bool) {
+	b, err := os.ReadFile(m.path(j.ID, ".exit"))
+	if err != nil {
+		return jobState{}, false
+	}
+	code, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		return jobState{}, false
+	}
+	return jobState{Exit: &code, Text: fmt.Sprintf("exited %d", code)}, true
+}
+
+// liveState asks tmux or the process table about a job that has not
+// recorded an exit code.
+func (m *jobManager) liveState(ctx context.Context, j jobMeta) jobState {
 	switch j.Backend {
 	case "tmux":
 		owned, dead, pid, err := m.pane(ctx, j)
@@ -947,7 +981,7 @@ func (m *jobManager) expire(ctx context.Context) []jobMeta {
 		if j.Deadline == nil || now.Before(*j.Deadline) {
 			continue
 		}
-		st := m.liveState(ctx, j)
+		st := m.endState(ctx, j)
 		if !st.Running || st.Unknown {
 			continue
 		}
@@ -966,7 +1000,7 @@ func (m *jobManager) expire(ctx context.Context) []jobMeta {
 	// The group is checked as well as the job: a program that ignores TERM
 	// can outlive the job's shell, and a tmux pane then reads as ended.
 	alive := func(j jobMeta) bool {
-		if st := m.liveState(ctx, j); st.Running && !st.Unknown {
+		if st := m.endState(ctx, j); st.Running && !st.Unknown {
 			return true
 		}
 		return groupAlive(groups[j.ID])
