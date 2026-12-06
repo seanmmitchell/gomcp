@@ -1,0 +1,21 @@
+# One weekly pull request for Go modules and GitHub Actions. Updates wait 14
+# days after a release (supply-chain cooldown); security updates do not.
+version: 2
+multi-ecosystem-groups:
+  weekly-dependencies:
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    multi-ecosystem-group: weekly-dependencies
+    patterns: ["*"]
+    cooldown:
+      default-days: 14
+  - package-ecosystem: gomod
+    directory: /
+    multi-ecosystem-group: weekly-dependencies
+    patterns: ["*"]
+    cooldown:
+      default-days: 14

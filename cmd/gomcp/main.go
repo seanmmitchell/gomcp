@@ -1,0 +1,326 @@
+// Command gomcp is a small, self-contained MCP server that gives a model a
+// shell, file tools and read-only views of the host it runs on.
+//
+// Usage:
+//
+//	gomcp [serve] [flags]   serve MCP on stdio (default) or HTTP (--http)
+//	gomcp tools [flags]     list the tools and whether the flags enable them
+//	gomcp token             print a random bearer token
+//	gomcp version           print the version
+//
+// Every serve flag can also be set with a GOMCP_* environment variable
+// (flags win); run `gomcp serve -h` for the list.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/seanmmitchell/gomcp/internal/serve"
+	"github.com/seanmmitchell/gomcp/internal/tools"
+	"github.com/seanmmitchell/gomcp/internal/version"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go func() {
+		// After the first signal restore the default behaviour, so a second
+		// Ctrl-C terminates immediately instead of waiting for shutdown.
+		<-ctx.Done()
+		stop()
+	}()
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+// errUsage marks command line errors (exit code 2); the message has been
+// printed already.
+var errUsage = errors.New("usage error")
+
+// run executes the command line args and returns the process exit code.
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	cmd, rest := "serve", args
+	if len(args) > 0 && (len(args[0]) == 0 || args[0][0] != '-') {
+		cmd, rest = args[0], args[1:]
+	}
+	var err error
+	switch cmd {
+	case "serve", "server":
+		err = cmdServe(ctx, rest, stderr)
+	case "tools":
+		err = cmdTools(rest, stdout, stderr)
+	case "token":
+		err = cmdToken(stdout)
+	case "version":
+		fmt.Fprintln(stdout, version.String())
+	case "help", "-h", "--help":
+		usage(stdout)
+	default:
+		fmt.Fprintf(stderr, "gomcp: unknown command %q\n\n", cmd)
+		usage(stderr)
+		return 2
+	}
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, flag.ErrHelp):
+		return 0
+	case errors.Is(err, errUsage):
+		return 2
+	}
+	fmt.Fprintln(stderr, "gomcp:", err)
+	return 1
+}
+
+func usage(w io.Writer) {
+	fmt.Fprint(w, `gomcp: an MCP server with a shell, file tools and host views
+
+Usage:
+  gomcp [serve] [flags]   serve MCP on stdio (default) or HTTP (--http)
+  gomcp tools [flags]     list the tools and whether the flags enable them
+  gomcp token             print a random bearer token for --token-file
+  gomcp version           print the version
+
+Run "gomcp serve -h" for the serve flags and their GOMCP_* variables.
+`)
+}
+
+// options are the serve flags.
+type options struct {
+	http, token, tokenFile, allowedHosts, tlsCert, tlsKey   string
+	name, instructions, instructionsFile, instructionsExtra string
+	shell, disable, logLevel                                string
+	readOnly, sudo                                          bool
+	maxOutput                                               int
+	defaultTimeout, maxTimeout                              time.Duration
+}
+
+// flagSet declares the serve flags with defaults from the environment.
+func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet("gomcp "+name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	str := func(p *string, flagName, env, def, help string) {
+		fs.StringVar(p, flagName, envOr(env, def), help+" ("+env+")")
+	}
+	str(&o.http, "http", "GOMCP_HTTP", "", "serve streamable HTTP on this address, e.g. 10.0.0.5:8765 (default: stdio)")
+	str(&o.token, "token", "GOMCP_TOKEN", "", "bearer token HTTP clients must send; prefer --token-file")
+	str(&o.tokenFile, "token-file", "GOMCP_TOKEN_FILE", "", "file holding the bearer token")
+	str(&o.allowedHosts, "allowed-hosts", "GOMCP_ALLOWED_HOSTS", "", "comma-separated Host header names to accept over HTTP (default: any)")
+	str(&o.tlsCert, "tls-cert", "GOMCP_TLS_CERT", "", "TLS certificate file: serve HTTPS")
+	str(&o.tlsKey, "tls-key", "GOMCP_TLS_KEY", "", "TLS private key file")
+	str(&o.name, "name", "GOMCP_NAME", "gomcp", "server name reported to clients")
+	str(&o.instructions, "instructions", "GOMCP_INSTRUCTIONS", "", "instructions sent to clients, replacing the generated host description")
+	str(&o.instructionsFile, "instructions-file", "GOMCP_INSTRUCTIONS_FILE", "", "read the instructions from this file")
+	str(&o.instructionsExtra, "instructions-extra", "GOMCP_INSTRUCTIONS_EXTRA", "", "text appended to the instructions, e.g. site notes")
+	str(&o.shell, "shell", "GOMCP_SHELL", "", `command the bash tool runs commands with (default "bash -lc", else "sh -c")`)
+	str(&o.disable, "disable", "GOMCP_DISABLE", "", "comma-separated tools to turn off")
+	str(&o.logLevel, "log-level", "GOMCP_LOG_LEVEL", "info", "debug, info, warn or error (logs go to stderr)")
+	fs.BoolVar(&o.readOnly, "read-only", envBool("GOMCP_READ_ONLY"), "turn off bash, write_file and edit_file (GOMCP_READ_ONLY)")
+	fs.BoolVar(&o.sudo, "sudo", envBool("GOMCP_SUDO"), "run journalctl, systemctl and ss through sudo -n for a full view (GOMCP_SUDO)")
+	fs.IntVar(&o.maxOutput, "max-output", envInt("GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
+	fs.DurationVar(&o.defaultTimeout, "timeout", envDuration("GOMCP_TIMEOUT", 5*time.Minute), "default bash timeout (GOMCP_TIMEOUT)")
+	fs.DurationVar(&o.maxTimeout, "max-timeout", envDuration("GOMCP_MAX_TIMEOUT", time.Hour), "longest bash timeout a call may ask for (GOMCP_MAX_TIMEOUT)")
+	return fs
+}
+
+func (o *options) toolsConfig(log *slog.Logger) tools.Config {
+	return tools.Config{
+		MaxOutput:      o.maxOutput,
+		DefaultTimeout: o.defaultTimeout,
+		MaxTimeout:     o.maxTimeout,
+		Shell:          strings.Fields(o.shell),
+		ReadOnly:       o.readOnly,
+		Disabled:       splitList(o.disable),
+		Sudo:           o.sudo,
+		Logger:         log,
+	}
+}
+
+func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
+	var o options
+	fs := flagSet("serve", &o, stderr)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return errUsage
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "gomcp serve: unexpected argument %q\n", fs.Arg(0))
+		return errUsage
+	}
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(o.logLevel)); err != nil {
+		return fmt.Errorf("--log-level: %w", err)
+	}
+	// Logs go to stderr: on stdio, stdout carries the protocol.
+	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
+
+	token, err := readToken(o.token, o.tokenFile)
+	if err != nil {
+		return err
+	}
+	if o.http == "" && (token != "" || o.tlsCert != "" || o.allowedHosts != "") {
+		log.Warn("--token, --tls-cert and --allowed-hosts only apply with --http; serving stdio")
+	}
+	if o.http != "" && token == "" {
+		return errors.New("--http needs a bearer token: set --token-file (create one with `gomcp token`) or GOMCP_TOKEN")
+	}
+
+	cfg := o.toolsConfig(log)
+	instructions := o.instructions
+	if o.instructionsFile != "" {
+		b, err := os.ReadFile(o.instructionsFile)
+		if err != nil {
+			return err
+		}
+		instructions = string(b)
+	}
+	if instructions == "" {
+		instructions = tools.Instructions(tools.ReadHost(ctx), cfg, o.instructionsExtra)
+	} else if o.instructionsExtra != "" {
+		instructions = strings.TrimSpace(instructions) + "\n\n" + strings.TrimSpace(o.instructionsExtra)
+	}
+
+	var sdkLog *slog.Logger
+	if level <= slog.LevelDebug {
+		sdkLog = log
+	}
+	srv := mcp.NewServer(&mcp.Implementation{
+		Name:       o.name,
+		Title:      "gomcp",
+		Version:    version.Short(),
+		WebsiteURL: "https://github.com/seanmmitchell/gomcp",
+	}, &mcp.ServerOptions{Instructions: instructions, Logger: sdkLog})
+	names, err := tools.Register(srv, cfg)
+	if err != nil {
+		return err
+	}
+
+	transport := "stdio"
+	if o.http != "" {
+		transport = "http"
+	}
+	log.Info("starting", "version", version.Short(), "transport", transport, "tools", strings.Join(names, ","))
+	if o.http == "" {
+		return serve.Stdio(ctx, srv)
+	}
+	return serve.HTTP(ctx, srv, serve.HTTPOptions{
+		Addr:         o.http,
+		Token:        token,
+		AllowedHosts: splitList(o.allowedHosts),
+		TLSCert:      o.tlsCert,
+		TLSKey:       o.tlsKey,
+		Logger:       log,
+	})
+}
+
+func cmdTools(args []string, stdout, stderr io.Writer) error {
+	var o options
+	fs := flagSet("tools", &o, stderr)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return errUsage
+	}
+	cfg := o.toolsConfig(nil)
+	if _, err := tools.Register(nil, cfg); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "TOOL\tENABLED\tCHANGES HOST\tTITLE")
+	for _, t := range tools.List(cfg) {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", t.Name, yesNo(t.Enabled), yesNo(t.Mutating), t.Title)
+	}
+	return tw.Flush()
+}
+
+func cmdToken(stdout io.Writer) error {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintln(stdout, hex.EncodeToString(b))
+	return err
+}
+
+// readToken returns the bearer token from the flag or the file (not both).
+func readToken(token, file string) (string, error) {
+	if file == "" {
+		return strings.TrimSpace(token), nil
+	}
+	if token != "" {
+		return "", errors.New("set --token or --token-file, not both")
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return "", fmt.Errorf("reading the token: %w", err)
+	}
+	t := strings.TrimSpace(string(b))
+	if t == "" {
+		return "", fmt.Errorf("token file %s is empty", file)
+	}
+	return t, nil
+}
+
+func yesNo(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func envOr(key, def string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return v
+	}
+	return def
+}
+
+func envBool(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "t", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+func envInt(key string, def int) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil {
+		return n
+	}
+	return def
+}
+
+func envDuration(key string, def time.Duration) time.Duration {
+	if d, err := time.ParseDuration(strings.TrimSpace(os.Getenv(key))); err == nil {
+		return d
+	}
+	return def
+}

@@ -1,0 +1,160 @@
+// Package serve runs an MCP server over stdio or streamable HTTP.
+//
+// Over HTTP the MCP endpoint is /mcp (stateless streamable HTTP). Every
+// request to it must carry "Authorization: Bearer <token>"; the token is
+// compared in constant time. /healthz answers "ok" without a token, for
+// load balancers and monitoring. An optional Host allow-list guards
+// against DNS rebinding.
+package serve
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// HTTPOptions configures the HTTP transport.
+type HTTPOptions struct {
+	Addr         string   // listen address, e.g. 10.0.0.5:8765
+	Token        string   // required bearer token
+	AllowedHosts []string // permitted Host header names (port ignored); empty allows any
+	TLSCert      string   // optional certificate and key files for HTTPS
+	TLSKey       string
+	Logger       *slog.Logger
+}
+
+// Stdio serves s on stdin/stdout until the client disconnects or ctx ends.
+func Stdio(ctx context.Context, s *mcp.Server) error {
+	err := s.Run(ctx, &mcp.StdioTransport{})
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+// Handler returns the HTTP handler: /mcp behind the bearer token and the
+// host check, and /healthz.
+func Handler(s *mcp.Server, o HTTPOptions) (http.Handler, error) {
+	if o.Token == "" {
+		return nil, errors.New("an HTTP server needs a bearer token")
+	}
+	if o.Logger == nil {
+		o.Logger = slog.New(slog.DiscardHandler)
+	}
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s },
+		&mcp.StreamableHTTPOptions{Stateless: true, Logger: o.Logger})
+
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", bearer(o.Token, o.Logger, mcpHandler))
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	return hosts(o.AllowedHosts, o.Logger, mux), nil
+}
+
+// HTTP serves s over streamable HTTP until ctx ends, then shuts down
+// gracefully.
+func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
+	h, err := Handler(s, o)
+	if err != nil {
+		return err
+	}
+	if (o.TLSCert == "") != (o.TLSKey == "") {
+		return errors.New("TLS needs both a certificate and a key")
+	}
+	ln, err := net.Listen("tcp", o.Addr)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		// No write timeout: a bash call may run for up to an hour.
+	}
+	scheme := "http"
+	if o.TLSCert != "" {
+		scheme = "https"
+	}
+	if o.Logger != nil {
+		o.Logger.Info("serving MCP", "url", fmt.Sprintf("%s://%s/mcp", scheme, ln.Addr()))
+	}
+
+	errc := make(chan error, 1)
+	go func() {
+		if o.TLSCert != "" {
+			errc <- srv.ServeTLS(ln, o.TLSCert, o.TLSKey)
+		} else {
+			errc <- srv.Serve(ln)
+		}
+	}()
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdown); err != nil {
+		_ = srv.Close()
+	}
+	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// bearer rejects requests without "Authorization: Bearer <token>".
+func bearer(token string, log *slog.Logger, next http.Handler) http.Handler {
+	want := sha256.Sum256([]byte(token))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := ""
+		if scheme, cred, ok := strings.Cut(r.Header.Get("Authorization"), " "); ok && strings.EqualFold(scheme, "Bearer") {
+			got = strings.TrimSpace(cred)
+		}
+		// Hashing first makes the comparison constant-time in the length too.
+		sum := sha256.Sum256([]byte(got))
+		if got == "" || subtle.ConstantTimeCompare(sum[:], want[:]) != 1 {
+			log.Warn("rejected request without a valid token", "remote", r.RemoteAddr, "path", r.URL.Path)
+			w.Header().Set("WWW-Authenticate", `Bearer realm="gomcp"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// hosts rejects requests whose Host header is not in allowed (any port).
+func hosts(allowed []string, log *slog.Logger, next http.Handler) http.Handler {
+	if len(allowed) == 0 {
+		return next
+	}
+	norm := make([]string, 0, len(allowed))
+	for _, h := range allowed {
+		norm = append(norm, strings.ToLower(strings.Trim(strings.TrimSpace(h), "[]")))
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.ToLower(strings.Trim(host, "[]"))
+		if !slices.Contains(norm, host) {
+			log.Warn("rejected request for a host not in the allow-list", "host", r.Host, "remote", r.RemoteAddr)
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}

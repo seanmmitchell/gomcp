@@ -1,0 +1,42 @@
+# gomcp systemd unit: serves MCP over streamable HTTP.
+#
+# deploy/install.sh installs and configures this for you. By hand:
+#   install -m 0755 gomcp /usr/local/bin/gomcp
+#   install -d -m 0755 /etc/gomcp
+#   (umask 077 && gomcp token > /etc/gomcp/token)          # root-only
+#   install -m 0644 deploy/systemd/gomcp.env.example /etc/gomcp/gomcp.env   # edit it
+#   install -m 0644 deploy/systemd/gomcp.service /etc/systemd/system/gomcp.service
+#   # set User= below, then:
+#   systemctl daemon-reload && systemctl enable --now gomcp
+#   journalctl -u gomcp -f        # one line per tool call
+#
+# The token file stays root-only: systemd hands the service a private copy
+# through LoadCredential (%d is the credentials directory).
+#
+# There is deliberately no sandboxing (NoNewPrivileges, ProtectSystem, ...):
+# the tools exist to run commands, use sudo and edit the whole system as
+# User=. Restrict who can reach the port instead (firewall, see below), or
+# set GOMCP_READ_ONLY=true.
+
+[Unit]
+Description=gomcp MCP server
+Documentation=https://github.com/seanmmitchell/gomcp
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# The account the tools act as.
+User=CHANGEME
+EnvironmentFile=/etc/gomcp/gomcp.env
+LoadCredential=token:/etc/gomcp/token
+Environment=GOMCP_TOKEN_FILE=%d/token
+# Optional firewall, loaded as root before each start (deploy/nftables/gomcp.nft):
+#ExecStartPre=+/bin/sh -c "nft delete table inet gomcp 2>/dev/null; nft -f /etc/gomcp/gomcp.nft"
+ExecStart=/usr/local/bin/gomcp serve
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target

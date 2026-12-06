@@ -1,0 +1,57 @@
+package tools
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type bashIn struct {
+	Command string `json:"command" jsonschema:"the shell command to run"`
+	Timeout int    `json:"timeout,omitempty" jsonschema:"seconds before the command and everything it started are killed"`
+	Cwd     string `json:"cwd,omitempty" jsonschema:"working directory (default: the server user's home)"`
+}
+
+func (r *registry) addBash() {
+	shell := strings.Join(r.cfg.Shell, " ")
+	def, max := int(r.cfg.DefaultTimeout/time.Second), int(r.cfg.MaxTimeout/time.Second)
+	add(r, &mcp.Tool{
+		Name:  "bash",
+		Title: "Run a shell command",
+		Description: fmt.Sprintf("Run a shell command with `%s` and return its combined stdout and stderr, "+
+			"followed by the exit code. Each call is a fresh non-interactive shell: cd and exported "+
+			"variables do not persist, so chain commands with && or pass cwd. stdin is empty. Use sudo for "+
+			"root. The command and its children are killed after timeout seconds (default %d, max %d). "+
+			"Long output is elided from the middle. Prefer the dedicated tools (read_file, edit_file, "+
+			"search_text, journal, ...) when one fits.", shell, def, max),
+		Annotations: &mcp.ToolAnnotations{Title: "Run a shell command", DestructiveHint: ptr(true), OpenWorldHint: ptr(true)},
+	}, true, func(ctx context.Context, in bashIn) (string, error) {
+		if strings.TrimSpace(in.Command) == "" {
+			return "", errors.New("command is empty")
+		}
+		timeout := r.cfg.DefaultTimeout
+		if in.Timeout > 0 {
+			timeout = min(time.Duration(in.Timeout)*time.Second, r.cfg.MaxTimeout)
+		}
+		args := append(append([]string{}, r.cfg.Shell[1:]...), in.Command)
+		res, err := run(ctx, runOpts{Dir: expandPath(in.Cwd), Timeout: timeout, Max: r.cfg.MaxOutput}, r.cfg.Shell[0], args...)
+		if err != nil {
+			return "", err
+		}
+		out := res.Output
+		if out != "" && !strings.HasSuffix(out, "\n") {
+			out += "\n"
+		}
+		if res.TimedOut {
+			return fmt.Sprintf("%s[killed after %s timeout]", out, timeout), nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return fmt.Sprintf("%s[exit code %d]", out, res.ExitCode), nil
+	})
+}

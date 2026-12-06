@@ -1,0 +1,14 @@
+# build output
+/bin/
+/dist/
+/gomcp
+/gomcp.exe
+*.test
+*.out
+coverage.*
+
+# local settings and secrets
+.env
+*.token
+.DS_Store
+*.log

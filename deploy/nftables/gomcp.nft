@@ -1,0 +1,11 @@
+# Only let the listed clients reach the gomcp port. Copy to
+# /etc/gomcp/gomcp.nft, edit the port and addresses, and uncomment the
+# ExecStartPre line in gomcp.service (deploy/install.sh --allow does this).
+table inet gomcp {
+  chain input {
+    type filter hook input priority 0; policy accept;
+    tcp dport 8765 iifname "lo" accept
+    tcp dport 8765 ip saddr { 192.0.2.20 } accept comment "MCP clients"
+    tcp dport 8765 drop
+  }
+}

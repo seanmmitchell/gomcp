@@ -1,0 +1,60 @@
+name: Release
+
+# Push a vMAJOR.MINOR.PATCH tag on main to publish a release:
+#   git tag -a v0.1.0 -m "gomcp v0.1.0" && git push origin v0.1.0
+# The workflow tests the tagged commit, builds the archives for every
+# platform in the Makefile and publishes them with SHA256SUMS and generated
+# release notes.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+          cache: false # a release restores no cache
+      - name: Check the tag
+        id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "::error::$TAG is not a vMAJOR.MINOR.PATCH tag"; exit 1
+          fi
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Test
+        run: go test -race -count=1 ./...
+      - name: Build the archives
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: make dist VERSION="$VERSION"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          prerelease=""
+          case "$VERSION" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$VERSION" dist/*.tar.gz dist/*.zip dist/SHA256SUMS \
+            --title "gomcp $VERSION" --generate-notes --verify-tag $prerelease
