@@ -135,6 +135,10 @@ type jobManager struct {
 
 	mu    sync.Mutex
 	pipes map[int]*pipeJob // pipe jobs started by this process
+
+	// afterExitRead, when set by a test, runs between state's first read
+	// of a job's exit file and its look at the job's process.
+	afterExitRead func()
 }
 
 type pipeJob struct {
@@ -431,21 +435,18 @@ type jobState struct {
 	Text    string // e.g. "running", "exited 0", "killed"
 }
 
-// afterExitRead, when set by a test, runs between state's first read of the
-// exit file and its look at the process.
-var afterExitRead func()
-
 func (m *jobManager) state(ctx context.Context, j jobMeta) jobState {
 	if st, ok := m.exitState(j); ok {
 		return st
 	}
-	if afterExitRead != nil {
-		afterExitRead()
+	if m.afterExitRead != nil {
+		m.afterExitRead()
 	}
 	st := m.liveState(ctx, j)
-	if !st.Running && !st.Unknown {
+	if !st.Running {
 		// The job may have recorded its exit code and ended after the
-		// read above: look again before reporting it ended without one.
+		// read above: look again before reporting it ended without one,
+		// or in an unknown state when tmux did not answer.
 		if xs, ok := m.exitState(j); ok {
 			return xs
 		}

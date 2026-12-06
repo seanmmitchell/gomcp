@@ -585,8 +585,8 @@ func TestStateJobEndsDuringCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _, _ = m.kill(context.Background(), j, "KILL", true) })
-		afterExitRead = func() {
-			afterExitRead = nil
+		m.afterExitRead = func() {
+			m.afterExitRead = nil
 			if err := os.WriteFile(gate, nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -596,7 +596,6 @@ func TestStateJobEndsDuringCheck(t *testing.T) {
 				}
 			}
 		}
-		t.Cleanup(func() { afterExitRead = nil })
 		st := m.state(ctx, j)
 		if st.Exit == nil || *st.Exit != 3 {
 			t.Fatalf("state of a job that ended during the check: %+v, want exited 3", st)
@@ -612,4 +611,28 @@ func TestStateJobEndsDuringCheck(t *testing.T) {
 		}
 		check(t, newJobManager(t.TempDir(), "unused", "pipe", []string{"sh", "-c"}))
 	})
+}
+
+// A job whose exit code is recorded while tmux cannot be asked (here, the
+// request is cancelled) has that exit code, not an unknown state.
+func TestStateExitRecordedWhenTmuxFails(t *testing.T) {
+	m := newJobManager(t.TempDir(), "gomcp-test-unused", "tmux", []string{"sh", "-c"})
+	if err := os.MkdirAll(m.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	j := jobMeta{ID: 1, Backend: "tmux", Session: "gomcp-1", Pane: "%1", PID: 1, Started: time.Now()}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if st := m.state(ctx, j); !st.Unknown {
+		t.Fatalf("state with tmux unreachable: %+v, want unknown", st)
+	}
+	m.afterExitRead = func() {
+		m.afterExitRead = nil
+		if err := os.WriteFile(m.path(j.ID, ".exit"), []byte("5\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st := m.state(ctx, j); st.Exit == nil || *st.Exit != 5 {
+		t.Fatalf("state of a job that recorded its exit code: %+v, want exited 5", st)
+	}
 }
