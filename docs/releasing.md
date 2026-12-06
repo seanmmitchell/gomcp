@@ -20,9 +20,7 @@ never takes changes that `dev` does not have.
 
 ## Branch rules
 
-The rulesets in [`.github/rulesets/`](../.github/rulesets) enforce this model.
-They are the same rules as [gos3](https://github.com/seanmmitchell/gos3)'s,
-with gomcp's own required checks:
+The rulesets in [`.github/rulesets/`](../.github/rulesets) enforce this model:
 
 | Ruleset | Applies to | Enforces |
 |---|---|---|
