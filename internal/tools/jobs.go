@@ -431,12 +431,44 @@ type jobState struct {
 	Text    string // e.g. "running", "exited 0", "killed"
 }
 
+// afterExitRead, when set by a test, runs between state's first read of the
+// exit file and its look at the process.
+var afterExitRead func()
+
 func (m *jobManager) state(ctx context.Context, j jobMeta) jobState {
-	if b, err := os.ReadFile(m.path(j.ID, ".exit")); err == nil {
-		if code, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
-			return jobState{Exit: &code, Text: fmt.Sprintf("exited %d", code)}
+	if st, ok := m.exitState(j); ok {
+		return st
+	}
+	if afterExitRead != nil {
+		afterExitRead()
+	}
+	st := m.liveState(ctx, j)
+	if !st.Running && !st.Unknown {
+		// The job may have recorded its exit code and ended after the
+		// read above: look again before reporting it ended without one.
+		if xs, ok := m.exitState(j); ok {
+			return xs
 		}
 	}
+	return st
+}
+
+// exitState reads the exit code the job recorded when it ended.
+func (m *jobManager) exitState(j jobMeta) (jobState, bool) {
+	b, err := os.ReadFile(m.path(j.ID, ".exit"))
+	if err != nil {
+		return jobState{}, false
+	}
+	code, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		return jobState{}, false
+	}
+	return jobState{Exit: &code, Text: fmt.Sprintf("exited %d", code)}, true
+}
+
+// liveState asks tmux or the process table about a job that has not
+// recorded an exit code.
+func (m *jobManager) liveState(ctx context.Context, j jobMeta) jobState {
 	switch j.Backend {
 	case "tmux":
 		owned, dead, pid, err := m.pane(ctx, j)
