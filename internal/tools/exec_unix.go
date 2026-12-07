@@ -106,9 +106,10 @@ func processAlive(pid int) bool {
 	return err == nil || err == syscall.EPERM
 }
 
-// processIdentity returns the start identity (empty if unavailable) and whether
-// the process has exited but still occupies its PID until its parent waits.
-func processIdentity(pid int) (start string, exited bool) {
+// processStartID identifies the process with this pid by its start time,
+// so a pid reused by another program is not mistaken for the original.
+// ok is false when it cannot be read (no such process, no /proc, no ps).
+func processStartID(pid int) (string, bool) {
 	if pid <= 0 {
 		return "", false
 	}
@@ -124,9 +125,6 @@ func processIdentity(pid int) (start string, exited bool) {
 			return "", false
 		}
 		f := strings.Fields(string(b[i+1:]))
-		if len(f) > 0 && (f[0] == "Z" || f[0] == "X") {
-			return "", true
-		}
 		if len(f) < 20 {
 			return "", false
 		}
@@ -137,22 +135,21 @@ func processIdentity(pid int) (start string, exited bool) {
 		if err != nil {
 			return "", false
 		}
-		return strings.TrimSpace(string(boot)) + ":" + f[19], false
+		return strings.TrimSpace(string(boot)) + ":" + f[19], true
 	}
 	// lstart is printed in the local time zone and language: pin both, so
 	// every gomcp process (service, SSH sessions) gets the same text.
 	out, err := output(context.Background(), runOpts{Timeout: 5 * time.Second, Max: 256},
-		"env", "LC_ALL=C", "TZ=UTC0", "ps", "-o", "stat=", "-o", "lstart=", "-p", strconv.Itoa(pid))
-	if s := strings.TrimSpace(out); err == nil {
-		if strings.HasPrefix(s, "Z") {
-			return "", true
-		}
-		if i := strings.IndexAny(s, " \t"); i >= 0 {
-			return strings.TrimSpace(s[i:]), false
-		}
+		"env", "LC_ALL=C", "TZ=UTC0", "ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
+	if s := strings.TrimSpace(out); err == nil && s != "" {
+		return s, true
 	}
 	return "", false
 }
 
 // connRefused reports whether a dial failed because nothing listens there.
 func connRefused(err error) bool { return errors.Is(err, syscall.ECONNREFUSED) }
+
+// quoteArgs does nothing here (see the Windows version): the arguments
+// reach the program as they are.
+func quoteArgs(*exec.Cmd) {}

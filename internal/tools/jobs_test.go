@@ -41,6 +41,7 @@ func (m *memAudit) Query(_ context.Context, q AuditQuery) ([]CallRecord, error) 
 		switch {
 		case q.ID != 0 && c.ID != q.ID,
 			q.Tool != "" && c.Tool != q.Tool,
+			q.AgentSession != "" && c.AgentSession != q.AgentSession,
 			q.Failed && c.OK,
 			!q.Since.IsZero() && c.Started.Before(q.Since),
 			q.Contains != "" && !strings.Contains(c.Args+c.Output+c.Error, q.Contains):
@@ -73,16 +74,6 @@ func TestJobsPipe(t *testing.T) {
 		t.Skip("bash not installed")
 	}
 	testJobs(t, Config{JobBackend: "pipe"}, "pipe")
-}
-
-func TestDurableJobArguments(t *testing.T) {
-	cs := connect(t, Config{})
-	fails(t, cs, "bash", map[string]any{"command": "report", "durable": true}, "durable jobs are disabled")
-	cs = connect(t, Config{DurableJobsDir: t.TempDir()})
-	for _, cmd := range []string{"../report", "/bin/echo", "report extra", "report;", "."} {
-		fails(t, cs, "bash", map[string]any{"command": cmd, "durable": true}, "one durable job name")
-	}
-	fails(t, cs, "bash", map[string]any{"command": "report", "durable": true, "cwd": "elsewhere"}, "omit cwd")
 }
 
 func TestJobsTmux(t *testing.T) {

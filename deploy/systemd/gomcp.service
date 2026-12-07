@@ -23,8 +23,8 @@
 # User=. Restrict who can reach the port instead (firewall, see below), or
 # set GOMCP_READ_ONLY=true.
 #
-# Restarting this service ends ordinary background jobs. Durable batch jobs
-# run under the separate, optional gomcp-jobs.service.
+# Background jobs belong to this unit's cgroup: stopping or restarting the
+# service ends the ones still running.
 
 [Unit]
 Description=gomcp MCP server

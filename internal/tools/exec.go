@@ -15,14 +15,6 @@ import (
 	"time"
 )
 
-// processStartID identifies a process beyond its PID when the OS provides it.
-func processStartID(pid int) (string, bool) {
-	start, _ := processIdentity(pid)
-	return start, start != ""
-}
-
-var errNotInstalled = errors.New("not found in PATH")
-
 // result is the outcome of a finished command.
 type result struct {
 	Output   string // combined stdout and stderr, clipped
@@ -36,6 +28,11 @@ type runOpts struct {
 	Timeout time.Duration
 	Max     int  // output cap in bytes
 	Sudo    bool // run as root through `sudo -n` (callers decide when; see run)
+	// Env, if set, is the command's whole environment (default: gomcp's).
+	Env []string
+	// QuoteArgs passes every argument in double quotes on Windows (see
+	// quoteArgs); elsewhere it does nothing.
+	QuoteArgs bool
 }
 
 // killGrace is how long a command that is stopped (timeout or
@@ -93,6 +90,10 @@ func runCommand(ctx context.Context, o runOpts, name string, args ...string) (re
 
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = o.Dir
+	cmd.Env = o.Env
+	if o.QuoteArgs {
+		quoteArgs(cmd)
+	}
 	out := newCapWriter(o.Max)
 	cmd.Stdout, cmd.Stderr = out, out // one writer: exec serialises the writes
 	setProcessGroup(cmd)
@@ -129,7 +130,7 @@ func runCommand(ctx context.Context, o runOpts, name string, args ...string) (re
 	var exitErr *exec.ExitError
 	if err != nil && !errors.As(err, &exitErr) && !errors.Is(err, exec.ErrWaitDelay) {
 		if errors.Is(err, exec.ErrNotFound) {
-			return res, fmt.Errorf("%s is not installed (%w)", name, errNotInstalled)
+			return res, fmt.Errorf("%s is not installed (not found in PATH)", name)
 		}
 		return res, err
 	}
@@ -259,9 +260,19 @@ func home() string {
 // directory). An empty path is the home directory. On Windows a rooted path
 // without a drive (/tmp/x, \Windows\...) is on the home directory's drive,
 // and a drive-relative one (D:foo) is resolved on its drive.
-func expandPath(p string) string {
+func expandPath(p string) string { return expandPathIn("", p) }
+
+// expandPathIn is expandPath with relative paths (and the empty path)
+// resolved against dir instead, a session's working directory; "" is the
+// home directory. ~ is the home directory in either case.
+func expandPathIn(dir, p string) string {
+	if dir == "" {
+		dir = home()
+	}
 	switch {
-	case p == "" || p == "~":
+	case p == "":
+		return dir
+	case p == "~":
 		return home()
 	case strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`):
 		return filepath.Join(home(), p[2:])
@@ -271,9 +282,9 @@ func expandPath(p string) string {
 			return abs
 		}
 	case os.IsPathSeparator(p[0]): // \foo (Windows only: elsewhere it is absolute)
-		return filepath.Join(filepath.VolumeName(home()), p)
+		return filepath.Join(filepath.VolumeName(dir), p)
 	default:
-		return filepath.Join(home(), p)
+		return filepath.Join(dir, p)
 	}
 	return filepath.Clean(p)
 }
@@ -281,8 +292,12 @@ func expandPath(p string) string {
 // filePath is expandPath for the file tools. On Windows it also refuses
 // network (UNC) and device paths, however they are written: opening one
 // connects to another host or to a named pipe (see checkLocalPath).
-func filePath(p string) (string, error) {
-	path := expandPath(p)
+func filePath(p string) (string, error) { return filePathIn("", p) }
+
+// filePathIn is filePath with relative paths resolved against dir (see
+// expandPathIn).
+func filePathIn(dir, p string) (string, error) {
+	path := expandPathIn(dir, p)
 	if err := checkLocalPath(path); err != nil {
 		return "", err
 	}

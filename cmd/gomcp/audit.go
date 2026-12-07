@@ -146,6 +146,7 @@ func cmdAudit(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	var (
 		s                       state
 		tool, since, grep, host string
+		session                 string
 		failed                  bool
 		limit                   int
 		id                      int64
@@ -157,6 +158,7 @@ func cmdAudit(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	fs.StringVar(&since, "since", "24h", "only calls this recent: 30m, 24h, 7d")
 	fs.StringVar(&grep, "grep", "", "only calls whose arguments, output or error contain this text")
 	fs.StringVar(&host, "host", "", "only calls on this host (default: every host)")
+	fs.StringVar(&session, "session", "", "only calls made in this gomcp session (stateful mode)")
 	fs.BoolVar(&failed, "failed", false, "only calls that failed or did not finish")
 	fs.IntVar(&limit, "limit", 50, "most calls to list")
 	fs.Int64Var(&id, "id", 0, "show one call in full")
@@ -193,7 +195,7 @@ func cmdAudit(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	}
 	defer st.Close()
 
-	q := tools.AuditQuery{ID: id, Tool: tool, Host: host, Failed: failed, Contains: grep, Limit: limit}
+	q := tools.AuditQuery{ID: id, Tool: tool, Host: host, AgentSession: session, Failed: failed, Contains: grep, Limit: limit}
 	if id == 0 {
 		d, err := tools.ParseSince(since)
 		if err != nil {

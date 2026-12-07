@@ -27,7 +27,7 @@ Issues and pull requests are welcome; see [Development](#development).
 | `job_output` | New output of a background job since the last read, or from an offset. Can wait for a regex, or show the visible screen | no |
 | `job_input` | Type a line, or send keys such as `C-c`, `Up` or `Enter`, to a running job, then return what it printed | **yes** |
 | `job_kill` | Signal a job's process group (TERM by default) and optionally remove the job | **yes** |
-| `job_list` | Background jobs with state, exit code, age, time limit and command | no |
+| `job_list` | Background jobs with state, exit code, age, time limit, command and (stateful mode) session | no |
 | `wait_for` | Wait, with a timeout, until a service is active, a port opens or closes, a URL returns 200 (or a given status or text), a line appears in a file or the journal, or a job ends | no |
 | `read_file` | Read a text file by line range. Refuses binary files | no |
 | `write_file` | Write or append to a file and create parent directories. Writes in place: the file keeps its owner, mode, ACLs and links, and programs that have it open see the new content (a narrower `mode` does not shut them out). A failed write (disk full, quota, size limit) leaves the old content, or says if it could not put it back; a failed append says how much of the text it added, which stays. A crash or kill during the write can leave a mix of old and new, and readers can see a partly written file. Files in `/proc`, `/sys` and similar kernel file systems are opened with `O_TRUNC` and written at once. So is a file on a FUSE mount that refuses in-place writes (mountpoint-s3, rclone mount without a VFS cache), so a failed write there can leave it short; on macOS and FreeBSD only while bash is enabled (without it such a write fails). A file that a lease holder (an NFS or SMB client) has open is written once it lets go, waited for up to 15 seconds past `fs.lease-break-time` in all, per call | **yes** |
@@ -41,20 +41,82 @@ Issues and pull requests are welcome; see [Development](#development).
 | `journal` | `journalctl` by unit, time window, priority and pattern. Falls back to syslog | no |
 | `network_info` | Interfaces, routes, DNS, and listening sockets with owning processes | no |
 | `list_packages` | Installed packages from dpkg, rpm, pacman, apk or Homebrew | no |
-| `audit_log` | Search the [audit log](#audit-log) of past tool calls on this host by tool, age, text or failure; show one call in full | no |
+| `audit_log` | Search the [audit log](#audit-log) of past tool calls on this host by tool, age, text, failure or session; show one call in full | no |
+| `session_start` | [Stateful mode](#stateful-mode-sessions) only: start a session for a topic; returns its id and workspace | no |
+| `session_list` | Stateful mode only: the open sessions with age, last use, client, working directory and topic, or one in detail | no |
+| `session_close` | Stateful mode only: close a session, deleting the variables it kept, and remove its workspace if empty | **yes** |
 
 Every tool returns plain text, capped at 100 kB by default with the middle elided.
 The read-only tools carry the MCP `readOnlyHint`, so clients can auto-approve them.
 On connect, the server sends the model a short description of the host it is on:
 OS, vCPUs, RAM, disk, user and sudo access.
 
-Paths may use `~`. Relative paths resolve against the service user's home directory.
+Paths may use `~`. Relative paths resolve against the service user's home directory, or in
+[stateful mode](#stateful-mode-sessions) against the session's working directory.
 The tools run with that user's rights. For root-only files, the model uses `sudo` through `bash`.
 On Windows the file tools open only local paths: they refuse UNC shares (`\\server\share`), drive
 letters mapped to shares and device paths (`\\.\`, `\\?\`, named pipes), which `bash` can still reach.
 They also refuse a path through a symlink or junction that leads anywhere but a local drive or volume
 (any user can make a junction to the named pipes) or that they cannot read, and `wait_for` checks the
 path again before each look. A link that changes between that check and the open is not caught.
+
+### Stateful mode: sessions
+
+By default gomcp is stateless: every `bash` call is a fresh shell, so `cd` and `export` are lost
+between calls and agents chain commands with `&&`. With `--mode stateful` it keeps sessions. An agent
+first calls `session_start` with a topic and gets an id such as `s1a2b3c4d5e6f`, which it passes as
+`session` to every other tool; they refuse a call without an open session (`session_start` and
+`session_list` need none). A session:
+
+- groups the agent's calls for one task: the audit log records each call's session (`audit_log`
+  with `in_session`, `gomcp audit --session`), and `job_list` shows the session that started each job;
+- has a workspace of its own, `<workspace-dir>/<id>` (by default `~/gomcp-workspaces/<id>`, mode 0700),
+  where its first `bash` call starts;
+- keeps the working directory and the exported variables of its `bash` calls: `cd`, `export`, `unset`
+  and `source venv/bin/activate` carry over to its later calls and to the background jobs it starts.
+  The file tools resolve relative paths, and default to, its working directory. A call's `cwd` runs it
+  elsewhere without moving the session. A `bash` result says when the call moved the session
+  (`[session cwd: /srv/app]`) and when its state could not be saved. If the session's directory is
+  removed, its next call starts in the workspace, says so, and moves the session to where it ends.
+
+What does not carry over: shell variables that are not exported, functions, aliases, shell options,
+traps and umask; exported variables without a value, and exported bash arrays. A call saves nothing
+when its shell is killed (SIGKILL after a timeout's grace, or any timeout on Windows), replaced
+(`exec`), or ended by an `EXIT` trap of the command's own followed by `exit`. A new session starts
+afresh. For a whole interactive shell, run `bash` as a background job and drive it with `job_input`.
+
+Each call is still a fresh `bash -lc`, so timeouts, process-group kills, `sudo` and jobs work as
+before. It runs a fixed wrapper script that changes to the session's directory, sources the variables
+the session exported, runs the command with `eval`, and when the command ends writes the working
+directory and the exported variables for gomcp to compare with those it started with. The command is
+an argument of the script, never part of it. For a background job, the wrapper changes directory and
+loads a private snapshot of the session's variables before gomcp reports the job as started. It then
+uses `exec` to run the configured shell with its login flag removed. This lets `job_kill` signals
+reach the command. Functions and unexported variables from the login profile do not reach such a job. That
+needs a POSIX shell (`bash`, `sh`, `dash`, `ash`): with another `--shell`, such as PowerShell on
+Windows without Git Bash on `PATH`, each call starts in the session's directory and keeps nothing. On
+Windows the shell must be an MSYS2 or Cygwin one, as Git Bash's are: gomcp quotes the wrapper's
+arguments the way those read them.
+
+Sessions live in `<data-dir>/sessions`, so the gomcp processes of one user and data directory (an HTTP
+service and SSH sessions) share them, and they outlive restarts. Two calls of one session in different
+processes that end at the same moment can lose one's variables: the last to finish wins. The
+variables a session exported are kept with their values (tokens, say), mode 0600 in the private data
+directory, until the session closes: with `session_close`, or after `--session-idle` (7 days) without
+a call. The idle period starts when the last active tool call finishes. Each session keeps the idle
+limit of the server that started it. Sessions expire while a stateful gomcp runs on that data directory: switching back to stateless leaves the variables
+on disk until one does. Closing deletes them and removes the workspace if it is empty and none of the
+session's background jobs still runs in it. If a job's status is unknown, cleanup waits until it can
+confirm the job has ended. A workspace with files is kept, and background jobs keep
+running. `session_list` shows the open sessions, most recently used first, and with `id` one session in
+detail, with the names (never the values) of its variables.
+
+Sessions group calls; they do not isolate them. Every session sees, and may stop, every job, and
+`audit_log` shows every client's calls, as without sessions. On a server without `bash` sessions only
+group calls: they get no workspace, relative paths resolve against the home directory, `session_list`
+shows neither their directories nor their variables (unless `--audit-log-details`), and such a server
+cannot close a session that a server with `bash` started. `--read-only` turns `session_close` off: those
+sessions end by idle expiry.
 
 ### Background jobs
 
@@ -75,7 +137,7 @@ Without tmux, or with `--job-backend pipe`, jobs run as plain processes with the
 file. They can still be read, killed and sent lines of input, but have no terminal and can't be
 attached to. Job state and logs live in `<data-dir>/jobs`, so jobs outlive the MCP session that
 started them. The 50 most recent finished jobs are kept. Under systemd, restarting or stopping
-the unit ends its ordinary background jobs, because they belong to the unit's cgroup.
+the unit ends its running jobs, because they belong to the unit's cgroup.
 
 A job runs for at most 7 days (`--job-timeout`). The `bash` call that starts it can set its own
 limit in seconds with `timeout`, or ask for none with `timeout: -1`, for something that should
@@ -84,48 +146,6 @@ that ask for no limit. A job past its limit gets SIGTERM, then SIGKILL 10 second
 `job_output` and `job_list` say it was stopped at its time limit. `gomcp serve` checks for such
 jobs every minute; jobs started by any gomcp process that shares the data directory are covered,
 but nothing stops them while no `gomcp serve` is running.
-
-#### Durable batch jobs
-
-On Unix, a separately supervised tmux server can keep batch jobs running during a
-gomcp restart or upgrade. Install each task as an executable in the directory set
-by `--durable-jobs-dir`. For example, install a script named `build-report`, then
-start it with the `bash` tool.
-
-```json
-{"command": "build-report", "durable": true}
-```
-
-The executable starts in the service user's home directory with standard input connected to `/dev/null`
-and the worker's environment. Put its arguments and working directory in the
-script. Use the returned ID with `job_list`, `job_output`, `wait_for` or
-`job_kill`. A replacement server using the same data directory sees the same ID,
-output offset and exit status, including when the job finished during downtime.
-If the launch reply is lost, check `job_list` before submitting the task again.
-An MCP server that dies before handing the task to the worker leaves an
-`interrupted during startup` record. The executable has not run. Once the
-worker has accepted the launch, it runs the task once and its output stays
-available from the first `job_output` read. Restarting gomcp never replays a
-submission. Restarting the worker itself or rebooting the host ends running jobs. The usual
-job deadlines are checked again when gomcp is available.
-
-To enable durable jobs under systemd, configure both services to use the same data directory.
-
-1. Install `deploy/systemd/gomcp-jobs.service` under `/etc/systemd/system/`.
-   Set its `User=` to the account in `gomcp.service`.
-2. Set `GOMCP_DATA_DIR=/var/lib/gomcp` and `GOMCP_DURABLE_JOBS_DIR=/etc/gomcp/jobs.d`
-   in `/etc/gomcp/gomcp.env`. If the server already has job or audit history,
-   keep its current data directory and change the worker's socket path to
-   `<data-dir>/durable.sock`. Put executable task files in `/etc/gomcp/jobs.d`.
-3. Run `systemctl daemon-reload`, `systemctl enable --now gomcp-jobs` and
-   `systemctl restart gomcp`.
-
-With another supervisor, run `tmux -D -f /dev/null -S <data-dir>/durable.sock`
-as the same user in a separate service. On Linux, the worker and each MCP server
-that manages its jobs must share a PID namespace. Containers sharing only the socket
-and data directory have separate process IDs. Durable submission requires a running
-worker, a data directory on a filesystem that supports hard links, and a tmux
-version supporting `-D` and `-N`.
 
 ### wait_for
 
@@ -186,7 +206,8 @@ allowed on every interface.
 
 Every tool call goes to an audit database as well as to the log. Each record holds the time,
 duration, host, tool, arguments, result (output capped at 64 kB), error, client name and version,
-MCP session, transport and remote address. Use it to review what an agent did on a machine, or
+MCP session, transport and remote address, and in [stateful mode](#stateful-mode-sessions) the
+session the call was made in. Use it to review what an agent did on a machine, or
 let the model review it with the `audit_log` tool.
 
 A call is recorded when it starts, before the tool runs, and completed when it ends. A call without
@@ -293,6 +314,7 @@ gomcp audit                              # the last 24 hours, newest first
 gomcp audit --tool bash --since 7d --grep apt
 gomcp audit --failed                     # failed calls, and calls that never finished
 gomcp audit --host web01                 # one host's calls in a shared database
+gomcp audit --session s1a2b3c4d5e6f      # the calls of one session (stateful mode)
 gomcp audit --id 42                      # one call in full, with its output
 ```
 
@@ -468,6 +490,9 @@ as that file (keep it 0600 root:root).
 | `--wait-timeout`, `--wait-max-timeout` | `GOMCP_WAIT_TIMEOUT`, `GOMCP_WAIT_MAX_TIMEOUT` | 1m, 2h | default and longest `wait_for` timeout |
 | `--job-timeout` | `GOMCP_JOB_TIMEOUT` | 7d | time limit of a background job that sets none; `none` for no limit |
 | `--job-max-timeout` | `GOMCP_JOB_MAX_TIMEOUT` | none | longest limit a job may ask for; `none` lets a job run with no limit (`timeout: -1`) |
+| `--mode` | `GOMCP_MODE` | stateless | `stateful`: agents open [sessions](#stateful-mode-sessions), which keep a workspace, the working directory and exported variables |
+| `--workspace-dir` | `GOMCP_WORKSPACE_DIR` | `~/gomcp-workspaces` | stateful mode: where each session's workspace is created, `<dir>/<id>`; required without a home directory |
+| `--session-idle` | `GOMCP_SESSION_IDLE` | 7d | stateful mode: close a session unused this long (deleting the variables it kept), and forget one closed this long ago; `none` for never. A session keeps the limit of the server that started it |
 | `--max-output` | `GOMCP_MAX_OUTPUT` | 100000 | bytes of text per tool result |
 | `--name` | `GOMCP_NAME` | gomcp | server name reported to clients |
 | `--instructions-extra` | `GOMCP_INSTRUCTIONS_EXTRA` | | site notes added to the host description, e.g. neighbouring services |
@@ -475,7 +500,6 @@ as that file (keep it 0600 root:root).
 | `--log-level` | `GOMCP_LOG_LEVEL` | info | logs go to stderr, one line per tool call |
 | `--data-dir` | `GOMCP_DATA_DIR` | `~/.local/state/gomcp` | background jobs and the SQLite audit database |
 | `--job-backend` | `GOMCP_JOB_BACKEND` | auto | `tmux`, `pipe`, or `auto` (tmux when installed) |
-| `--durable-jobs-dir` | `GOMCP_DURABLE_JOBS_DIR` | disabled | directory of named executables for durable batch jobs |
 | `--tmux-socket` | `GOMCP_TMUX_SOCKET` | gomcp | the tmux server (`tmux -L`) jobs run on |
 | `--audit-db` | `GOMCP_AUDIT_DB` | sqlite | `sqlite`, `postgres` or `off` |
 | `--audit-dsn-file` / `--audit-dsn` | `GOMCP_AUDIT_DSN_FILE` / `GOMCP_AUDIT_DSN` | `<data-dir>/audit.db` | SQLite file or PostgreSQL URL |
@@ -483,7 +507,7 @@ as that file (keep it 0600 root:root).
 | `--audit-output` | `GOMCP_AUDIT_OUTPUT` | 65536 | bytes of each call's output to store; 0 stores none |
 | `--audit-required` | `GOMCP_AUDIT_REQUIRED` | false | refuse every tool call but `audit_log` whose start cannot be recorded, instead of running it unrecorded |
 | `--audit-log-all-hosts` | `GOMCP_AUDIT_LOG_ALL_HOSTS` | false | let `audit_log` show every host's calls in a shared database, not only this host's |
-| `--audit-log-details` | `GOMCP_AUDIT_LOG_DETAILS` | false | let `audit_log` show output, errors and arguments on a server without `bash` (`--read-only`), which withholds them, and its file tools open the data directory and audit database |
+| `--audit-log-details` | `GOMCP_AUDIT_LOG_DETAILS` | false | let `audit_log` show output, errors and arguments on a server without `bash` (`--read-only`), which withholds them, and its file tools open the data directory (with the variables sessions exported) and audit database; in stateful mode `session_list` then shows sessions' directories and variable names |
 | `--audit-migrate` | `GOMCP_AUDIT_MIGRATE` | true | create and upgrade the audit schema on start; `false` only checks it, and creates no table (a role without DDL rights) |
 
 `--read-only`, or disabling `bash`, also turns off the job tools.
@@ -502,11 +526,14 @@ checks are Unix-only; the error says what to fix. `serve` needs a data directory
 both off, since `wait_for` reads job records there: with no home directory (no
 `$XDG_STATE_HOME`, `$HOME` or entry in the user database), or with an empty `--data-dir`,
 gomcp asks for `--data-dir` instead of falling back to a shared directory such as `/tmp`.
+In stateful mode the same checks apply to `<data-dir>/sessions` and, on a server with `bash`, to
+the workspace directory: another user who could write to it could swap a session's workspace for one
+of their own.
 
 Other commands:
 
 ```sh
-gomcp audit [--tool t] [--host h] [--since 24h] [--grep x] [--failed] [--id n]   # search the audit log
+gomcp audit [--tool t] [--host h] [--session s] [--since 24h] [--grep x] [--failed] [--id n]   # search the audit log
 gomcp audit migrate                         # create or upgrade the audit schema (as its owner)
 gomcp tools [--read-only] [--disable x,y]   # which tools a configuration serves
 gomcp token                                 # a random 256-bit token

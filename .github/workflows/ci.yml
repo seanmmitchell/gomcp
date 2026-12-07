@@ -54,8 +54,5 @@ jobs:
         with:
           go-version: stable
           cache: true
-      - name: Ensure the restart test has tmux on Linux
-        if: runner.os == 'Linux'
-        run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
       - name: go test -race
         run: go test -race -count=1 ./...

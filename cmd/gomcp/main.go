@@ -113,13 +113,15 @@ Run "gomcp serve -h" for the serve flags and their GOMCP_* variables.
 type options struct {
 	http, token, tokenFile, allowedHosts, tlsCert, tlsKey   string
 	name, instructions, instructionsFile, instructionsExtra string
-	shell, disable, logLevel, waitHosts, durableJobsDir     string
+	shell, disable, logLevel, waitHosts                     string
+	mode, workspaceDir                                      string
 	readOnly, sudo                                          bool
 	auditRequired, auditAllHosts, auditLogDetails           bool
 	maxOutput                                               int
 	defaultTimeout, maxTimeout                              time.Duration
 	waitTimeout, waitMaxTimeout                             time.Duration
 	jobTimeout, jobMaxTimeout                               time.Duration
+	sessionIdle                                             time.Duration
 	state
 }
 
@@ -244,10 +246,11 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.instructionsExtra, "instructions-extra", "GOMCP_INSTRUCTIONS_EXTRA", "", "text appended to the instructions, e.g. site notes")
 	str(&o.shell, "shell", "GOMCP_SHELL", "", `command the bash tool runs commands with (default "bash -lc", else "sh -c")`)
 	str(&o.disable, "disable", "GOMCP_DISABLE", "", "comma-separated tools to turn off")
+	str(&o.mode, "mode", "GOMCP_MODE", tools.ModeStateless, "stateless: every call stands alone; stateful: agents open a session with session_start and pass its id to every tool, and the session keeps a workspace, the working directory and exported variables")
+	str(&o.workspaceDir, "workspace-dir", "GOMCP_WORKSPACE_DIR", "", "stateful mode: directory each session's workspace is created in, <dir>/<session id> (default ~/gomcp-workspaces)")
 	str(&o.waitHosts, "wait-hosts", "GOMCP_WAIT_HOSTS", "", "comma-separated destinations wait_for port and url may reach besides this host: IP addresses, CIDRs, host names or * for any (default: this host only)")
 	str(&o.logLevel, "log-level", "GOMCP_LOG_LEVEL", "info", "debug, info, warn or error (logs go to stderr)")
 	str(&o.tmuxSocket, "tmux-socket", "GOMCP_TMUX_SOCKET", "gomcp", "tmux server name (tmux -L) background jobs run on")
-	str(&o.durableJobsDir, "durable-jobs-dir", "GOMCP_DURABLE_JOBS_DIR", "", "directory of named batch executables for durable jobs")
 	str(&o.jobBackend, "job-backend", "GOMCP_JOB_BACKEND", "auto", "background jobs run in tmux (attachable, interactive), as plain processes (pipe), or auto: tmux when installed")
 	str(&o.auditRetain, "audit-retention", "GOMCP_AUDIT_RETENTION", "", "delete audit records older than this, e.g. 90d (default: keep all)")
 	fs.IntVar(&o.auditOutput, "audit-output", envInt("GOMCP_AUDIT_OUTPUT", 65536), "most bytes of each call's output to keep in the audit log; 0 keeps none (GOMCP_AUDIT_OUTPUT)")
@@ -293,6 +296,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	dur(&o.waitMaxTimeout, "wait-max-timeout", "GOMCP_WAIT_MAX_TIMEOUT", 2*time.Hour, false, "longest wait_for timeout a call may ask for")
 	dur(&o.jobTimeout, "job-timeout", "GOMCP_JOB_TIMEOUT", 7*24*time.Hour, true, "time limit of a background job whose call sets no timeout; none: no limit")
 	dur(&o.jobMaxTimeout, "job-max-timeout", "GOMCP_JOB_MAX_TIMEOUT", noLimit, true, "longest time limit a background job may ask for; none lets a job ask for no limit (timeout -1)")
+	dur(&o.sessionIdle, "session-idle", "GOMCP_SESSION_IDLE", 7*24*time.Hour, true, "stateful mode: close a session unused for this long (deleting its saved variables) and forget one closed this long ago; none: never. A session keeps the limit of the server that started it")
 	return fs
 }
 
@@ -312,9 +316,11 @@ func (o *options) toolsConfig(log *slog.Logger) tools.Config {
 		DataDir:        o.dataDir,
 		TmuxSocket:     o.tmuxSocket,
 		JobBackend:     o.jobBackend,
-		DurableJobsDir: o.durableJobsDir,
 		Logger:         log,
 		WaitHosts:      splitList(o.waitHosts),
+		Mode:           strings.TrimSpace(o.mode),
+		WorkspaceDir:   o.workspaceDir,
+		SessionIdle:    o.sessionIdle,
 
 		AuditRequired:   o.auditRequired,
 		AuditAllHosts:   o.auditAllHosts,
@@ -376,6 +382,21 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 	if err := prepareDataDir(o.dataDir, o.defaultAuditDB(), jobsEnabled(cfg)); err != nil {
 		return err
+	}
+	if cfg.Mode == tools.ModeStateful {
+		// A server without bash keeps no workspaces: its sessions only
+		// group calls.
+		if jobsEnabled(cfg) {
+			cfg.WorkspaceDir = tools.WorkspaceDir(cfg)
+			if cfg.WorkspaceDir == "" {
+				return errors.New("stateful mode: there is no home directory for the sessions' workspaces; set --workspace-dir")
+			}
+		} else {
+			cfg.WorkspaceDir = ""
+		}
+		if err := prepareSessions(o.dataDir, cfg.WorkspaceDir); err != nil {
+			return err
+		}
 	}
 
 	cfg.Transport, cfg.Remote = "stdio", sshClient()
@@ -444,7 +465,8 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	go tools.WatchJobs(ctx, cfg) // stops jobs past their time limit
+	go tools.WatchJobs(ctx, cfg)     // stops jobs past their time limit
+	go tools.WatchSessions(ctx, cfg) // closes idle sessions (stateful mode)
 
 	transport := "stdio"
 	if o.http != "" {

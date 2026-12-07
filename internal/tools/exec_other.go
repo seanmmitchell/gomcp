@@ -55,10 +55,13 @@ func processAlive(pid int) bool {
 	return runtime.GOOS == "windows"
 }
 
-// processIdentity is not available on this platform.
-func processIdentity(int) (string, bool) { return "", false }
+// processStartID is not available on this platform.
+func processStartID(int) (string, bool) { return "", false }
 
 // connRefused reports whether a dial failed because nothing listens there.
 func connRefused(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "connection refused")
 }
+
+// quoteArgs does nothing here (see the Windows version).
+func quoteArgs(*exec.Cmd) {}

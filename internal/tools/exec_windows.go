@@ -7,11 +7,46 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
 
 func setProcessGroup(*exec.Cmd) {}
+
+// quoteArgs makes cmd, a program built on MSYS2 or Cygwin (the shells of
+// Git Bash), get every argument as it is. Go quotes only an argument with a
+// space or a quote in it, and such a program globs, brace-expands and
+// strips single quotes from one left bare, and reads @file: C:\Users\o'brien\x
+// reaches bash as C:\Users\obrien\x, and the command *.go as a file name.
+// Inside double quotes it does none of that, but takes a backslash before a
+// backslash or a quote as an escape, so quoteArg escapes both. Other Windows
+// programs read backslashes differently (doubled only before a quote), so
+// cmd must be an MSYS2 or Cygwin one; its name, argv[0], is quoted the
+// usual way.
+func quoteArgs(cmd *exec.Cmd) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	var b strings.Builder
+	for i, a := range cmd.Args {
+		if i == 0 {
+			b.WriteString(syscall.EscapeArg(a))
+			continue
+		}
+		b.WriteByte(' ')
+		b.WriteString(quoteArg(a))
+	}
+	cmd.SysProcAttr.CmdLine = b.String()
+}
+
+// msysEscape escapes what MSYS2 and Cygwin unescape inside double quotes.
+var msysEscape = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
+// quoteArg is a in double quotes for an MSYS2 or Cygwin program.
+func quoteArg(a string) string {
+	return `"` + msysEscape.Replace(a) + `"`
+}
 
 // killProcessGroup ends the command and every process it started.
 func killProcessGroup(cmd *exec.Cmd) error {
@@ -103,10 +138,10 @@ func processAlive(pid int) bool {
 	return ok
 }
 
-// processIdentity identifies the process with this pid by its creation
+// processStartID identifies the process with this pid by its creation
 // time, so a pid reused by another program is not mistaken for the
-// original. openRunning already excludes exited processes.
-func processIdentity(pid int) (string, bool) {
+// original. ok is false when it cannot be read.
+func processStartID(pid int) (string, bool) {
 	h, ok := openRunning(pid)
 	if !ok {
 		return "", false
@@ -116,7 +151,7 @@ func processIdentity(pid int) (string, bool) {
 	if err := syscall.GetProcessTimes(h, &created, &exited, &kernel, &user); err != nil {
 		return "", false
 	}
-	return strconv.FormatInt(created.Nanoseconds(), 10), false
+	return strconv.FormatInt(created.Nanoseconds(), 10), true
 }
 
 // connRefused reports whether a dial failed because nothing listens there

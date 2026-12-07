@@ -110,7 +110,7 @@ func (r *registry) addFiles() {
 }
 
 func (r *registry) readFile(ctx context.Context, in readIn) (string, error) {
-	path, err := r.toolPath(in.Path)
+	path, err := r.toolPath(ctx, in.Path)
 	if err != nil {
 		return "", err
 	}
@@ -276,7 +276,7 @@ func (r *registry) writeFile(ctx context.Context, in writeIn) (string, error) {
 	if in.Path == "" {
 		return "", errors.New("path is required")
 	}
-	path, err := r.toolPath(in.Path)
+	path, err := r.toolPath(ctx, in.Path)
 	if err != nil {
 		return "", err
 	}
@@ -324,7 +324,7 @@ func (r *registry) writeFile(ctx context.Context, in writeIn) (string, error) {
 }
 
 func (r *registry) editFile(ctx context.Context, in editIn) (string, error) {
-	path, err := r.toolPath(in.Path)
+	path, err := r.toolPath(ctx, in.Path)
 	if err != nil {
 		return "", err
 	}
@@ -427,7 +427,7 @@ func unifiedDiff(path, before, after string, max int) string {
 }
 
 func (r *registry) listDirectory(ctx context.Context, in listIn) (string, error) {
-	path, err := filePath(in.Path)
+	path, err := filePathIn(r.dir(ctx), in.Path)
 	if err != nil {
 		return "", err
 	}
@@ -500,7 +500,7 @@ func (r *registry) listDirectory(ctx context.Context, in listIn) (string, error)
 }
 
 func (r *registry) fileInfo(ctx context.Context, in infoIn) (string, error) {
-	path, err := r.toolPath(in.Path)
+	path, err := r.toolPath(ctx, in.Path)
 	if err != nil {
 		return "", err
 	}

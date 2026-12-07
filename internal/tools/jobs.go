@@ -43,36 +43,15 @@ import (
 //	<id>.exit  exit code  <id>.read the read mark: the end of the output
 //	                                the last read returned
 //	<id>.expired  the time limit, once the job was stopped for passing it
-//	<id>.<start>.launch  immutable durable startup decision (published metadata or aborted reservation)
-//	<id>.<start>.launch.read  durable output cursor (older records may use <id>.read)
-//	<id>.<start>.launch.pending  source for publication, revocable before removing an aborted job
 //	next       the next job id
 
-// launchOwner identifies the gomcp process still preparing a durable job.
-type launchOwner struct {
-	PID     int    `json:"pid"`
-	StartID string `json:"start_id,omitempty"`
-}
-
-func (o *launchOwner) alive() bool {
-	if !processAlive(o.PID) {
-		return false
-	}
-	start, exited := processIdentity(o.PID)
-	return !exited && (o.StartID == "" || start == "" || start == o.StartID)
-}
-
-// jobMeta describes an ordinary job or one stage of a durable launch.
+// jobMeta is a job's <id>.json.
 type jobMeta struct {
-	ID           int          `json:"id"`
-	Command      string       `json:"command"`
-	Cwd          string       `json:"cwd"`
-	Backend      string       `json:"backend"`                 // tmux or pipe
-	Durable      bool         `json:"durable,omitempty"`       // uses the independent tmux server in the data directory
-	PIDNamespace string       `json:"pid_namespace,omitempty"` // verified Linux worker namespace
-	OwnerMark    string       `json:"owner_mark,omitempty"`    // durable tmux ownership token chosen at allocation
-	Launcher     *launchOwner `json:"launcher,omitempty"`      // set only in the initial durable reservation
-	Session      string       `json:"session,omitempty"`
+	ID      int    `json:"id"`
+	Command string `json:"command"`
+	Cwd     string `json:"cwd"`
+	Backend string `json:"backend"` // tmux or pipe
+	Session string `json:"session,omitempty"`
 	// Pane is the tmux pane the job's command runs in (e.g. %3). A person
 	// may split the window or open more; the job is this pane, not the
 	// active one. Empty in jobs started by older versions.
@@ -89,8 +68,24 @@ type jobMeta struct {
 	// (see startTmux): once it is in the log, so is all the command's
 	// output. Empty for pipe jobs and in jobs started by older versions.
 	EndMark string `json:"end_mark,omitempty"`
-	aborted bool   // the immutable decision contains the reservation
-	guarded bool   // this reservation uses a revocable publication file
+	// AgentSession is the gomcp session (stateful mode) that started the job.
+	AgentSession string `json:"agent_session,omitempty"`
+	// TmuxSocket identifies the server that owns the job when other gomcp processes share its data directory.
+	TmuxSocket string `json:"tmux_socket,omitempty"`
+
+	// argv, when set, runs the job instead of the shell with Command: a
+	// session's shell (see sessionArgv). Not saved.
+	argv []string
+	// Session metadata for shells that do not use the POSIX wrapper.
+	vars []string
+}
+
+// commandLine is what the job runs: the shell with its command, or argv.
+func (j jobMeta) commandLine(shell []string) []string {
+	if len(j.argv) > 0 {
+		return j.argv
+	}
+	return append(append([]string{}, shell...), j.Command)
 }
 
 // limit is the job's time limit, or 0 for none.
@@ -160,7 +155,8 @@ func (j jobMeta) paneTarget() string {
 // a timeout, a cancelled request, a permission error or a broken tmux.
 func tmuxNoSession(err error) bool {
 	msg := err.Error()
-	for _, s := range []string{"can't find session", "can't find pane", "no server running", "server exited unexpectedly"} {
+	// "is not installed": without tmux its sessions are unreachable too.
+	for _, s := range []string{"can't find session", "can't find pane", "no server running", "server exited unexpectedly", "is not installed"} {
 		if strings.Contains(msg, s) {
 			return true
 		}
@@ -258,7 +254,7 @@ func (m *jobManager) path(id int, ext string) string {
 
 // attachHint tells a person how to watch a tmux job.
 func (m *jobManager) attachHint(j jobMeta) string {
-	if j.Backend != "tmux" || j.Durable {
+	if j.Backend != "tmux" {
 		return ""
 	}
 	// Quoted: zsh (the default shell on Kali and macOS) expands a word
@@ -267,7 +263,7 @@ func (m *jobManager) attachHint(j jobMeta) string {
 }
 
 // allocate reserves the next job id by creating its metadata file.
-func (m *jobManager) allocate(j *jobMeta) (int, error) {
+func (m *jobManager) allocate() (int, error) {
 	if err := os.MkdirAll(m.dir, 0o700); err != nil {
 		return 0, err
 	}
@@ -278,26 +274,14 @@ func (m *jobManager) allocate(j *jobMeta) (int, error) {
 	// Never go below the jobs that exist, even if next was unreadable.
 	next = max(next, m.maxID()+1, 1)
 	for id := next; id < next+10000; id++ {
-		var err error
-		if j.Durable {
-			j.ID, j.Backend, j.Session = id, "tmux", fmt.Sprintf("gomcp-%d-%d", id, j.Started.UnixNano())
-			j.OwnerMark = m.ownerMark(id)
-			// Older servers still reserve this ID, but their metadata reader
-			// sees no top-level ID and skips it during listing and pruning.
-			err = publishNew(m.path(id, ".json"), durableReservation{j})
-		} else {
-			var f *os.File
-			f, err = os.OpenFile(m.path(id, ".json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-			if err == nil {
-				_ = f.Close()
-			}
-		}
+		f, err := os.OpenFile(m.path(id, ".json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if errors.Is(err, os.ErrExist) {
 			continue
 		}
 		if err != nil {
 			return 0, err
 		}
+		f.Close()
 		// Write and rename, so another process never reads a torn file.
 		tmp := filepath.Join(m.dir, fmt.Sprintf("next.%d.tmp", id))
 		if err := os.WriteFile(tmp, []byte(strconv.Itoa(id+1)), 0o600); err == nil {
@@ -310,148 +294,45 @@ func (m *jobManager) allocate(j *jobMeta) (int, error) {
 	return 0, errors.New("no free job id")
 }
 
-// publishNew installs a complete record only if this process wins the name.
-// Durable launches use Unix hard links so an observer never sees partial JSON,
-// and a competing commit or abort cannot replace the winner.
-func publishNew(path string, record any) error {
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	return publishFile(f, path, record)
-}
-
-// Close the complete file before linking it into place without replacement.
-func publishFile(f *os.File, path string, record any) error {
-	err := json.NewEncoder(f).Encode(record)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Link(f.Name(), path)
-}
-
 func (m *jobManager) save(j jobMeta) error {
 	b, _ := json.MarshalIndent(j, "", "  ")
-	return writeAtomic(m.path(j.ID, ".json"), b)
+	return os.WriteFile(m.path(j.ID, ".json"), b, 0o600)
 }
 
-type durableReservation struct {
-	Job *jobMeta `json:"durable_job,omitempty"`
-}
-
-// readJobRecord also accepts the flat records from earlier servers.
-func readJobRecord(path string) (jobMeta, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return jobMeta{}, err
-	}
-	var record struct {
-		jobMeta
-		durableReservation
-	}
-	if err := json.Unmarshal(b, &record); err != nil {
-		return jobMeta{}, err
-	}
-	if record.Job != nil {
-		record.Job.guarded = true
-		return *record.Job, nil
-	}
-	return record.jobMeta, nil
-}
-
-var errNoJob = errors.New("no job")
-
-func (m *jobManager) reservation(id int) (jobMeta, error) {
-	j, err := readJobRecord(m.path(id, ".json"))
+func (m *jobManager) load(id int) (jobMeta, error) {
+	var j jobMeta
+	b, err := os.ReadFile(m.path(id, ".json"))
 	if errors.Is(err, os.ErrNotExist) {
-		return j, fmt.Errorf("%w %d (job_list shows the jobs)", errNoJob, id)
+		return j, fmt.Errorf("no job %d (job_list shows the jobs)", id)
 	}
-	if err != nil || j.ID != id {
+	if err != nil {
+		return j, err
+	}
+	if err := json.Unmarshal(b, &j); err != nil || j.ID != id {
 		return j, fmt.Errorf("job %d: unreadable metadata", id)
 	}
 	return j, nil
 }
 
-func (m *jobManager) load(id int) (jobMeta, error) {
-	j, err := m.reservation(id)
-	if err != nil {
-		return j, err
-	}
-	if j.Launcher != nil {
-		decision, err := readJobRecord(m.launchPath(j))
-		if err == nil {
-			if decision.ID != id || !decision.Durable || !decision.Started.Equal(j.Started) {
-				return j, fmt.Errorf("job %d: unreadable launch decision", id)
-			}
-			decision.aborted = decision.Launcher != nil
-			return decision, nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return j, err
-		}
-	}
-	return j, nil
-}
-
-// Scope the decision to this launch even if an ID is later reused.
-func (m *jobManager) launchPath(j jobMeta) string {
-	return m.path(j.ID, fmt.Sprintf(".%d.launch", j.Started.UnixNano()))
-}
-
-func (m *jobManager) workerSocket() string {
-	return filepath.Join(filepath.Dir(m.dir), "durable.sock")
-}
-
-func (m *jobManager) tmuxCmd(ctx context.Context, j jobMeta, args ...string) (string, error) {
-	socket := []string{"-L", m.socket}
-	if j.Durable {
-		// -N prevents a missing worker from being started inside the MCP service.
-		socket = []string{"-N", "-S", m.workerSocket()}
-	}
-	return output(ctx, runOpts{Timeout: 10 * time.Second}, "tmux", append(socket, args...)...)
+func (m *jobManager) tmuxCmd(ctx context.Context, args ...string) (string, error) {
+	return output(ctx, runOpts{Timeout: 10 * time.Second}, "tmux", append([]string{"-L", m.socket}, args...)...)
 }
 
 // start launches command in the background. A positive limit is the time
 // it may run before expire stops it; 0 is no limit.
 func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.Duration) (jobMeta, error) {
-	return m.launch(ctx, jobMeta{Command: command, Cwd: cwd}, append(append([]string{}, m.shell...), command), limit)
+	return m.startIn(ctx, command, cwd, limit, jobLaunch{})
 }
 
-// startDurable runs a named executable on the external tmux server. Passing
-// its absolute path as argv keeps both the task name and directory out of shell syntax.
-func (m *jobManager) startDurable(ctx context.Context, dir, name string, limit time.Duration) (jobMeta, error) {
-	if dir == "" {
-		return jobMeta{}, errors.New("durable jobs are disabled (configure --durable-jobs-dir)")
-	}
-	if !durableName.MatchString(name) {
-		return jobMeta{}, errors.New("command must be one durable job name (letters, digits, underscores and hyphens)")
-	}
-	if runtime.GOOS == "windows" || !have("tmux") {
-		return jobMeta{}, errors.New("durable jobs require tmux on Unix")
-	}
-	path := filepath.Join(expandPath(dir), name)
-	fi, err := os.Lstat(path)
-	if err != nil {
-		return jobMeta{}, fmt.Errorf("durable job %q: %w", name, err)
-	}
-	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
-		return jobMeta{}, fmt.Errorf("durable job %q must be a regular executable file", name)
-	}
-	ns, err := workerPIDNamespace(ctx, m.workerSocket())
-	if err != nil {
-		return jobMeta{}, fmt.Errorf("checking the independent tmux worker at %s: %w", m.workerSocket(), err)
-	}
-	return m.launch(ctx, jobMeta{Command: name, Cwd: home(), Durable: true, PIDNamespace: ns}, []string{path}, limit)
+// jobLaunch supplies session metadata or builds the shell wrapper with a
+// job-owned handoff marker after the job ID has been allocated.
+type jobLaunch struct {
+	session string
+	vars    []string
+	argv    func(ready string) []string
 }
 
-var durableName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
-
-func (m *jobManager) launch(ctx context.Context, j jobMeta, argv []string, limit time.Duration) (jobMeta, error) {
-	cwd := j.Cwd
+func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit time.Duration, launch jobLaunch) (jobMeta, error) {
 	// Absolute, so a tmux job (which changes to it from its pane's own
 	// start directory) and a pipe job resolve it the same way.
 	if abs, err := filepath.Abs(cwd); err == nil {
@@ -460,51 +341,29 @@ func (m *jobManager) launch(ctx context.Context, j jobMeta, argv []string, limit
 	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
 		return jobMeta{}, fmt.Errorf("cwd %s is not a directory", cwd)
 	}
-	j.Cwd, j.Started = cwd, time.Now().UTC()
-	if j.Durable {
-		pid := os.Getpid()
-		start, _ := processStartID(pid)
-		j.Launcher = &launchOwner{PID: pid, StartID: start}
+	id, err := m.allocate()
+	if err != nil {
+		return jobMeta{}, fmt.Errorf("allocating a job: %w", err)
+	}
+	j := jobMeta{ID: id, Command: command, Cwd: cwd, Started: time.Now().UTC(), AgentSession: launch.session, vars: launch.vars}
+	if launch.argv != nil {
+		j.argv = launch.argv(m.path(id, ".ready"))
 	}
 	if limit > 0 {
 		d := j.Started.Add(limit)
 		j.Deadline = &d
 	}
-	id, err := m.allocate(&j)
-	if err != nil {
-		return jobMeta{}, fmt.Errorf("allocating a job: %w", err)
-	}
-	j.ID = id
-	if m.tmux || j.Durable {
-		err = m.startTmux(ctx, &j, argv)
+	if m.tmux {
+		err = m.startTmux(ctx, &j)
 	} else {
 		err = m.startPipe(&j)
 	}
 	if err != nil {
-		if j.Durable {
-			decision := m.launchPath(j)
-			// Transport cancellation can reach the call before the shutdown
-			// signal does. Keep the outcome for either lost submission.
-			if ctx.Err() != nil {
-				linkErr := os.Link(m.path(id, ".json"), decision)
-				if linkErr != nil && !errors.Is(linkErr, os.ErrExist) && !errors.Is(linkErr, os.ErrNotExist) {
-					return jobMeta{}, errors.Join(err, fmt.Errorf("recording interrupted startup: %w", linkErr))
-				}
-			}
-			if _, statErr := os.Stat(decision); !errors.Is(statErr, os.ErrNotExist) {
-				// The final outcome remains visible until the job is removed.
-				return jobMeta{}, err
-			}
-		}
-		if cleanupErr := m.removeFiles(j); cleanupErr != nil {
-			return jobMeta{}, errors.Join(err, fmt.Errorf("cleaning up job %d: %w", j.ID, cleanupErr))
-		}
+		m.removeFiles(id)
 		return jobMeta{}, err
 	}
-	if !j.Durable {
-		if err := m.save(j); err != nil {
-			return j, err
-		}
+	if err := m.save(j); err != nil {
+		return j, err
 	}
 	m.prune(ctx)
 	return j, nil
@@ -542,36 +401,14 @@ func (m *jobManager) launch(ctx context.Context, j jobMeta, argv []string, limit
 // the kernel has not yet handed over does not count: the command's last
 // lines would be lost. The mark is an OSC sequence that tmux ignores (it
 // does not start with a digit) and cleanTerminal removes.
-func (m *jobManager) startTmux(ctx context.Context, j *jobMeta, argv []string) error {
-	if !j.Durable {
-		j.Backend, j.Session = "tmux", fmt.Sprintf("gomcp-%d", j.ID)
+func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
+	j.Backend, j.Session = "tmux", fmt.Sprintf("gomcp-%d", j.ID)
+	if j.AgentSession != "" {
+		j.TmuxSocket = m.socket
 	}
 	j.EndMark = "gomcp-end-" + rand.Text()
 	channel := fmt.Sprintf("gomcp-go-%d", j.ID)
-	gate := `tmux wait-for "$1"; `
-	var pending *os.File
-	if j.Durable {
-		// Both commit (in Go) and abort (in the pane) link to the same name.
-		// A late publisher cannot report success after the startup gate timed out.
-		// Check the winning record even when the launcher just died after commit.
-		channel = m.launchPath(*j)
-		// Open the publication source before the worker can abort. Removing
-		// the job unlinks this name first, so a resumed launcher cannot
-		// publish after both the reservation and the decision are gone.
-		var err error
-		pending, err = os.OpenFile(channel+".pending", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if err != nil {
-			return err
-		}
-		defer os.Remove(pending.Name())
-		defer pending.Close()
-		gate = `decision=$1; intent=${1%.*.launch}.json; n=0; ` +
-			`while [ ! -f "$decision" ]; do n=$((n+1)); ` +
-			`if [ "$n" -ge 600 ] || ! kill -0 ` + strconv.Itoa(j.Launcher.PID) + ` 2>/dev/null; then ` +
-			`[ -f "$intent" ] || break; ln "$intent" "$decision" 2>/dev/null; fi; sleep 0.1; done; ` +
-			`if ! grep -qF -- "$4" "$decision" 2>/dev/null; then tmux kill-pane -t "$TMUX_PANE"; exit 1; fi; exec </dev/null; `
-	}
-	script := gate + `exitf=$2 logf=$3 endm=$4; ` +
+	script := `tmux wait-for "$1"; exitf=$2 logf=$3 endm=$4; ` +
 		`if cd -- "$5"; then shift 5; trap : INT TERM QUIT USR1 USR2; "$@"; rc=$?; else rc=1; fi; ` +
 		`printf '\033]%s\007' "$endm"; n=0; ` +
 		`until tail -c 65536 "$logf" 2>/dev/null | grep -qF -- "$endm" || [ "$n" -ge 100 ]; do sleep 0.05; n=$((n+1)); done; ` +
@@ -582,13 +419,12 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta, argv []string) e
 		"set-option", "-g", "history-limit", "100000", ";",
 		"new-session", "-d", "-s", j.Session, "-x", "200", "-y", "50",
 	}
-	if j.Durable {
-		// The independent worker supplies the task environment. Do not
-		// import update-environment variables from the submitting client.
-		args = append(args, "-E")
-	}
 	cmd := []string{"sh", "-c", script, "sh", channel, m.path(j.ID, ".exit"), m.path(j.ID, ".log"), j.EndMark, j.Cwd}
-	cmd = append(cmd, argv...)
+	if len(j.vars) != 0 {
+		cmd = append(cmd, "env")
+		cmd = append(cmd, j.vars...)
+	}
+	cmd = append(cmd, j.commandLine(m.shell)...)
 	for _, a := range cmd {
 		args = append(args, tmuxArg(a))
 	}
@@ -596,7 +432,7 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta, argv []string) e
 	// whenever the session is. tmux skips the rest of the list when
 	// new-session fails, so a session of the same name that belongs to
 	// another gomcp ("duplicate session") is not marked.
-	args = append(args, ";", "set-option", "-t", tmuxPane(j.Session), tmuxOwner, m.expectedOwner(*j))
+	args = append(args, ";", "set-option", "-t", tmuxPane(j.Session), tmuxOwner, m.ownerMark(j.ID))
 	// Once the session exists, end it on any later failure: the job is not
 	// recorded, so nothing may be left running. That includes a timeout or a
 	// cancelled request, after which the server may still have created it.
@@ -605,11 +441,11 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta, argv []string) e
 	abandon := func() {
 		actx := context.WithoutCancel(ctx)
 		if m.ownSession(actx, *j) {
-			_, _ = m.tmuxCmd(actx, *j, "kill-session", "-t", tmuxSession(j.Session))
+			_, _ = m.tmuxCmd(actx, "kill-session", "-t", tmuxSession(j.Session))
 		}
 	}
 	for attempt := 1; ; attempt++ {
-		_, err := m.tmuxCmd(ctx, *j, args...)
+		_, err := m.tmuxCmd(ctx, args...)
 		if err == nil {
 			break
 		}
@@ -621,50 +457,28 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta, argv []string) e
 			continue
 		}
 		abandon()
-		if j.Durable {
-			return fmt.Errorf("starting durable job (check the independent tmux worker at %s): %w", m.workerSocket(), err)
-		}
 		return fmt.Errorf("starting tmux session: %w", err)
 	}
 	// The job's own pane, before anyone can add another to the session.
 	// Fields are separated by spaces: without a UTF-8 locale tmux prints a
 	// tab (as any control or non-ASCII byte) as "_".
-	ids, err := m.tmuxCmd(ctx, *j, "display-message", "-p", "-t", tmuxPane(j.Session), "#{pane_id} #{pane_pid}")
-	if err == nil {
-		fields := strings.Fields(ids)
-		if len(fields) == 2 && strings.HasPrefix(fields[0], "%") {
-			j.Pane = fields[0]
-			j.PID, err = strconv.Atoi(fields[1])
-		}
-		if err != nil || j.PID <= 0 {
+	ids, err := m.tmuxCmd(ctx, "display-message", "-p", "-t", tmuxPane(j.Session), "#{pane_id} #{pane_pid}")
+	if f := strings.Fields(ids); err == nil && len(f) == 2 && strings.HasPrefix(f[0], "%") {
+		j.Pane = f[0]
+		j.PID, _ = strconv.Atoi(f[1])
+	} else {
+		abandon()
+		if err == nil {
 			err = fmt.Errorf("unexpected reply %q", ids)
 		}
-	}
-	if err != nil {
-		abandon()
 		return fmt.Errorf("finding the job's pane: %w", err)
 	}
 	logCmd := noHash("umask 077; cat >> " + shellQuote(m.path(j.ID, ".log")))
-	if _, err := m.tmuxCmd(ctx, *j, "pipe-pane", "-o", "-t", j.Pane, logCmd); err != nil {
+	if _, err := m.tmuxCmd(ctx, "pipe-pane", "-o", "-t", j.Pane, logCmd); err != nil {
 		abandon()
 		return fmt.Errorf("recording output: %w", err)
 	}
-	if j.Durable {
-		if err := ctx.Err(); err != nil {
-			abandon()
-			return err
-		}
-		j.Launcher = nil
-		if err := publishFile(pending, channel, *j); err != nil {
-			abandon()
-			if errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrNotExist) {
-				return errors.New("durable job startup was interrupted before publication")
-			}
-			return fmt.Errorf("publishing durable job: %w", err)
-		}
-		return nil
-	}
-	if _, err := m.tmuxCmd(ctx, *j, "wait-for", "-S", channel); err != nil {
+	if _, err := m.tmuxCmd(ctx, "wait-for", "-S", channel); err != nil {
 		abandon()
 		return fmt.Errorf("releasing the job: %w", err)
 	}
@@ -680,8 +494,15 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(m.shell[0], append(append([]string{}, m.shell[1:]...), j.Command)...)
+	argv := j.commandLine(m.shell)
+	cmd := exec.Command(argv[0], argv[1:]...)
+	if len(j.argv) > 0 {
+		quoteArgs(cmd) // the session wrapper, in an MSYS shell on Windows (see quoteArgs)
+	}
 	cmd.Dir = j.Cwd
+	if len(j.vars) != 0 {
+		cmd.Env = append(cmd.Environ(), j.vars...)
+	}
 	cmd.Stdout, cmd.Stderr = logf, logf
 	setProcessGroup(cmd)
 	stdin, err := cmd.StdinPipe()
@@ -722,7 +543,6 @@ type jobState struct {
 	// take it for ended. job_kill with remove deletes a pipe job's files
 	// (touching no process) and refuses a tmux job.
 	Unknown bool
-	Removed bool   // a previously observed durable job has been removed
 	Exit    *int   // set when the exit code is known
 	PID     int    // the process group to signal while Running
 	Text    string // e.g. "running", "exited 0", "killed"
@@ -732,78 +552,17 @@ type jobState struct {
 // time limit.
 func (m *jobManager) state(ctx context.Context, j jobMeta) jobState {
 	st := m.endState(ctx, j)
-	if !st.Running && !st.Unknown && !st.Removed {
+	if !st.Running && !st.Unknown {
 		if b, err := os.ReadFile(m.path(j.ID, ".expired")); err == nil {
 			st.Text += "; stopped at its time limit of " + strings.TrimSpace(string(b))
 		}
 	}
-	// Reading the exit file, tmux query and time-limit annotation may span
-	// removal and reuse of the numeric ID. Validate after all those reads.
-	if err := m.checkGeneration(j); err != nil {
-		if errors.Is(err, errJobRemoved) {
-			return jobState{Removed: true, Text: "removed"}
-		}
-		return jobState{Unknown: true, Text: "unknown (" + err.Error() + ")"}
-	}
 	return st
-}
-
-var errJobRemoved = errors.New("job was removed")
-
-func (m *jobManager) checkGeneration(j jobMeta) error {
-	if !j.Durable {
-		return nil
-	}
-	current, err := m.reservation(j.ID)
-	if errors.Is(err, errNoJob) {
-		return errJobRemoved
-	}
-	if err != nil {
-		return err
-	}
-	if current.Started.IsZero() {
-		return fmt.Errorf("job %d: unreadable start time", j.ID)
-	}
-	if !current.Durable || !current.Started.Equal(j.Started) {
-		return errJobRemoved
-	}
-	return nil
 }
 
 // endState is the job's status from its exit file, or else from tmux or
 // the process table.
 func (m *jobManager) endState(ctx context.Context, j jobMeta) jobState {
-	if owner := j.Launcher; owner != nil {
-		// A long-running call may span publication, removal, or ID reuse.
-		// Observe the owner before loading the decision: a dead launcher
-		// cannot subsequently commit, but a live one can commit and exit.
-		var nsErr error
-		active := false
-		if !j.aborted {
-			nsErr = m.checkJobNamespace(ctx, j)
-			active = nsErr == nil && owner.alive()
-		}
-		current, err := m.load(j.ID)
-		if errors.Is(err, errNoJob) {
-			return jobState{Removed: true, Text: "removed"}
-		}
-		if err != nil {
-			return jobState{Unknown: true, Text: "unknown (" + err.Error() + ")"}
-		}
-		if !current.Durable || !current.Started.Equal(j.Started) {
-			return jobState{Removed: true, Text: "removed"}
-		}
-		if current.Launcher != nil {
-			if !current.aborted && nsErr != nil {
-				return jobState{Unknown: true, Text: "unknown (" + nsErr.Error() + ")"}
-			}
-			if !current.aborted && active {
-				return jobState{Unknown: true, Text: "starting (waiting for durable job publication)"}
-			}
-			return jobState{Text: "interrupted during startup (task did not run)"}
-		}
-		j = current
-	}
 	if st, ok := m.exitState(j); ok {
 		return st
 	}
@@ -863,7 +622,7 @@ func (m *jobManager) liveState(ctx context.Context, j jobMeta) jobState {
 		p, err := m.pane(ctx, j)
 		switch {
 		case err != nil:
-			if ctx.Err() == nil && (tmuxNoSession(err) || (!j.Durable && errors.Is(err, errNotInstalled))) {
+			if ctx.Err() == nil && tmuxNoSession(err) {
 				return jobState{Text: "gone (its tmux session no longer exists)"}
 			}
 			return jobState{Unknown: true, Text: fmt.Sprintf("unknown (asking tmux failed: %v)", err)}
@@ -876,11 +635,6 @@ func (m *jobManager) liveState(ctx context.Context, j jobMeta) jobState {
 			// The wrapper ended without recording an exit code: it was
 			// killed (by KILL, say).
 			return jobState{Text: "ended (killed by " + signalName(p.signal) + ")"}
-		}
-		// The PID returned here is also used by job_kill and deadline
-		// enforcement. Only expose it in the worker's PID namespace.
-		if err := m.checkJobNamespace(ctx, j); err != nil {
-			return jobState{Unknown: true, Text: "unknown (" + err.Error() + ")"}
 		}
 		return jobState{Running: true, PID: p.pid, Text: "running"}
 	default:
@@ -924,7 +678,7 @@ func (m *jobManager) pane(ctx context.Context, j jobMeta) (paneInfo, error) {
 	// Space-separated, as in startTmux: no field holds a space (a session
 	// name that did would not be the job's anyway). The signal has a
 	// prefix, as tmux leaves it (and formats it does not know) empty.
-	out, err := m.tmuxCmd(ctx, j, "display-message", "-p", "-t", j.paneTarget(), "#{session_name} #{pane_dead} #{pane_pid} g#{pane_dead_signal}")
+	out, err := m.tmuxCmd(ctx, "display-message", "-p", "-t", j.paneTarget(), "#{session_name} #{pane_dead} #{pane_pid} g#{pane_dead_signal}")
 	if err != nil {
 		return paneInfo{}, err
 	}
@@ -946,7 +700,7 @@ func (m *jobManager) pane(ctx context.Context, j jobMeta) (paneInfo, error) {
 		switch {
 		case err != nil && (ctx.Err() != nil || errors.Is(err, errTimedOut)):
 			return paneInfo{}, err
-		case err == nil && mark != m.expectedOwner(j):
+		case err == nil && mark != m.ownerMark(j.ID):
 			return paneInfo{}, nil
 		}
 	}
@@ -958,24 +712,15 @@ func (m *jobManager) pane(ctx context.Context, j jobMeta) (paneInfo, error) {
 // when tmux gives no answer, when there is no such session, and when the
 // session is unmarked (one started by an older gomcp).
 func (m *jobManager) sessionMark(ctx context.Context, j jobMeta) (string, error) {
-	out, err := m.tmuxCmd(ctx, j, "show-options", "-v", "-t", tmuxPane(j.Session), tmuxOwner)
+	out, err := m.tmuxCmd(ctx, "show-options", "-v", "-t", tmuxPane(j.Session), tmuxOwner)
 	return strings.TrimRight(out, "\r\n"), err
-}
-
-// The durable launch token survives reopening the data directory through
-// another path to the same files. Older records used the path-based mark.
-func (m *jobManager) expectedOwner(j jobMeta) string {
-	if j.OwnerMark != "" {
-		return j.OwnerMark
-	}
-	return m.ownerMark(j.ID)
 }
 
 // ownSession reports whether the job's session exists and is marked as
 // this job's.
 func (m *jobManager) ownSession(ctx context.Context, j jobMeta) bool {
 	mark, err := m.sessionMark(ctx, j)
-	return err == nil && mark == m.expectedOwner(j)
+	return err == nil && mark == m.ownerMark(j.ID)
 }
 
 // ownPane checks that the job's pane still exists and is the job's.
@@ -1002,29 +747,23 @@ type outputOpts struct {
 // output returns the job's new output with a status header.
 func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (string, error) {
 	if o.Screen {
-		if j.Launcher != nil {
-			return "", errors.New("no durable job screen before startup completes")
-		}
 		if j.Backend != "tmux" {
 			return "", errors.New("screen needs a tmux job")
 		}
 		if err := m.ownPane(ctx, j); err != nil {
 			return "", err
 		}
-		scr, err := m.tmuxCmd(ctx, j, "capture-pane", "-p", "-J", "-t", j.paneTarget())
+		scr, err := m.tmuxCmd(ctx, "capture-pane", "-p", "-J", "-t", j.paneTarget())
 		if err != nil {
 			return "", err
 		}
 		st := m.state(ctx, j)
-		if st.Removed {
-			return "", errJobRemoved
-		}
 		return fmt.Sprintf("[job %d: %s; visible screen]\n%s", j.ID, st.Text, strings.TrimRight(scr, "\n")), nil
 	}
 
 	logPath := m.path(j.ID, ".log")
 	m.marks.Lock()
-	mark, err := m.readMark(j)
+	mark, err := m.readMark(j.ID)
 	m.marks.Unlock()
 	start := mark
 	switch {
@@ -1055,9 +794,6 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	)
 	for {
 		st = m.state(ctx, j) // before reading, so the final output is included
-		if st.Removed {
-			return "", errJobRemoved
-		}
 		if !st.Running && j.Backend == "tmux" {
 			m.settleLog(ctx, j)
 		}
@@ -1085,9 +821,7 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := m.advanceMark(j, mark, size); err != nil {
-		return "", err
-	}
+	m.advanceMark(j.ID, mark, size)
 
 	text := cleanTerminal(data)
 	header := fmt.Sprintf("[job %d: %s; output bytes %d-%d", j.ID, st.Text, start, size)
@@ -1118,25 +852,12 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 // space between emptying and writing it.
 var errBadMark = errors.New("holds no byte offset")
 
-// A durable reader that outlives its job may only write its own generation.
-func (m *jobManager) markPath(j jobMeta) string {
-	if j.Durable {
-		return m.launchPath(j) + ".read"
-	}
-	return m.path(j.ID, ".read")
-}
-
 // readMark returns the job's read mark, or 0 if it has none yet. A mark
 // that cannot be read is an error, never 0, which would return the whole
 // log again. The caller holds m.marks.
-func (m *jobManager) readMark(j jobMeta) (int64, error) {
+func (m *jobManager) readMark(id int) (int64, error) {
 	for try := 1; ; try++ {
-		b, err := os.ReadFile(m.markPath(j))
-		if errors.Is(err, os.ErrNotExist) && j.Durable && j.OwnerMark == "" {
-			// Resume from the old numeric cursor until this job's first
-			// generation-specific cursor is written.
-			b, err = os.ReadFile(m.path(j.ID, ".read"))
-		}
+		b, err := os.ReadFile(m.path(id, ".read"))
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, nil
 		}
@@ -1153,9 +874,9 @@ func (m *jobManager) readMark(j jobMeta) (int64, error) {
 		switch {
 		case try < 5:
 		case err == errBadMark:
-			return 0, fmt.Errorf("job %d's read mark %w", j.ID, err)
+			return 0, fmt.Errorf("job %d's read mark %w", id, err)
 		default:
-			return 0, fmt.Errorf("reading job %d's read mark: %w", j.ID, err)
+			return 0, fmt.Errorf("reading job %d's read mark: %w", id, err)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -1167,30 +888,18 @@ func (m *jobManager) readMark(j jobMeta) (int64, error) {
 // abandoned before its reply was delivered, or this one may be, and output
 // is better shown twice than never. A mark that holds no offset is
 // replaced, so reads without an offset work again.
-func (m *jobManager) advanceMark(j jobMeta, mark, size int64) error {
+func (m *jobManager) advanceMark(id int, mark, size int64) {
 	m.marks.Lock()
 	defer m.marks.Unlock()
-	cur, err := m.readMark(j)
-	// Validate after reading the log and cursor, before delivering either
-	// another job's bytes or an acknowledgement of consuming them.
-	if generationErr := m.checkGeneration(j); generationErr != nil {
-		return generationErr
-	}
+	cur, err := m.readMark(id)
 	if !errors.Is(err, errBadMark) && (err != nil || cur != mark || size <= cur) {
-		return nil
+		return
 	}
-	if !j.Durable {
-		if _, err := os.Stat(m.path(j.ID, ".json")); err != nil {
-			return nil
-		}
+	// Not for a job that another call has just removed.
+	if _, err := os.Stat(m.path(id, ".json")); err != nil {
+		return
 	}
-	path := m.markPath(j)
-	_ = writeAtomic(path, []byte(strconv.FormatInt(size, 10)))
-	if j.Durable && errors.Is(m.checkGeneration(j), errJobRemoved) {
-		_ = removeIfPresent(path)
-		return errJobRemoved
-	}
-	return nil
+	_ = writeAtomic(m.path(id, ".read"), []byte(strconv.FormatInt(size, 10)))
 }
 
 // writeAtomic replaces path with data through a temporary file and a
@@ -1295,9 +1004,6 @@ var tmuxKey = regexp.MustCompile(`^([CMS]-)*[A-Za-z0-9]+$|^[[:punct:]]$`)
 
 // input types text into the job, optionally followed by Enter, then keys.
 func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bool, keys []string) error {
-	if j.Durable {
-		return errors.New("durable batch jobs do not accept input")
-	}
 	for _, k := range keys {
 		if !tmuxKey.MatchString(k) {
 			return fmt.Errorf("%q is not a key name such as C-c, C-d, Enter, Escape, Tab, Up or F1", k)
@@ -1311,12 +1017,12 @@ func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bo
 	}
 	if j.Backend == "tmux" {
 		if text != "" {
-			if _, err := m.tmuxCmd(ctx, j, "send-keys", "-t", j.paneTarget(), "-l", "--", tmuxArg(text)); err != nil {
+			if _, err := m.tmuxCmd(ctx, "send-keys", "-t", j.paneTarget(), "-l", "--", tmuxArg(text)); err != nil {
 				return err
 			}
 		}
 		if enter {
-			if _, err := m.tmuxCmd(ctx, j, "send-keys", "-t", j.paneTarget(), "Enter"); err != nil {
+			if _, err := m.tmuxCmd(ctx, "send-keys", "-t", j.paneTarget(), "Enter"); err != nil {
 				return err
 			}
 		}
@@ -1325,7 +1031,7 @@ func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bo
 			for _, k := range keys {
 				args = append(args, tmuxArg(k)) // the key ";"
 			}
-			if _, err := m.tmuxCmd(ctx, j, args...); err != nil {
+			if _, err := m.tmuxCmd(ctx, args...); err != nil {
 				return err
 			}
 		}
@@ -1377,9 +1083,6 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 		return "", fmt.Errorf("signal must be one of %s", strings.Join(signals, ", "))
 	}
 	st := m.state(ctx, j)
-	if st.Removed {
-		return fmt.Sprintf("job %d was already removed", j.ID), nil
-	}
 	if st.Unknown {
 		// Never signal a process that may not be the job. A pipe job's
 		// record can still be removed: that deletes only its files and
@@ -1388,9 +1091,7 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 		if !remove || j.Backend == "tmux" {
 			return "", errors.New(msg + " or removed")
 		}
-		if err := m.removeFiles(j); err != nil {
-			return "", fmt.Errorf("%s; removing its files: %w", msg, err)
-		}
+		m.removeFiles(j.ID)
 		return msg + "; removed its record and output (its process, if any, was not touched)", nil
 	}
 	msg := ""
@@ -1430,9 +1131,7 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 		if st.Running || st.Unknown {
 			return msg, errors.New(msg + "; not removed while it may still run")
 		}
-		if err := m.removeJob(ctx, j); err != nil {
-			return "", fmt.Errorf("%s; removing job: %w", msg, err)
-		}
+		m.removeJob(ctx, j)
 		msg += "; removed its session and output"
 	}
 	return msg, nil
@@ -1507,167 +1206,50 @@ func groupMembers(ctx context.Context, pgid int) ([]int, error) {
 	return pids, nil
 }
 
-func (m *jobManager) removeJob(ctx context.Context, j jobMeta) error {
+func (m *jobManager) removeJob(ctx context.Context, j jobMeta) {
 	// Only the job's own session is ended: one of the same name may belong
 	// to another gomcp on the same tmux socket. Its mark says so even when
 	// the job's pane was closed and a pane a person added remains; a job
 	// from before sessions were marked is matched by its pane.
-	if j.Backend == "tmux" {
-		var owned bool
-		if j.Durable {
-			// Durable sessions are marked at creation. Query the exact
-			// session even if the job's pane has already been closed.
-			out, err := m.tmuxCmd(ctx, j, "display-message", "-p", "-t", tmuxPane(j.Session), "#{session_name} #{"+tmuxOwner+"}")
-			if err != nil && !tmuxNoSession(err) {
-				return fmt.Errorf("checking durable session %s: %w", j.Session, err)
-			}
-			session, mark, _ := strings.Cut(strings.TrimRight(out, "\r\n"), " ")
-			if err == nil && session == j.Session {
-				owned = mark == m.expectedOwner(j)
-				if !owned && j.OwnerMark == "" {
-					// An older server may have computed its mark from a different
-					// path to this directory. Verify its recorded pane and PID.
-					if j.Pane != "" {
-						pane, err := m.pane(ctx, j)
-						if err != nil {
-							return err
-						}
-						owned = pane.owned
-					}
-					if !owned {
-						return fmt.Errorf("cannot verify the owner of durable session %s; retry using its original data directory path", j.Session)
-					}
-				}
-			}
-		} else {
-			owned = m.ownSession(ctx, j) || m.ownPane(ctx, j) == nil
-		}
-		if owned {
-			if _, err := m.tmuxCmd(ctx, j, "kill-session", "-t", tmuxSession(j.Session)); err != nil && !tmuxNoSession(err) {
-				return err
-			}
-		}
+	if j.Backend == "tmux" && (m.ownSession(ctx, j) || m.ownPane(ctx, j) == nil) {
+		_, _ = m.tmuxCmd(ctx, "kill-session", "-t", tmuxSession(j.Session))
 	}
-	return m.removeFiles(j)
+	m.removeFiles(j.ID)
 }
 
-// Another server may already have removed an artifact during cleanup.
-func removeIfPresent(path string) error {
-	err := os.Remove(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
-}
-
-func (m *jobManager) removeFiles(j jobMeta) error {
-	id := j.ID
+func (m *jobManager) removeFiles(id int) {
 	// Not while advanceMark writes the read mark, which it would leave behind.
 	m.marks.Lock()
 	defer m.marks.Unlock()
-	if j.Durable {
-		current, err := readJobRecord(m.path(id, ".json"))
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if current.ID != id || !current.Durable || !current.Started.Equal(j.Started) {
-			return fmt.Errorf("job ID %d now belongs to another job", id)
-		}
-		for _, path := range []string{m.launchPath(j) + ".pending", m.markPath(j)} {
-			if err := removeIfPresent(path); err != nil {
-				return err
-			}
-		}
+	for _, ext := range []string{".log", ".exit", ".read", ".expired", ".ready"} {
+		_ = os.Remove(m.path(id, ext))
 	}
-	for _, ext := range []string{".log", ".exit", ".read", ".expired"} {
-		if err := removeIfPresent(m.path(id, ext)); err != nil {
-			return err
-		}
-	}
-	// Leave the reservation discoverable for a retry if any cleanup fails.
-	entries, err := os.ReadDir(m.dir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	for _, e := range entries {
-		for _, suffix := range []string{".read.*.tmp", ".json.*.tmp", ".*.launch.*.tmp"} {
-			if match, _ := filepath.Match(strconv.Itoa(id)+suffix, e.Name()); match {
-				if err := removeIfPresent(filepath.Join(m.dir, e.Name())); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	// Keep the decision for as long as its reservation is visible. If
-	// removal is interrupted, a committed job must never look unstarted.
-	if err := removeIfPresent(m.path(id, ".json")); err != nil {
-		return err
-	}
-	if j.Durable {
-		return m.clearOrphanDecision(m.launchPath(j))
-	}
-	return nil
-}
-
-// A decision is installed after the reservation. Read them in that order so
-// a concurrent launch cannot be mistaken for an interrupted removal.
-func (m *jobManager) clearOrphanDecision(path string) error {
-	decision, err := readJobRecord(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !decision.Durable || m.launchPath(decision) != path {
-		return nil
-	}
-	current, err := readJobRecord(m.path(decision.ID, ".json"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err == nil && current.Started.Equal(decision.Started) {
-		return nil
-	}
-	// Earlier launchers did not use a revocable source file. Keep their
-	// abort in place until they can no longer try to publish.
-	if !decision.guarded && decision.Launcher != nil {
-		if m.checkJobNamespace(context.Background(), decision) != nil || decision.Launcher.alive() {
-			return nil
-		}
-	}
-	return removeIfPresent(path)
-}
-
-// A reader may die during a final cursor write while a peer removes its job.
-var durableCursorFile = regexp.MustCompile(`^([1-9][0-9]*)\.(-?[0-9]+)\.launch\.read(?:\.[0-9]+\.tmp)?$`)
-
-func (m *jobManager) reapOrphanDecisions() {
+	// writeAtomic's temporary files, left by a gomcp that died mid-write.
 	entries, _ := os.ReadDir(m.dir)
 	for _, e := range entries {
-		if !e.Type().IsRegular() {
-			continue
-		}
-		path := filepath.Join(m.dir, e.Name())
-		if strings.HasSuffix(e.Name(), ".launch") {
-			m.clearOrphanDecision(path)
-		} else if match := durableCursorFile.FindStringSubmatch(e.Name()); match != nil {
-			id, idErr := strconv.Atoi(match[1])
-			stamp, stampErr := strconv.ParseInt(match[2], 10, 64)
-			j := jobMeta{ID: id, Started: time.Unix(0, stamp), Durable: true}
-			if idErr == nil && stampErr == nil && errors.Is(m.checkGeneration(j), errJobRemoved) {
-				_ = removeIfPresent(path)
-			}
+		if tmp, _ := filepath.Match(strconv.Itoa(id)+".read.*.tmp", e.Name()); tmp {
+			_ = os.Remove(filepath.Join(m.dir, e.Name()))
 		}
 	}
+	_ = os.Remove(m.path(id, ".json"))
 }
 
 // list returns every job, oldest first.
 func (m *jobManager) list() []jobMeta {
-	entries, _ := os.ReadDir(m.dir)
+	jobs, _ := m.readJobs()
+	return jobs
+}
+
+// Cleanup also needs to know if the list is incomplete.
+func (m *jobManager) readJobs() ([]jobMeta, error) {
+	entries, err := os.ReadDir(m.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var readErr error
 	var jobs []jobMeta
 	for _, e := range entries {
 		name, ok := strings.CutSuffix(e.Name(), ".json")
@@ -1680,10 +1262,31 @@ func (m *jobManager) list() []jobMeta {
 		}
 		if j, err := m.load(id); err == nil {
 			jobs = append(jobs, j)
+		} else if _, statErr := os.Stat(m.path(id, ".json")); !errors.Is(statErr, os.ErrNotExist) {
+			readErr = fmt.Errorf("reading job %d: %w", id, err)
 		}
 	}
 	sort.Slice(jobs, func(a, b int) bool { return jobs[a].ID < jobs[b].ID })
-	return jobs
+	return jobs, readErr
+}
+
+// sessionJobsInUse includes jobs that cannot currently be confirmed finished.
+func (m *jobManager) sessionJobsInUse(ctx context.Context, id string) ([]string, error) {
+	jobs, err := m.readJobs()
+	var ids []string
+	for _, j := range jobs {
+		if j.AgentSession != id {
+			continue
+		}
+		owner := m
+		if j.Backend == "tmux" && j.TmuxSocket != "" && j.TmuxSocket != m.socket {
+			owner = newJobManager(m.dir, j.TmuxSocket, "tmux", m.shell)
+		}
+		if st := owner.state(ctx, j); st.Running || st.Unknown {
+			ids = append(ids, strconv.Itoa(j.ID))
+		}
+	}
+	return ids, err
 }
 
 // maxID is the highest job id with a metadata file, or 0.
@@ -1729,7 +1332,6 @@ func (m *jobManager) watch(ctx context.Context, interval time.Duration, log *slo
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
-		m.reapOrphanDecisions()
 		for _, j := range m.expire(ctx) {
 			log.Info("stopped a background job at its time limit", "job", j.ID, "limit", FormatDuration(j.limit()), "command", clip(j.Command, 200))
 		}
@@ -1760,7 +1362,7 @@ func (m *jobManager) expire(ctx context.Context) []jobMeta {
 		if j.Deadline == nil || now.Before(*j.Deadline) {
 			continue
 		}
-		st := m.state(ctx, j)
+		st := m.endState(ctx, j)
 		if !st.Running || st.Unknown {
 			continue
 		}
@@ -1789,7 +1391,7 @@ func (m *jobManager) expire(ctx context.Context) []jobMeta {
 	// The group is checked as well as the job: a program that ignores TERM
 	// can outlive the job's shell, and a tmux pane then reads as ended.
 	alive := func(j jobMeta) bool {
-		if st := m.state(ctx, j); st.Running && !st.Unknown {
+		if st := m.endState(ctx, j); st.Running && !st.Unknown {
 			return true
 		}
 		return groupAlive(groups[j.ID])
