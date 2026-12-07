@@ -30,8 +30,8 @@ func Instructions(h Host, cfg Config, extra string) string {
 			"`; state like cd or exported variables does not persist between calls, so chain with && or pass cwd. " +
 			"Run long or interactive commands (servers, scans, REPLs, msfconsole, ssh) with bash background: true " +
 			"and drive them with job_output, job_input and job_kill. " +
-			"A foreground bash call is killed after " + FormatDuration(cfg.DefaultTimeout) + " unless its timeout says otherwise (at most " +
-			FormatDuration(cfg.MaxTimeout) + "). " + jobLimitText(cfg) + " ")
+			"A foreground bash call is stopped after " + FormatDuration(cfg.DefaultTimeout) + " unless its timeout says otherwise (at most " +
+			FormatDuration(cfg.MaxTimeout) + "; the bash tool says how). " + jobLimitText(cfg) + " ")
 	}
 	b.WriteString("Use wait_for instead of sleep loops to wait for a service, port, URL, log line or job. ")
 	if cfg.Audit != nil && !slices.Contains(cfg.Disabled, "audit_log") {

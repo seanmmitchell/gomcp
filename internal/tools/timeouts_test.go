@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -199,4 +200,56 @@ func TestWaitForOwnLimits(t *testing.T) {
 	cs := connect(t, Config{MaxTimeout: time.Second, WaitTimeout: time.Second, WaitMaxTimeout: 2 * time.Second})
 	fails(t, cs, "wait_for", map[string]any{"file": t.TempDir() + "/never"}, "timed out after 1s")
 	fails(t, cs, "wait_for", map[string]any{"file": t.TempDir() + "/never", "timeout": 3600}, "timed out after 2s")
+}
+
+// A check cut short after SIGTERM (its gomcp exited, or the job_list call
+// that ran it ended) leaves a job that ignores SIGTERM running, and the
+// tmux wrapper outlives it too. A later check sends SIGKILL at once, not
+// SIGTERM and another wait.
+func TestJobsExpireAfterCutShortCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no process group signals")
+	}
+	t.Run("pipe", func(t *testing.T) {
+		if !have("sh") {
+			t.Skip("needs sh")
+		}
+		testExpireCutShort(t, newJobManager(t.TempDir(), "unused", "pipe", []string{"sh", "-c"}))
+	})
+	t.Run("tmux", func(t *testing.T) {
+		m, _ := tmuxManager(t, "expire-cut")
+		testExpireCutShort(t, m)
+	})
+}
+
+func testExpireCutShort(t *testing.T, m *jobManager) {
+	ctx := context.Background()
+	m.grace = 3 * time.Second
+	j, err := m.start(ctx, "trap '' TERM; while :; do sleep 1; done", t.TempDir(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.kill(context.Background(), j, "KILL", false) })
+	time.Sleep(1500 * time.Millisecond)
+	cut, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if got := m.expire(cut); len(got) != 1 {
+		t.Fatalf("the first check stopped %d jobs, want 1", len(got))
+	}
+	if st := m.state(ctx, j); !st.Running {
+		t.Fatalf("the job ignores SIGTERM, yet it ended: %+v", st)
+	}
+	// As if m.grace had passed since.
+	old := time.Now().Add(-m.grace - time.Second)
+	if err := os.Chtimes(m.path(j.ID, ".expired"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	m.expire(ctx)
+	if took := time.Since(start); took >= m.grace {
+		t.Errorf("the second check took %s: it sent SIGTERM and waited again", took)
+	}
+	if st := m.state(ctx, j); st.Running || !strings.Contains(st.Text, "stopped at its time limit of 1s") {
+		t.Errorf("after the second check: %+v", st)
+	}
 }

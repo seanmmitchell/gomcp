@@ -6,6 +6,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -218,5 +223,79 @@ func TestHTTPShutdown(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("server did not shut down")
+	}
+}
+
+// notifier passes each audit record on.
+type notifier chan tools.CallRecord
+
+func (n notifier) Record(_ context.Context, c tools.CallRecord) error {
+	n <- c
+	return nil
+}
+
+func (notifier) Query(context.Context, tools.AuditQuery) ([]tools.CallRecord, error) {
+	return nil, nil
+}
+
+func TestHTTPCallEndsWithRequest(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil && runtime.GOOS == "windows" {
+		t.Skip("needs bash")
+	}
+	// "" is the client's default, the newest protocol version.
+	for _, tc := range []struct{ name, version string }{{"2025-06-18", "2025-06-18"}, {"default", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			recs := make(notifier, 10)
+			h, err := Handler(newAuditedServer(t, recs), HTTPOptions{Token: token})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ts := httptest.NewServer(h)
+			defer ts.Close()
+			ctx := context.Background()
+			client := mcp.NewClient(&mcp.Implementation{Name: "c", Version: "test"}, nil)
+			cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+				Endpoint:   ts.URL + "/mcp",
+				HTTPClient: &http.Client{Transport: withToken{token, http.DefaultTransport}},
+			}, &mcp.ClientSessionOptions{ProtocolVersion: tc.version})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cs.Close()
+
+			// The client gives up on a long command: it aborts the request.
+			dir := t.TempDir()
+			callCtx, abort := context.WithCancel(ctx)
+			defer abort()
+			go cs.CallTool(callCtx, &mcp.CallToolParams{Name: "bash", Arguments: map[string]any{
+				"command": "echo $$ > pid; exec sleep 30", "cwd": dir}})
+			var pid int
+			for deadline := time.Now().Add(10 * time.Second); pid == 0; time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the command did not start")
+				}
+				b, _ := os.ReadFile(filepath.Join(dir, "pid"))
+				pid, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+			}
+			aborted := time.Now()
+			abort()
+
+			// The call stops at once, and is recorded as failed.
+			select {
+			case r := <-recs:
+				if r.Tool != "bash" || r.OK {
+					t.Errorf("audit record = %+v; want a failed bash call", r)
+				}
+				if d := time.Since(aborted); d > 5*time.Second {
+					t.Errorf("the call ended %s after the request", d)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the call still runs 10s after its request was aborted")
+			}
+			// The command is gone.
+			if commandRunning(pid) {
+				t.Errorf("command %d still runs", pid)
+			}
+		})
 	}
 }

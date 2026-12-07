@@ -36,16 +36,26 @@ type waitIn struct {
 }
 
 func (r *registry) addWait() {
+	// An invalid WaitHosts makes every port and url wait fail (gomcp
+	// serve and tools reject it at startup with CheckWaitHosts).
+	reach, open := "", false
+	if pol, err := newNetPolicy(r.cfg.WaitHosts); err == nil {
+		reach, open = " "+pol.reach(), pol.openWorld()
+	}
+	const title = "Wait for a condition"
 	add(r, &mcp.Tool{
 		Name:  "wait_for",
-		Title: "Wait for a condition",
+		Title: title,
 		Description: "Wait until one condition holds, instead of polling with sleep in bash: a systemd service " +
 			"reaches a state, a TCP port opens (or closes), a URL returns the expected status (and text), a " +
 			"file appears or gains a line matching pattern, the journal of a unit logs a line matching " +
 			"pattern, or a background job ends. Give exactly one of service, port, url, file, journal or " +
 			"job. Returns as soon as the condition holds, with how long it took; a timeout is an error that " +
 			"reports the last thing seen. Timeout " + FormatDuration(r.cfg.WaitTimeout) + " by default, at most " +
-			FormatDuration(r.cfg.WaitMaxTimeout) + ".",
+			FormatDuration(r.cfg.WaitMaxTimeout) + "." + reach,
+		// port and url are network clients: open world when the operator
+		// lets them reach more than this host.
+		Annotations: &mcp.ToolAnnotations{Title: title, ReadOnlyHint: true, OpenWorldHint: ptr(open)},
 	}, false, r.waitFor)
 }
 
@@ -73,15 +83,21 @@ func (r *registry) waitFor(ctx context.Context, in waitIn) (string, error) {
 		check waitCheck
 		every = 500 * time.Millisecond
 	)
+	var pol *netPolicy
+	if in.Port != "" || in.URL != "" {
+		if pol, err = newNetPolicy(r.cfg.WaitHosts); err != nil {
+			return "", err
+		}
+	}
 	switch {
 	case in.Service != "":
 		check, what, err = r.waitService(in)
 	case in.Port != "":
-		check, what, err = waitPort(in)
+		check, what, err = waitPort(in, pol)
 	case in.URL != "":
-		check, what, err = waitURL(in)
+		check, what, err = waitURL(in, pol)
 	case in.File != "":
-		check, what, err = waitFile(in, pattern)
+		check, what, err = waitFile(in, pattern, r.private())
 	case in.Journal != "":
 		check, what, err = r.waitJournal(in, pattern)
 		every = time.Second
@@ -186,10 +202,15 @@ func helperFailed(ctx context.Context, res result, err error, name string) (done
 	return ctx.Err() != nil, nil
 }
 
-func waitPort(in waitIn) (waitCheck, string, error) {
+// waitPort connects to in.Port through pol.
+func waitPort(in waitIn, pol *netPolicy) (waitCheck, string, error) {
 	addr := in.Port
 	if _, err := strconv.Atoi(addr); err == nil {
 		addr = net.JoinHostPort("127.0.0.1", addr)
+	}
+	if h, p, err := net.SplitHostPort(addr); err == nil && h == "" {
+		// ":8080", as servers log it, is this host (as for net.Dial).
+		addr = net.JoinHostPort("127.0.0.1", p)
 	}
 	_, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -203,39 +224,60 @@ func waitPort(in waitIn) (waitCheck, string, error) {
 		what = "port " + addr + " closed"
 	}
 	return func(ctx context.Context) (bool, string, error) {
-		d := net.Dialer{Timeout: 2 * time.Second}
-		c, err := d.DialContext(ctx, "tcp", addr)
+		c, err := pol.dial(ctx, "tcp", addr, 2*time.Second)
 		if err != nil {
+			if b := asBlocked(err); b != nil {
+				return false, "", b
+			}
 			if ctx.Err() != nil {
 				return false, "", nil
 			}
 			// Only a refused connection shows the port is closed. A DNS
 			// failure, an unreachable host or a dial timeout says nothing
 			// about the port: keep waiting, and report it if time runs out.
-			return in.Closed && connRefused(err), "connect: " + err.Error(), nil
+			return in.Closed && connRefused(err), "connect: " + netFailure(err, "connect failed"), nil
 		}
 		c.Close()
 		return !in.Closed, "connected to " + addr, nil
 	}, what, nil
 }
 
-func waitURL(in waitIn) (waitCheck, string, error) {
+// waitURL sends GET requests to in.URL through pol.
+func waitURL(in waitIn, pol *netPolicy) (waitCheck, string, error) {
 	if !strings.HasPrefix(in.URL, "http://") && !strings.HasPrefix(in.URL, "https://") {
 		return nil, "", fmt.Errorf("url must start with http:// or https://")
 	}
-	client := &http.Client{Timeout: 10 * time.Second}
-	if in.Status >= 300 && in.Status < 400 {
-		// A redirect status can only be seen if it is not followed.
-		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	// A transport of its own. Every connection, redirects included, goes
+	// through the policy. No proxy: it would hide the real destination. No
+	// keep-alive: this wait is its only user, so no idle connection may
+	// outlive the call.
+	t := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return pol.dial(ctx, network, addr, 10*time.Second)
+		},
+		ForceAttemptHTTP2:   true,
+		TLSHandshakeTimeout: 10 * time.Second,
+		DisableKeepAlives:   true,
 	}
 	if in.Insecure {
-		// A transport of its own, like the default one (proxy from the
-		// environment) but without keep-alive: this wait is its only user,
-		// so no idle connection may outlive the call.
-		t := http.DefaultTransport.(*http.Transport).Clone()
 		t.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // asked for
-		t.DisableKeepAlives = true
-		client.Transport = t
+	}
+	client := &http.Client{
+		Transport: t,
+		Timeout:   10 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			switch {
+			case in.Status >= 300 && in.Status < 400:
+				// A redirect status can only be seen if it is not followed.
+				return http.ErrUseLastResponse
+			case len(via) >= 10:
+				return errTooManyRedirects
+			case req.URL.Scheme != "http" && req.URL.Scheme != "https":
+				return errRedirectScheme
+			}
+			return nil
+		},
 	}
 	what := in.URL + " returning 2xx"
 	if in.Status != 0 {
@@ -251,10 +293,14 @@ func waitURL(in waitIn) (waitCheck, string, error) {
 		}
 		res, err := client.Do(req)
 		if err != nil {
+			if b := asBlocked(err); b != nil {
+				return false, "", b
+			}
 			if ctx.Err() != nil {
 				return false, "", nil // cut off by the wait's end: keep what was last seen
 			}
-			return false, "request: " + err.Error(), nil
+			// Not err.Error(): it can quote the response (see netFailure).
+			return false, "request: " + netFailure(err, "not a valid HTTP response"), nil
 		}
 		defer res.Body.Close()
 		body, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
@@ -265,14 +311,30 @@ func waitURL(in waitIn) (waitCheck, string, error) {
 		if ok && in.Contains != "" {
 			ok = strings.Contains(string(body), in.Contains)
 		}
-		return ok, fmt.Sprintf("status %s, %d body bytes", res.Status, len(body)), nil
+		// The standard text for the code, not the reason phrase the server sent.
+		status := strconv.Itoa(res.StatusCode)
+		if text := http.StatusText(res.StatusCode); text != "" {
+			status += " " + text
+		}
+		return ok, fmt.Sprintf("status %s, %d body bytes", status, len(body)), nil
 	}, what, nil
 }
 
-func waitFile(in waitIn, pattern *regexp.Regexp) (waitCheck, string, error) {
-	path := expandPath(in.File)
+// waitFile waits for in.File. It keeps out of private, checked again
+// before each look: a symlink along the path may change during the wait.
+func waitFile(in waitIn, pattern *regexp.Regexp, private privateState) (waitCheck, string, error) {
+	path, err := filePath(in.File) // no network or device paths on Windows
+	if err != nil {
+		return nil, "", err
+	}
+	if err := private.check(path); err != nil {
+		return nil, "", err
+	}
 	if pattern == nil {
 		return func(context.Context) (bool, string, error) {
+			if err := private.check(path); err != nil {
+				return false, "", err
+			}
 			st, err := os.Stat(path)
 			if err != nil {
 				return false, "", nil
@@ -284,7 +346,7 @@ func waitFile(in waitIn, pattern *regexp.Regexp) (waitCheck, string, error) {
 		// Opening a named pipe blocks until a writer comes, past any timeout.
 		return nil, "", fmt.Errorf("%s is a %s, not a regular file", path, fileType(st.Mode()))
 	}
-	t := &fileTail{path: path, pattern: pattern}
+	t := &fileTail{path: path, pattern: pattern, private: private}
 	// Only lines written after the wait starts count, unless Existing.
 	if st, err := os.Stat(path); err == nil && !in.Existing {
 		t.offset = st.Size()
@@ -298,6 +360,7 @@ func waitFile(in waitIn, pattern *regexp.Regexp) (waitCheck, string, error) {
 type fileTail struct {
 	path    string
 	pattern *regexp.Regexp
+	private privateState
 	offset  int64       // the next byte to read, at the start of a line unless midLine
 	midLine bool        // offset is inside a line whose start was skipped
 	id      os.FileInfo // the file offset belongs to, to notice rotation
@@ -334,6 +397,9 @@ func (t *fileTail) restart(st os.FileInfo) {
 }
 
 func (t *fileTail) check(context.Context) (bool, string, error) {
+	if err := t.private.check(t.path); err != nil {
+		return false, "", err
+	}
 	st, err := os.Stat(t.path)
 	if err != nil {
 		return false, "", nil

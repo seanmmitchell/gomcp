@@ -11,6 +11,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -57,9 +58,24 @@ type Config struct {
 	// status, ss) through `sudo -n` when the server is not root, so they see
 	// every unit, log and socket owner. Needs passwordless sudo.
 	Sudo bool
-	// DataDir holds background job state (DataDir/jobs). Default: a gomcp
-	// directory under the system temp directory.
+	// DataDir holds background job state (DataDir/jobs), which wait_for
+	// reads even with the job tools off. Register needs it to serve: there
+	// is no default, since a shared one such as /tmp/gomcp could be created
+	// first by another user. Keep it private to the user (see
+	// internal/privfs). On a server without bash the file tools and
+	// wait_for keep out of it (see PrivatePaths).
 	DataDir string
+	// PrivatePaths are files or directories of gomcp's own state outside
+	// DataDir, such as a SQLite audit database kept elsewhere with its
+	// -wal, -shm and -journal files. On a server without bash, unless
+	// AuditLogDetails, the file tools and wait_for refuse DataDir and
+	// these paths, also through a symlink (or a hard link to DataDir's
+	// audit.db and to these), and find_files, search_text and
+	// list_directory leave them out: they hold the job logs and audit
+	// records of every gomcp sharing them, what audit_log withholds there.
+	// They refuse the paths that open a file by number, /dev/fd/N and
+	// /proc/<pid>/fd/N, as well.
+	PrivatePaths []string
 	// TmuxSocket names the private tmux server jobs run on (tmux -L).
 	// Default "gomcp".
 	TmuxSocket string
@@ -68,6 +84,17 @@ type Config struct {
 	// Audit records every tool call and serves audit_log. Nil records
 	// nothing and leaves audit_log out.
 	Audit Audit
+	// AuditRequired refuses a call whose start cannot be recorded in the
+	// audit log, instead of running it unrecorded.
+	AuditRequired bool
+	// AuditAllHosts lets audit_log show the calls of other hosts sharing
+	// the audit database; by default it shows only this host's.
+	AuditAllHosts bool
+	// AuditLogDetails lets audit_log show the output, errors and
+	// arguments of every call on a server without bash (ReadOnly), which
+	// by default withholds them, and lets its file tools open DataDir and
+	// PrivatePaths.
+	AuditLogDetails bool
 	// Transport ("stdio" or "http") and Remote (the client address for
 	// stdio, e.g. from SSH_CONNECTION) are stored with each audit record.
 	Transport string
@@ -77,6 +104,11 @@ type Config struct {
 	// Calls, if set, tracks the calls in flight so the server can cancel
 	// and wait for them on shutdown (see Calls).
 	Calls *Calls
+	// WaitHosts are the destinations wait_for port and url may connect to
+	// besides this host (loopback and its own addresses): IP addresses,
+	// CIDRs, host names (allowed whatever they resolve to) or "*" for any.
+	// CheckWaitHosts validates them.
+	WaitHosts []string
 }
 
 func (c Config) withDefaults() Config {
@@ -108,9 +140,6 @@ func (c Config) withDefaults() Config {
 	}
 	if len(c.Shell) == 0 {
 		c.Shell = defaultShell()
-	}
-	if c.DataDir == "" {
-		c.DataDir = filepath.Join(os.TempDir(), "gomcp")
 	}
 	if c.TmuxSocket == "" {
 		c.TmuxSocket = "gomcp"
@@ -150,6 +179,9 @@ func Register(s *mcp.Server, cfg Config) ([]string, error) {
 	}
 	if cfg.JobBackend == "tmux" && !have("tmux") {
 		return nil, fmt.Errorf("job backend tmux: tmux is not installed")
+	}
+	if s != nil && cfg.DataDir == "" {
+		return nil, fmt.Errorf("no data directory for the job state (Config.DataDir)")
 	}
 	for _, d := range cfg.Disabled {
 		if !slices.Contains(Names, d) {
@@ -251,32 +283,49 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 	}
 	log, max := r.cfg.Logger, r.cfg.MaxOutput
 	mcp.AddTool(r.server, t, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+		ctx, cancelReq := linkRequest(ctx)
+		defer cancelReq()
 		ctx, done, err := r.cfg.Calls.begin(ctx)
 		defer done() // after the call is recorded
 		start := time.Now()
+		// The record and the log show the arguments the tool runs with,
+		// not the client's raw JSON.
+		args, argErr := callArgs(req, in)
+		if err == nil {
+			err = argErr
+		}
+		// The call is recorded before it runs, so it leaves a trace even
+		// if gomcp dies during it. With --audit-required it does not run
+		// unless that worked. (audit_log, which only reads the log, is
+		// recorded when it ends: it would list itself as running.)
+		rec := r.record(req, t.Name, args, start, err == nil && t.Name != "audit_log")
+		if err == nil && rec != nil {
+			err = rec.err
+		}
 		var out string
-		if err == nil { // else shutting down: the call is refused, not run
+		if err == nil { // else refused, not run
 			out, err = fn(ctx, in)
 			if err != nil && stoppedByShutdown(ctx) {
 				// The tool may have failed because of the shutdown or on its
 				// own; say only that it happened during it.
 				err = fmt.Errorf("while gomcp was shutting down: %w", err)
+			} else if err != nil && errors.Is(context.Cause(ctx), errClientGone) {
+				// Stopped because its HTTP request ended (see linkRequest).
+				err = fmt.Errorf("%w: %w", errClientGone, err)
 			}
 		}
 		elapsed := time.Since(start)
-		var args string
-		if req != nil && req.Params != nil {
-			args = string(req.Params.Arguments)
-		}
 		// A failed call may return the output it had so far (bash when it
 		// is stopped): it is recorded as output, under --audit-output.
 		out = clip(out, max)
+		// Record before logging: a log write that fails or kills gomcp
+		// (stderr gone with the SSH client) must not cost the record.
+		rec.finish(elapsed, out, err)
 		if err != nil {
 			log.Warn("tool call failed", "tool", t.Name, "args", clip(args, 512), "duration", elapsed.Round(time.Millisecond), "bytes", len(out), "error", clip(err.Error(), 1024))
 		} else {
 			log.Info("tool call", "tool", t.Name, "args", clip(args, 512), "duration", elapsed.Round(time.Millisecond), "bytes", len(out))
 		}
-		r.record(req, t.Name, args, start, elapsed, out, err)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -288,25 +337,23 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 // audit record (the transport sets it; clients cannot).
 const RemoteHeader = "X-Gomcp-Remote-Addr"
 
-// record stores one call in the audit log, if there is one. A failure to
-// record is logged, never returned: auditing must not break the tools.
-func (r *registry) record(req *mcp.CallToolRequest, tool, args string, start time.Time, elapsed time.Duration, out string, callErr error) {
+// record starts the audit record of a call, if there is an audit store;
+// finish completes it. With early set and a store that records calls in
+// two steps (CallStarter), the start is written now, before the tool runs.
+// If that fails the call runs anyway and is recorded whole when it ends,
+// unless Config.AuditRequired refuses it (the error is set).
+func (r *registry) record(req *mcp.CallToolRequest, tool, args string, start time.Time, early bool) *auditCall {
 	if r.cfg.Audit == nil {
-		return
+		return nil
 	}
 	c := CallRecord{
 		Started:   start.UTC(),
-		Duration:  elapsed,
 		Host:      r.host,
 		Tool:      tool,
 		Args:      args,
-		OK:        callErr == nil,
-		Output:    out,
 		Transport: r.cfg.Transport,
 		Remote:    r.cfg.Remote,
-	}
-	if callErr != nil {
-		c.Error = callErr.Error()
+		PID:       os.Getpid(),
 	}
 	if req != nil {
 		if req.Extra != nil && req.Extra.Header != nil {
@@ -317,16 +364,32 @@ func (r *registry) record(req *mcp.CallToolRequest, tool, args string, start tim
 		if req.Session != nil {
 			c.Session = req.Session.ID()
 			if p := req.Session.InitializeParams(); p != nil && p.ClientInfo != nil {
-				c.Client = strings.TrimSpace(p.ClientInfo.Name + " " + p.ClientInfo.Version)
+				// The client names itself: keep the name, not a payload.
+				c.Client = clipLine(strings.TrimSpace(p.ClientInfo.Name+" "+p.ClientInfo.Version), 256)
 			}
 		}
 	}
-	// Record even when the client went away mid-call.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := r.cfg.Audit.Record(ctx, c); err != nil {
-		r.cfg.Logger.Warn("audit: recording the call failed", "tool", tool, "error", err)
+	a := &auditCall{r: r, rec: c}
+	s, ok := r.cfg.Audit.(CallStarter)
+	if !ok || !early {
+		return a
 	}
+	// Record even when the client goes away.
+	hung, err := retryOnce(auditWriteTimeout, func(ctx context.Context) error {
+		id, err := s.Begin(ctx, c)
+		a.id = id
+		return err
+	})
+	a.hung = hung
+	if err != nil {
+		a.id = 0
+		r.cfg.Logger.Warn("audit: recording the start of the call failed", "tool", tool, "args", clip(args, 512),
+			"client", c.Client, "remote", c.Remote, "error", err)
+		if r.cfg.AuditRequired {
+			a.err = fmt.Errorf("not run: this server records every call in its audit log before running it, and recording this one failed: %w", err)
+		}
+	}
+	return a
 }
 
 func ptr[T any](v T) *T { return &v }

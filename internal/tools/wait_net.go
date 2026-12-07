@@ -1,0 +1,420 @@
+package tools
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// netPolicy decides where wait_for port and url may connect: this host
+// (loopback and the addresses of its own interfaces) and what
+// Config.WaitHosts allows. The check is made on each address actually
+// dialed, after name lookup and on every redirect, so a name that resolves
+// elsewhere (DNS rebinding) or a redirect cannot get around it.
+type netPolicy struct {
+	any   bool           // "*": any destination
+	nets  []netip.Prefix // IP addresses and CIDRs, IPv4 unmapped, without a zone
+	names []string       // host names, lower case, allowed whatever they resolve to
+	// local reports whether an address (unmapped, with its IPv6 zone if
+	// any) is this host's own, lookup resolves a name and connect dials an
+	// address with d. Tests replace them.
+	local   func(netip.Addr) bool
+	lookup  func(ctx context.Context, host string) ([]netip.Addr, error)
+	connect func(ctx context.Context, d *net.Dialer, network, addr string) (net.Conn, error)
+}
+
+// CheckWaitHosts returns an error for an entry of Config.WaitHosts that is
+// not an IP address, a CIDR, a host name or "*", or is an address with an
+// IPv6 zone.
+func CheckWaitHosts(hosts []string) error {
+	_, err := newNetPolicy(hosts)
+	return err
+}
+
+func newNetPolicy(hosts []string) (*netPolicy, error) {
+	p := &netPolicy{local: isLocalAddr, lookup: lookupAddrs, connect: dialWith}
+	for _, h := range hosts {
+		h = strings.TrimSpace(h)
+		switch {
+		case h == "":
+		case h == "*":
+			p.any = true
+		case strings.Contains(h, "/"):
+			pfx, err := netip.ParsePrefix(h)
+			if err != nil {
+				return nil, badWaitHost(h)
+			}
+			p.nets = append(p.nets, unmapPrefix(pfx.Masked()))
+		default:
+			if ip, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")); err == nil {
+				if ip.Zone() != "" {
+					// A rule matches an address on every interface, so
+					// fe80::1%eth0 would allow more than it says.
+					return nil, fmt.Errorf("--wait-hosts: %q has an IPv6 zone: write the address without it (it then matches on every interface)", h)
+				}
+				ip = plainAddr(ip)
+				p.nets = append(p.nets, netip.PrefixFrom(ip, ip.BitLen()))
+			} else if hostName(h) {
+				p.names = append(p.names, normName(h))
+			} else {
+				return nil, badWaitHost(h)
+			}
+		}
+	}
+	return p, nil
+}
+
+func badWaitHost(h string) error {
+	return fmt.Errorf("--wait-hosts: %q is not an IP address, a CIDR, a host name (without a port) or *", h)
+}
+
+// hostName reports whether s looks like a DNS name: dot-separated labels of
+// letters, digits, - and _.
+func hostName(s string) bool {
+	s = strings.TrimSuffix(s, ".")
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for _, l := range strings.Split(s, ".") {
+		if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return false
+		}
+		for _, c := range l {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func normName(s string) string { return strings.ToLower(strings.TrimSuffix(s, ".")) }
+
+// plainAddr drops an IPv6 zone and turns an IPv4-mapped IPv6 address
+// (::ffff:192.0.2.1) into the IPv4 address it reaches.
+func plainAddr(ip netip.Addr) netip.Addr { return ip.Unmap().WithZone("") }
+
+// unmapPrefix turns an IPv4-mapped prefix (::ffff:192.0.2.0/120) into its
+// IPv4 form (192.0.2.0/24), as addresses are compared unmapped.
+func unmapPrefix(p netip.Prefix) netip.Prefix {
+	if p.Addr().Is4In6() && p.Bits() >= 96 {
+		return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+	}
+	return p
+}
+
+// isLocalAddr reports whether ip is this host (see localAddr).
+func isLocalAddr(ip netip.Addr) bool { return localAddr(ip, hostAddrs) }
+
+// localAddr reports whether ip is this host: a loopback address, an
+// unspecified one (0.0.0.0 reaches the host itself) or the address of one
+// of its interfaces. ip is unmapped and may have an IPv6 zone
+// (fe80::1%eth0), which names the interface a dial goes out on. A
+// link-local address is only unique on its link: this host's fe80::1 on
+// one interface can be another machine's on the next. So a zoned address
+// is this host only if the interface its zone names has it. Without a
+// zone any interface counts: Linux does not dial a link-local address
+// without one, and Windows dials this host's own. own returns the
+// addresses of the interface a zone names, or with "" those of all
+// interfaces.
+func localAddr(ip netip.Addr, own func(zone string) ([]netip.Addr, error)) bool {
+	zone, ip := ip.Zone(), ip.WithZone("")
+	if zone == "" && (ip.IsLoopback() || ip.IsUnspecified()) {
+		return true
+	}
+	addrs, err := own(zone)
+	return err == nil && slices.Contains(addrs, ip)
+}
+
+// hostAddrs returns the plain addresses of this host's interfaces, or with
+// a zone those of the interface it names: by name, or else by index, as a
+// dial reads a zone. A zone that names no interface is an error.
+func hostAddrs(zone string) ([]netip.Addr, error) {
+	var as []net.Addr
+	var err error
+	if zone == "" {
+		as, err = net.InterfaceAddrs()
+	} else {
+		var ifi *net.Interface
+		ifi, err = net.InterfaceByName(zone)
+		if n, nerr := strconv.Atoi(zone); err != nil && nerr == nil {
+			ifi, err = net.InterfaceByIndex(n)
+		}
+		if err == nil {
+			as, err = ifi.Addrs()
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Addr
+	for _, a := range as {
+		if n, ok := a.(*net.IPNet); ok {
+			if ip, ok := netip.AddrFromSlice(n.IP); ok {
+				out = append(out, plainAddr(ip))
+			}
+		}
+	}
+	return out, nil
+}
+
+func lookupAddrs(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+func dialWith(ctx context.Context, d *net.Dialer, network, addr string) (net.Conn, error) {
+	return d.DialContext(ctx, network, addr)
+}
+
+func (p *netPolicy) allowedIP(ip netip.Addr) bool {
+	if p.any {
+		return true
+	}
+	// A rule matches an address whatever its zone. local gets the zone: it
+	// names the interface whose address this must be.
+	plain := plainAddr(ip)
+	for _, n := range p.nets {
+		if n.Contains(plain) {
+			return true
+		}
+	}
+	return p.local(ip.Unmap())
+}
+
+// openWorld reports whether the policy allows a destination that is not
+// this host.
+func (p *netPolicy) openWorld() bool {
+	if p.any {
+		return true
+	}
+	for _, n := range p.names {
+		if n != "localhost" {
+			return true
+		}
+	}
+	for _, n := range p.nets {
+		a := n.Addr()
+		loopback := a.IsLoopback() && (a.Is4() && n.Bits() >= 8 || a.Is6() && n.Bits() == 128)
+		// A rule for an IPv6 link-local address matches it on every link,
+		// so it reaches other machines even if the address is also ours.
+		own := n.IsSingleIP() && !(a.Is6() && a.IsLinkLocalUnicast()) && p.local(a)
+		if !loopback && !own {
+			return true
+		}
+	}
+	return false
+}
+
+// reach tells the model where port and url may connect.
+func (p *netPolicy) reach() string {
+	if p.any {
+		return "port and url may connect to any host."
+	}
+	s := "port and url connect only to this host (localhost and its own addresses)"
+	var more []string
+	for _, n := range p.nets {
+		if n.IsSingleIP() {
+			more = append(more, n.Addr().String())
+		} else {
+			more = append(more, n.String())
+		}
+	}
+	if more = append(more, p.names...); len(more) > 0 {
+		s += " and to " + strings.Join(more, ", ")
+	}
+	return s + "; any other destination is refused at once."
+}
+
+// blockedError is a destination the policy does not allow.
+type blockedError struct {
+	name string     // the host name asked for, if any
+	ip   netip.Addr // else the address
+}
+
+func (e *blockedError) Error() string {
+	// A name's addresses are not shown: they would tell what internal
+	// names resolve to.
+	dest := e.name
+	if dest == "" {
+		dest = e.ip.String()
+	}
+	return dest + " is not an allowed destination: wait_for port and url connect only to this host " +
+		"(loopback and its own addresses) and to what the operator allows with --wait-hosts"
+}
+
+// asBlocked returns the *blockedError in err's chain, or nil.
+func asBlocked(err error) error {
+	var b *blockedError
+	if errors.As(err, &b) {
+		return b
+	}
+	return nil
+}
+
+// dial connects to addr (host:port) within timeout, name lookup included,
+// but only to allowed addresses. A name is resolved here and each of its
+// addresses checked: those not allowed are skipped, and with none left the
+// error is a *blockedError, without a connection attempt. A name allowed
+// by name (or "*") may connect to whatever it resolves to.
+func (p *netPolicy) dial(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	name := ""
+	ips := []netip.Addr{}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ips = append(ips, ip)
+	} else {
+		name = host
+		if ips, err = p.lookup(ctx, host); err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+	}
+	trusted := p.any || name != "" && slices.Contains(p.names, normName(name))
+	var allowed []netip.Addr
+	for _, ip := range ips {
+		if trusted || p.allowedIP(ip) {
+			allowed = append(allowed, ip.Unmap())
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, &blockedError{name: name, ip: ips[0]}
+	}
+	d := net.Dialer{}
+	if !trusted {
+		// Checked again on the address the socket connects to.
+		d.Control = p.control
+	}
+	var first error
+	for i, ip := range allowed {
+		// Each address gets a share of the time left, so one that does not
+		// answer leaves time for the next.
+		actx, cancel := dialShare(ctx, len(allowed)-i)
+		c, err := p.connect(actx, &d, network, net.JoinHostPort(ip.String(), port))
+		cancel()
+		if err == nil {
+			return c, nil
+		}
+		if first == nil {
+			first = err
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, first
+}
+
+// minDialShare is the least time an address gets when there are several
+// to try. It is below net.Dialer's 2s, as a port check has 2s in all.
+const minDialShare = 500 * time.Millisecond
+
+// dialShare returns ctx with a deadline for the next of n addresses left
+// to try: an equal share of the time left, at least minDialShare (or all
+// that is left). The last address gets all that is left.
+func dialShare(ctx context.Context, n int) (context.Context, context.CancelFunc) {
+	end, ok := ctx.Deadline()
+	if !ok || n <= 1 {
+		return context.WithCancel(ctx)
+	}
+	left := time.Until(end)
+	share := left / time.Duration(n)
+	if share < minDialShare {
+		share = min(minDialShare, left)
+	}
+	return context.WithTimeout(ctx, share)
+}
+
+func (p *netPolicy) control(_, address string, _ syscall.RawConn) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return &blockedError{name: address}
+	}
+	if !p.allowedIP(ap.Addr()) {
+		return &blockedError{ip: ap.Addr()}
+	}
+	return nil
+}
+
+var (
+	errTooManyRedirects = errors.New("stopped after 10 redirects")
+	errRedirectScheme   = errors.New("redirected to a URL that is not http or https")
+)
+
+// netFailure names the kind of a failed connection or request, such as
+// "connection refused" or "timed out", or returns other. The error's own
+// text is not used: it can quote what the other side sent (the first line
+// of a service that does not speak HTTP, the names in a TLS certificate).
+func netFailure(err error, other string) string {
+	var (
+		dnsErr    *net.DNSError
+		verify    *tls.CertificateVerificationError
+		unknownCA x509.UnknownAuthorityError
+		badName   x509.HostnameError
+		badCert   x509.CertificateInvalidError
+		record    tls.RecordHeaderError
+		alert     tls.AlertError
+		ne        net.Error
+		errno     syscall.Errno
+		op        *net.OpError
+	)
+	switch {
+	case errors.Is(err, errTooManyRedirects):
+		return errTooManyRedirects.Error()
+	case errors.Is(err, errRedirectScheme):
+		return errRedirectScheme.Error()
+	case errors.As(err, &dnsErr):
+		switch {
+		case dnsErr.IsNotFound:
+			return "DNS lookup failed: no such host"
+		case dnsErr.IsTimeout:
+			return "DNS lookup timed out"
+		}
+		return "DNS lookup failed"
+	case connRefused(err):
+		return "connection refused"
+	case errors.As(err, &verify), errors.As(err, &unknownCA), errors.As(err, &badName), errors.As(err, &badCert):
+		return "TLS certificate not trusted (insecure accepts any)"
+	case errors.Is(err, http.ErrSchemeMismatch):
+		return "TLS handshake failed: the server answered plain HTTP"
+	case errors.As(err, &record):
+		return "TLS handshake failed: not a TLS server"
+	case errors.As(err, &alert):
+		return "TLS handshake failed"
+	case errors.As(err, &ne) && ne.Timeout(), errors.Is(err, context.DeadlineExceeded):
+		return "timed out"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "connection closed without a response"
+	case errors.As(err, &errno):
+		// A local system error such as "no route to host".
+		if errors.As(err, &op) && op.Op == "dial" {
+			return "connect failed: " + errno.Error()
+		}
+		return "connection lost: " + errno.Error()
+	}
+	inner := err
+	for u := errors.Unwrap(inner); u != nil; u = errors.Unwrap(inner) {
+		inner = u
+	}
+	if strings.HasPrefix(inner.Error(), "tls: ") {
+		return "TLS handshake failed"
+	}
+	return other
+}

@@ -8,7 +8,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -25,25 +27,59 @@ type runOpts struct {
 	Dir     string
 	Timeout time.Duration
 	Max     int  // output cap in bytes
-	Sudo    bool // prefix `sudo -n` (callers decide when)
+	Sudo    bool // run as root through `sudo -n` (callers decide when; see run)
 }
+
+// killGrace is how long a command that is stopped (timeout or
+// cancellation) has to exit after SIGTERM before what is left of its
+// process group gets SIGKILL.
+const killGrace = 2 * time.Second
 
 // run executes name with args (no shell) and collects stdout and stderr
 // together. The command and everything it starts run in their own process
-// group, killed as a whole on timeout or when ctx is cancelled. Only a
-// failure to start, or a timeout, is an error; a non-zero exit status is
-// reported in ExitCode.
+// group, stopped as a whole on timeout or when ctx is cancelled: SIGTERM,
+// then SIGKILL after killGrace (on Windows and other non-unix systems it
+// is killed at once). Only a failure to start is an error: a timeout sets
+// TimedOut, and the exit status is reported in ExitCode, also for a
+// cancelled command that exited on its own after SIGTERM (the caller sees
+// that ctx is done).
+//
+// With Sudo the command runs as root through `sudo -n`. sudo passes the
+// SIGTERM on to that command alone, and the server cannot signal root
+// processes, so when sudo runs timeout(1) without a password the command
+// runs under it: it passes the SIGTERM on to everything the command
+// started, and SIGKILL after killGrace. If sudo refuses timeout all the
+// same, the command runs without it, then and for the rest of the process.
 func run(ctx context.Context, o runOpts, name string, args ...string) (result, error) {
-	if o.Sudo {
-		args = append([]string{"-n", "--", name}, args...)
-		name = "sudo"
-	}
 	if o.Timeout <= 0 {
 		o.Timeout = time.Minute
 	}
 	if o.Max <= 0 {
 		o.Max = 100_000
 	}
+	if !o.Sudo {
+		return runCommand(ctx, o, name, args...)
+	}
+	plain := append([]string{"-n", "--", name}, args...)
+	if !sudoTimeout() || sudoTimeoutRefused.Load() {
+		return runCommand(ctx, o, "sudo", plain...)
+	}
+	// timeout runs as root, in a process group of its own. Its own limit
+	// only matters if the server's stop never comes (gomcp was killed): it
+	// then stops the command a little later.
+	wrapped := append([]string{"-n", "--", "timeout", "-k", ceilSeconds(killGrace), ceilSeconds(o.Timeout + killGrace), name}, args...)
+	res, err := runCommand(ctx, o, "sudo", wrapped...)
+	if err == nil && !res.TimedOut && ctx.Err() == nil && sudoRefused(res) {
+		// sudo ran timeout for the probe but refuses it now (its rules
+		// changed, or they depend on the arguments).
+		sudoTimeoutRefused.Store(true)
+		return runCommand(ctx, o, "sudo", plain...)
+	}
+	return res, err
+}
+
+// runCommand is run for one command, with o's defaults already set.
+func runCommand(ctx context.Context, o runOpts, name string, args ...string) (result, error) {
 	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
 
@@ -56,14 +92,19 @@ func run(ctx context.Context, o runOpts, name string, args ...string) (result, e
 	// tells a real timeout from a command that exited in time but left a
 	// background child (nohup x &) holding the pipes past the deadline.
 	var cancelled atomic.Bool
+	release := func() {}
 	cmd.Cancel = func() error {
 		cancelled.Store(true)
-		return killProcessGroup(cmd)
+		var err error
+		release, err = stopProcessGroup(cmd, killGrace)
+		return err
 	}
 	// A background child that inherited the pipes must not keep us waiting.
-	cmd.WaitDelay = 3 * time.Second
+	// After a stop, the SIGKILL that follows SIGTERM comes first.
+	cmd.WaitDelay = killGrace + time.Second
 
 	err := cmd.Run()
+	release() // Cancel, if it ran, returned before Run did
 	res := result{Output: out.String(), ExitCode: -1}
 	if cmd.ProcessState != nil {
 		res.ExitCode = cmd.ProcessState.ExitCode()
@@ -71,6 +112,11 @@ func run(ctx context.Context, o runOpts, name string, args ...string) (result, e
 	if cancelled.Load() && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		res.TimedOut = true
 		return res, nil
+	}
+	if cancelled.Load() && errors.Is(err, context.Canceled) {
+		// It exited 0 on its own after SIGTERM, and exec reports the
+		// cancellation instead: the result stands, as for any other exit.
+		err = nil
 	}
 	var exitErr *exec.ExitError
 	if err != nil && !errors.As(err, &exitErr) && !errors.Is(err, exec.ErrWaitDelay) {
@@ -80,6 +126,62 @@ func run(ctx context.Context, o runOpts, name string, args ...string) (result, e
 		return res, err
 	}
 	return res, nil
+}
+
+// sudoTimeout reports whether run can put a command it runs through sudo
+// under timeout(1): timeout takes -k (GNU coreutils, FreeBSD, recent
+// BusyBox) and sudo runs it without a password, which a sudoers file that
+// lists only the helpers does not. Checked once.
+var sudoTimeout = sync.OnceValue(probeSudoTimeout)
+
+// probeSudoTimeout runs timeout through sudo, as run would: `sudo -n -l
+// timeout` also succeeds when timeout needs a password, as long as one of
+// the user's rules does not. sudo logs a try that needs a password as a
+// failed sudo (and mails root under mail_badpass), so it first asks `sudo
+// -n -ll timeout` for the rule that allows timeout, which sudo 1.9.15 and
+// later show, and tries only if that rule is NOPASSWD (!authenticate).
+// Older sudo shows only the command, and then it tries.
+func probeSudoTimeout() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b, err := exec.CommandContext(ctx, "sudo", "-n", "-ll", "timeout").Output()
+	if err != nil {
+		return false
+	}
+	if rule := strings.TrimSpace(string(b)); strings.Contains(rule, "\n") && !strings.Contains(rule, "!authenticate") {
+		return false
+	}
+	return exec.CommandContext(ctx, "sudo", "-n", "--", "timeout", "-k", "1", "1", "true").Run() == nil
+}
+
+// sudoTimeoutRefused is set once sudo refused a command under timeout(1)
+// that the probe allowed: run then does without timeout.
+var sudoTimeoutRefused atomic.Bool
+
+// sudoRefused reports whether a command run through `sudo -n` failed in
+// sudo itself, before the command ran, because sudo wants a password or
+// its rules do not allow the command: sudo then exits with status 1 and
+// writes only its own messages.
+func sudoRefused(res result) bool {
+	if res.ExitCode != 1 {
+		return false
+	}
+	refused := false
+	for _, l := range strings.Split(strings.TrimSpace(res.Output), "\n") {
+		l = strings.TrimSpace(l)
+		if !strings.HasPrefix(l, "sudo: ") && !strings.HasPrefix(l, "Sorry, user ") {
+			return false
+		}
+		for _, s := range []string{"a password is required", "is not allowed to", "may not run"} {
+			refused = refused || strings.Contains(l, s)
+		}
+	}
+	return refused
+}
+
+// ceilSeconds formats d as whole seconds, rounded up, for timeout(1).
+func ceilSeconds(d time.Duration) string {
+	return strconv.FormatInt(int64((d+time.Second-1)/time.Second), 10)
 }
 
 // timeoutFor turns a timeout in seconds from a tool call into a duration:
@@ -157,6 +259,17 @@ func expandPath(p string) string {
 		return filepath.Join(home(), p)
 	}
 	return filepath.Clean(p)
+}
+
+// filePath is expandPath for the file tools. On Windows it also refuses
+// network (UNC) and device paths, however they are written: opening one
+// connects to another host or to a named pipe (see checkLocalPath).
+func filePath(p string) (string, error) {
+	path := expandPath(p)
+	if err := checkLocalPath(path); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 // pathErr adds a hint to permission errors: the tools run unprivileged.

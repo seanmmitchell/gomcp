@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -37,7 +38,8 @@ import (
 // service) sees the same jobs:
 //
 //	<id>.json  metadata   <id>.log  raw terminal output
-//	<id>.exit  exit code  <id>.read offset of the last job_output read
+//	<id>.exit  exit code  <id>.read the read mark: the end of the output
+//	                                the last read returned
 //	<id>.expired  the time limit, once the job was stopped for passing it
 //	next       the next job id
 
@@ -148,6 +150,8 @@ type jobManager struct {
 	// grace is how long a job past its deadline has to end after SIGTERM
 	// before it is sent SIGKILL.
 	grace time.Duration
+
+	marks sync.Mutex // serialises reading and moving the read marks
 
 	mu    sync.Mutex
 	pipes map[int]*pipeJob // pipe jobs started by this process
@@ -329,10 +333,20 @@ func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.
 // anything; the wrapper then changes to the job's directory (in the shell,
 // not with new-session -c, which tmux expands as a format: "#" in a path
 // would change it), runs the command and records its exit code.
+//
+// The wrapper leads the job's process group, so job_kill's signals and C-c
+// reach it too. It handles them with ":" (not "", which the command would
+// inherit as ignored) and so outlives the command. Were it to die, tmux
+// would close the pane and hang up a job that shuts down gracefully or goes
+// on (a reload), and the exit code would be lost. HUP is left alone: when
+// the terminal hangs up (tmux kill-session) only the wrapper, as session
+// leader, gets HUP, and its death passes HUP on to the job. job_kill sends
+// HUP past the wrapper instead (see signal). The wrapper also keeps the
+// terminal open for a job that redirects all its input and output.
 func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 	j.Backend, j.Session = "tmux", fmt.Sprintf("gomcp-%d", j.ID)
 	channel := fmt.Sprintf("gomcp-go-%d", j.ID)
-	script := `tmux wait-for "$1"; exitf="$2"; cd -- "$3" || { echo 1 > "$exitf"; exit 1; }; shift 3; "$@"; echo $? > "$exitf"`
+	script := `tmux wait-for "$1"; exitf="$2"; cd -- "$3" || { echo 1 > "$exitf"; exit 1; }; shift 3; trap : INT TERM QUIT USR1 USR2; "$@"; echo $? > "$exitf"`
 	args := []string{
 		"-f", os.DevNull, "start-server", ";",
 		"set-option", "-g", "remain-on-exit", "on", ";",
@@ -503,24 +517,46 @@ func (m *jobManager) exitState(j jobMeta) (jobState, bool) {
 	return jobState{Exit: &code, Text: fmt.Sprintf("exited %d", code)}, true
 }
 
+// signalName turns tmux's name for the signal that killed a pane's process
+// into SIGKILL and the like: tmux gives a number on Linux, a lower-case name
+// on the BSDs and macOS, and nothing before tmux 3.3.
+func signalName(s string) string {
+	n, err := strconv.Atoi(s)
+	switch {
+	case s == "":
+		return "a signal"
+	case err != nil:
+		return "SIG" + strings.TrimPrefix(strings.ToUpper(s), "SIG")
+	}
+	// Only numbers that are the same on every Unix and CPU: USR1, say, is
+	// 10 on most Linux systems, 16 on MIPS and 30 on macOS.
+	names := map[int]string{1: "HUP", 2: "INT", 3: "QUIT", 6: "ABRT", 9: "KILL", 13: "PIPE", 14: "ALRM", 15: "TERM"}
+	if name, ok := names[n]; ok {
+		return "SIG" + name
+	}
+	return "signal " + s
+}
+
 // liveState asks tmux or the process table about a job that has not
 // recorded an exit code.
 func (m *jobManager) liveState(ctx context.Context, j jobMeta) jobState {
 	switch j.Backend {
 	case "tmux":
-		owned, dead, pid, err := m.pane(ctx, j)
+		p, err := m.pane(ctx, j)
 		switch {
 		case err != nil:
 			if ctx.Err() == nil && tmuxNoSession(err) {
 				return jobState{Text: "gone (its tmux session no longer exists)"}
 			}
 			return jobState{Unknown: true, Text: fmt.Sprintf("unknown (asking tmux failed: %v)", err)}
-		case !owned:
+		case !p.owned:
 			return jobState{Text: "gone (its tmux session no longer exists)"}
-		case dead:
-			return jobState{Text: "ended (killed by a signal)"}
+		case p.dead:
+			// The wrapper ended without recording an exit code: it was
+			// killed (by KILL, say).
+			return jobState{Text: "ended (killed by " + signalName(p.signal) + ")"}
 		}
-		return jobState{Running: true, PID: pid, Text: "running"}
+		return jobState{Running: true, PID: p.pid, Text: "running"}
 	default:
 		m.mu.Lock()
 		_, mine := m.pipes[j.ID]
@@ -545,34 +581,44 @@ func (m *jobManager) liveState(ctx context.Context, j jobMeta) jobState {
 	}
 }
 
+// paneInfo is what tmux says about a job's pane.
+type paneInfo struct {
+	owned, dead bool
+	pid         int
+	signal      string // the signal that killed a dead pane's process, if tmux says
+}
+
 // pane asks tmux about a tmux job's own pane. owned is false when the pane
 // is gone or is no longer the job's: pane ids restart with the tmux server,
 // and a later server (shared by another gomcp, say) may give the same id,
 // or even the same session name, to another job. For a missing target
 // display-message may also succeed with empty fields. Jobs recorded before
 // pane ids were kept are matched by session name alone.
-func (m *jobManager) pane(ctx context.Context, j jobMeta) (owned, dead bool, pid int, err error) {
+func (m *jobManager) pane(ctx context.Context, j jobMeta) (paneInfo, error) {
 	// Space-separated, as in startTmux: no field holds a space (a session
-	// name that did would not be the job's anyway).
-	out, err := m.tmuxCmd(ctx, "display-message", "-p", "-t", j.paneTarget(), "#{session_name} #{pane_dead} #{pane_pid}")
+	// name that did would not be the job's anyway). The signal has a
+	// prefix, as tmux leaves it (and formats it does not know) empty.
+	out, err := m.tmuxCmd(ctx, "display-message", "-p", "-t", j.paneTarget(), "#{session_name} #{pane_dead} #{pane_pid} g#{pane_dead_signal}")
 	if err != nil {
-		return false, false, 0, err
+		return paneInfo{}, err
 	}
 	f := strings.Fields(out)
-	if len(f) != 3 || f[0] != j.Session {
-		return false, false, 0, nil
+	if len(f) != 4 || f[0] != j.Session {
+		return paneInfo{}, nil
 	}
-	pid, _ = strconv.Atoi(f[2])
+	p := paneInfo{dead: f[1] == "1", signal: strings.TrimPrefix(f[3], "g")}
+	p.pid, _ = strconv.Atoi(f[2])
 	if j.Pane != "" {
-		if pid != j.PID {
-			return false, false, 0, nil
+		if p.pid != j.PID {
+			return paneInfo{}, nil
 		}
 	} else if mark, ok := m.sessionMark(ctx, j); ok && mark != m.ownerMark(j.ID) {
 		// Recorded before pane ids were kept: matched by name, unless the
 		// session is marked as another job's.
-		return false, false, 0, nil
+		return paneInfo{}, nil
 	}
-	return true, f[1] == "1", pid, nil
+	p.owned = true
+	return p, nil
 }
 
 // sessionMark returns the tmuxOwner mark of the job's session; ok is false
@@ -592,11 +638,11 @@ func (m *jobManager) ownSession(ctx context.Context, j jobMeta) bool {
 
 // ownPane checks that the job's pane still exists and is the job's.
 func (m *jobManager) ownPane(ctx context.Context, j jobMeta) error {
-	owned, _, _, err := m.pane(ctx, j)
+	p, err := m.pane(ctx, j)
 	if err != nil {
 		return err
 	}
-	if !owned {
+	if !p.owned {
 		return fmt.Errorf("job %d: its tmux session no longer exists", j.ID)
 	}
 	return nil
@@ -629,11 +675,22 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	}
 
 	logPath := m.path(j.ID, ".log")
-	start := int64(0)
-	if o.Offset != nil {
+	m.marks.Lock()
+	mark, err := m.readMark(j.ID)
+	m.marks.Unlock()
+	start := mark
+	switch {
+	case o.Offset != nil:
+		// The read mark is needed only to continue after the last read: an
+		// unreadable one is unknown here, and replaced below.
 		start = max(*o.Offset, 0)
-	} else if b, err := os.ReadFile(m.path(j.ID, ".read")); err == nil {
-		start, _ = strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+		if err != nil {
+			mark = -1
+		}
+	case errors.Is(err, errBadMark):
+		return "", fmt.Errorf("%w: give offset to read from there (0 for all its output), which also resets the mark", err)
+	case err != nil:
+		return "", fmt.Errorf("%w (give offset to read anyway)", err)
 	}
 	// Without Until, waiting ends once new output has arrived and been
 	// quiet for settle, so a REPL's reply is returned whole.
@@ -653,7 +710,6 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 		if !st.Running && j.Backend == "tmux" {
 			m.settleLog(ctx, j)
 		}
-		var err error
 		data, size, skipped, err = readFrom(logPath, start, int64(o.Max)*4)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", err
@@ -673,12 +729,22 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	_ = os.WriteFile(m.path(j.ID, ".read"), []byte(strconv.FormatInt(size, 10)), 0o600)
+	// A cancelled call's reply is never delivered: leave the read mark, so
+	// the next call returns this output.
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	m.advanceMark(j.ID, mark, size)
 
 	text := cleanTerminal(data)
 	header := fmt.Sprintf("[job %d: %s; output bytes %d-%d", j.ID, st.Text, start, size)
 	if skipped > 0 {
 		header += fmt.Sprintf(", first %d new bytes skipped", skipped)
+	}
+	if upto := min(start, size); mark >= 0 && upto > mark {
+		// An offset past output no call has returned (job_input's reply
+		// starts after the input): the mark moves past it, so say so.
+		header += fmt.Sprintf("; %d unread bytes before %d not shown (offset %d shows them)", upto-mark, upto, mark)
 	}
 	if o.Until != nil {
 		if matched {
@@ -692,6 +758,89 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 		text = "(no new output)"
 	}
 	return header + "\n" + clip(strings.TrimRight(text, "\n"), o.Max), nil
+}
+
+// errBadMark is readMark's error for a read mark file that holds no byte
+// offset: an older gomcp, which wrote it in place, died or ran out of disk
+// space between emptying and writing it.
+var errBadMark = errors.New("holds no byte offset")
+
+// readMark returns the job's read mark, or 0 if it has none yet. A mark
+// that cannot be read is an error, never 0, which would return the whole
+// log again. The caller holds m.marks.
+func (m *jobManager) readMark(id int) (int64, error) {
+	for try := 1; ; try++ {
+		b, err := os.ReadFile(m.path(id, ".read"))
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		if err == nil {
+			n, perr := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+			if perr == nil && n >= 0 {
+				return n, nil
+			}
+			err = errBadMark
+		}
+		// Try again first: on Windows the read fails while another gomcp
+		// process replaces the file, and an older gomcp empties it before
+		// it writes it.
+		switch {
+		case try < 5:
+		case err == errBadMark:
+			return 0, fmt.Errorf("job %d's read mark %w", id, err)
+		default:
+			return 0, fmt.Errorf("reading job %d's read mark: %w", id, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// advanceMark moves the job's read mark from mark, where this call's read
+// started, to size, where the output it returns ends. If another call has
+// moved the mark meanwhile, it is left alone: that call may have been
+// abandoned before its reply was delivered, or this one may be, and output
+// is better shown twice than never. A mark that holds no offset is
+// replaced, so reads without an offset work again.
+func (m *jobManager) advanceMark(id int, mark, size int64) {
+	m.marks.Lock()
+	defer m.marks.Unlock()
+	cur, err := m.readMark(id)
+	if !errors.Is(err, errBadMark) && (err != nil || cur != mark || size <= cur) {
+		return
+	}
+	// Not for a job that another call has just removed.
+	if _, err := os.Stat(m.path(id, ".json")); err != nil {
+		return
+	}
+	_ = writeAtomic(m.path(id, ".read"), []byte(strconv.FormatInt(size, 10)))
+}
+
+// writeAtomic replaces path with data through a temporary file and a
+// rename, so a reader in this or another gomcp process sees the old
+// content or the new, never a torn file.
+func writeAtomic(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		// On Windows the rename fails while another process has the file
+		// open: try again for a moment.
+		for try := 1; ; try++ {
+			if err = os.Rename(f.Name(), path); err == nil || try == 5 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+	}
+	return err
 }
 
 // settleLog waits until a finished tmux job's last output is in its log.
@@ -848,18 +997,32 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 	}
 	msg := ""
 	if st.Running {
-		if err := signalGroup(st.PID, sig); err != nil {
+		sent, err := m.signal(ctx, j, st.PID, sig)
+		if err != nil {
 			return "", fmt.Errorf("signalling job %d: %w", j.ID, err)
 		}
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			if st = m.state(ctx, j); !st.Running {
-				break
+		// USR1 and USR2 usually ask a program to report or reload, not to
+		// end: look once, after a moment. Other signals usually end it.
+		ends := sig != "USR1" && sig != "USR2"
+		switch {
+		case !sent:
+			st = m.state(ctx, j)
+		case ends:
+			for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+				if st = m.state(ctx, j); !st.Running || !time.Now().Before(deadline) {
+					break
+				}
 			}
-			time.Sleep(100 * time.Millisecond)
+		default:
+			time.Sleep(200 * time.Millisecond)
+			st = m.state(ctx, j)
 		}
-		msg = fmt.Sprintf("sent SIG%s to job %d; now %s", sig, j.ID, st.Text)
-		if st.Running {
+		if sent {
+			msg = fmt.Sprintf("sent SIG%s to job %d; now %s", sig, j.ID, st.Text)
+		} else {
+			msg = fmt.Sprintf("job %d has no process besides its wrapper shell to send SIG%s to (its command may run in a process group of its own); now %s", j.ID, sig, st.Text)
+		}
+		if st.Running && sent && ends {
 			msg += " (try signal KILL)"
 		}
 	} else {
@@ -875,6 +1038,74 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 	return msg, nil
 }
 
+// signal sends sig to the job's process group, led by pid. A tmux job's
+// group is led by its wrapper (see startTmux), which must not get HUP from
+// job_kill: the job may handle HUP (a reload) and go on, but the wrapper
+// would die, and the job would be taken for ended and lose its terminal.
+// HUP goes to the rest of the group instead; sent is false if the group
+// held nothing else.
+func (m *jobManager) signal(ctx context.Context, j jobMeta, pid int, sig string) (sent bool, err error) {
+	if j.Backend != "tmux" || sig != "HUP" {
+		return true, signalGroup(pid, sig)
+	}
+	pids, err := groupMembers(ctx, pid)
+	if err != nil {
+		return false, fmt.Errorf("listing the job's processes: %w", err)
+	}
+	for _, p := range pids {
+		if p == pid {
+			continue
+		}
+		if proc, err := os.FindProcess(p); err == nil {
+			_ = proc.Signal(syscall.SIGHUP) // it may have ended meanwhile
+			_ = proc.Release()
+		}
+		sent = true
+	}
+	return sent, nil
+}
+
+// groupMembers lists the processes in process group pgid (Unix).
+func groupMembers(ctx context.Context, pgid int) ([]int, error) {
+	want := strconv.Itoa(pgid)
+	var pids []int
+	if runtime.GOOS == "linux" {
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			pid, err := strconv.Atoi(e.Name())
+			if err != nil {
+				continue
+			}
+			b, err := os.ReadFile("/proc/" + e.Name() + "/stat")
+			if err != nil {
+				continue // ended meanwhile
+			}
+			// The command name in parentheses may hold spaces; the fields
+			// after it are the state, the parent and the process group.
+			s := string(b)
+			if f := strings.Fields(s[strings.LastIndexByte(s, ')')+1:]); len(f) > 2 && f[2] == want {
+				pids = append(pids, pid)
+			}
+		}
+		return pids, nil
+	}
+	out, err := output(ctx, runOpts{Timeout: 10 * time.Second, Max: 8 << 20}, "ps", "-A", "-o", "pid=", "-o", "pgid=")
+	if err != nil {
+		return nil, err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Fields(line); len(f) == 2 && f[1] == want {
+			if pid, err := strconv.Atoi(f[0]); err == nil {
+				pids = append(pids, pid)
+			}
+		}
+	}
+	return pids, nil
+}
+
 func (m *jobManager) removeJob(ctx context.Context, j jobMeta) {
 	// Only the job's own session is ended: one of the same name may belong
 	// to another gomcp on the same tmux socket. Its mark says so even when
@@ -887,9 +1118,20 @@ func (m *jobManager) removeJob(ctx context.Context, j jobMeta) {
 }
 
 func (m *jobManager) removeFiles(id int) {
-	for _, ext := range []string{".log", ".exit", ".read", ".expired", ".json"} {
+	// Not while advanceMark writes the read mark, which it would leave behind.
+	m.marks.Lock()
+	defer m.marks.Unlock()
+	for _, ext := range []string{".log", ".exit", ".read", ".expired"} {
 		_ = os.Remove(m.path(id, ext))
 	}
+	// writeAtomic's temporary files, left by a gomcp that died mid-write.
+	entries, _ := os.ReadDir(m.dir)
+	for _, e := range entries {
+		if tmp, _ := filepath.Match(strconv.Itoa(id)+".read.*.tmp", e.Name()); tmp {
+			_ = os.Remove(filepath.Join(m.dir, e.Name()))
+		}
+	}
+	_ = os.Remove(m.path(id, ".json"))
 }
 
 // list returns every job, oldest first.
@@ -969,8 +1211,12 @@ func (m *jobManager) watch(ctx context.Context, interval time.Duration, log *slo
 
 // expire stops the running jobs that are past their deadline and returns
 // them: SIGTERM to each job's process group, then SIGKILL to those still
-// running after m.grace. A job whose state is unknown is left for a later
-// check: it is never signalled (see jobState).
+// running after m.grace. A job an earlier check sent SIGTERM to m.grace or
+// more ago gets SIGKILL at once: that check may have ended before it could
+// send it (its gomcp exited, or the job_list call that ran it ended), and
+// a tmux job's wrapper outlives SIGTERM, so a job that ignores it would run
+// on. A job whose state is unknown is left for a later check: it is never
+// signalled (see jobState).
 func (m *jobManager) expire(ctx context.Context) []jobMeta {
 	now := time.Now()
 	var stopped []jobMeta
@@ -986,13 +1232,23 @@ func (m *jobManager) expire(ctx context.Context) []jobMeta {
 		if !st.Running || st.Unknown {
 			continue
 		}
-		// Marked first, so whoever sees the job end learns why.
+		// Marked first, so whoever sees the job end learns why. The marker
+		// is written once: its time is when the job first got SIGTERM.
 		marker := m.path(j.ID, ".expired")
-		if err := os.WriteFile(marker, []byte(FormatDuration(j.limit())+"\n"), 0o600); err != nil {
+		sig, marked := "TERM", false
+		if fi, err := os.Stat(marker); err == nil {
+			if now.Sub(fi.ModTime()) >= m.grace {
+				sig = "KILL"
+			}
+		} else if err := os.WriteFile(marker, []byte(FormatDuration(j.limit())+"\n"), 0o600); err != nil {
 			continue
+		} else {
+			marked = true
 		}
-		if err := signalGroup(st.PID, "TERM"); err != nil {
-			_ = os.Remove(marker)
+		if err := signalGroup(st.PID, sig); err != nil {
+			if marked {
+				_ = os.Remove(marker)
+			}
 			continue
 		}
 		stopped = append(stopped, j)

@@ -78,7 +78,7 @@ func TestWaitURLRedirectAndInsecure(t *testing.T) {
 // tail runs a fileTail check by hand.
 func tail(t *testing.T, path string, pattern string, existing bool) waitCheck {
 	t.Helper()
-	check, _, err := waitFile(waitIn{File: path, Pattern: pattern, Existing: existing}, regexp.MustCompile(pattern))
+	check, _, err := waitFile(waitIn{File: path, Pattern: pattern, Existing: existing}, regexp.MustCompile(pattern), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
