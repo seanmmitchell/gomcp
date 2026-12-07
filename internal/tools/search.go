@@ -264,7 +264,7 @@ func (w *walker) walk(dir walkDir, path string, depth int) error {
 var errEnough = errors.New("enough results")
 
 func (r *registry) findFiles(ctx context.Context, in findIn) (string, error) {
-	root, err := filePath(in.Path)
+	root, err := filePathIn(r.dir(ctx), in.Path)
 	if err != nil {
 		return "", err
 	}
@@ -386,7 +386,7 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 		maxResults = 200
 	}
 	maxResults = min(maxResults, maxSearchResults)
-	root, err := filePath(in.Path)
+	root, err := filePathIn(r.dir(ctx), in.Path)
 	if err != nil {
 		return "", err
 	}

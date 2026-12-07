@@ -27,7 +27,7 @@ func TestCommands(t *testing.T) {
 		t.Errorf("token: %d %q", code, out)
 	}
 	code, out, _ := runArgs("tools", "--read-only")
-	if code != 0 || !strings.Contains(out, "guest_health") || strings.Count(out, "\n") != 21 {
+	if code != 0 || !strings.Contains(out, "guest_health") || strings.Count(out, "\n") != 24 { // a header and every tool, the session tools too (off)
 		t.Errorf("tools: %d\n%s", code, out)
 	}
 	if !strings.Contains(out, "bash            no") {

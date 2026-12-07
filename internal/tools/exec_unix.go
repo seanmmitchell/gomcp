@@ -149,3 +149,7 @@ func processStartID(pid int) (string, bool) {
 
 // connRefused reports whether a dial failed because nothing listens there.
 func connRefused(err error) bool { return errors.Is(err, syscall.ECONNREFUSED) }
+
+// quoteArgs does nothing here (see the Windows version): the arguments
+// reach the program as they are.
+func quoteArgs(*exec.Cmd) {}

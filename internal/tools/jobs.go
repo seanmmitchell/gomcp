@@ -68,6 +68,24 @@ type jobMeta struct {
 	// (see startTmux): once it is in the log, so is all the command's
 	// output. Empty for pipe jobs and in jobs started by older versions.
 	EndMark string `json:"end_mark,omitempty"`
+	// AgentSession is the gomcp session (stateful mode) that started the job.
+	AgentSession string `json:"agent_session,omitempty"`
+	// TmuxSocket identifies the server that owns the job when other gomcp processes share its data directory.
+	TmuxSocket string `json:"tmux_socket,omitempty"`
+
+	// argv, when set, runs the job instead of the shell with Command: a
+	// session's shell (see sessionArgv). Not saved.
+	argv []string
+	// Session metadata for shells that do not use the POSIX wrapper.
+	vars []string
+}
+
+// commandLine is what the job runs: the shell with its command, or argv.
+func (j jobMeta) commandLine(shell []string) []string {
+	if len(j.argv) > 0 {
+		return j.argv
+	}
+	return append(append([]string{}, shell...), j.Command)
 }
 
 // limit is the job's time limit, or 0 for none.
@@ -303,6 +321,18 @@ func (m *jobManager) tmuxCmd(ctx context.Context, args ...string) (string, error
 // start launches command in the background. A positive limit is the time
 // it may run before expire stops it; 0 is no limit.
 func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.Duration) (jobMeta, error) {
+	return m.startIn(ctx, command, cwd, limit, jobLaunch{})
+}
+
+// jobLaunch supplies session metadata or builds the shell wrapper with a
+// job-owned handoff marker after the job ID has been allocated.
+type jobLaunch struct {
+	session string
+	vars    []string
+	argv    func(ready string) []string
+}
+
+func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit time.Duration, launch jobLaunch) (jobMeta, error) {
 	// Absolute, so a tmux job (which changes to it from its pane's own
 	// start directory) and a pipe job resolve it the same way.
 	if abs, err := filepath.Abs(cwd); err == nil {
@@ -315,7 +345,10 @@ func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.
 	if err != nil {
 		return jobMeta{}, fmt.Errorf("allocating a job: %w", err)
 	}
-	j := jobMeta{ID: id, Command: command, Cwd: cwd, Started: time.Now().UTC()}
+	j := jobMeta{ID: id, Command: command, Cwd: cwd, Started: time.Now().UTC(), AgentSession: launch.session, vars: launch.vars}
+	if launch.argv != nil {
+		j.argv = launch.argv(m.path(id, ".ready"))
+	}
 	if limit > 0 {
 		d := j.Started.Add(limit)
 		j.Deadline = &d
@@ -370,6 +403,9 @@ func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.
 // does not start with a digit) and cleanTerminal removes.
 func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 	j.Backend, j.Session = "tmux", fmt.Sprintf("gomcp-%d", j.ID)
+	if j.AgentSession != "" {
+		j.TmuxSocket = m.socket
+	}
 	j.EndMark = "gomcp-end-" + rand.Text()
 	channel := fmt.Sprintf("gomcp-go-%d", j.ID)
 	script := `tmux wait-for "$1"; exitf=$2 logf=$3 endm=$4; ` +
@@ -384,7 +420,11 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 		"new-session", "-d", "-s", j.Session, "-x", "200", "-y", "50",
 	}
 	cmd := []string{"sh", "-c", script, "sh", channel, m.path(j.ID, ".exit"), m.path(j.ID, ".log"), j.EndMark, j.Cwd}
-	cmd = append(append(cmd, m.shell...), j.Command)
+	if len(j.vars) != 0 {
+		cmd = append(cmd, "env")
+		cmd = append(cmd, j.vars...)
+	}
+	cmd = append(cmd, j.commandLine(m.shell)...)
 	for _, a := range cmd {
 		args = append(args, tmuxArg(a))
 	}
@@ -454,8 +494,15 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(m.shell[0], append(append([]string{}, m.shell[1:]...), j.Command)...)
+	argv := j.commandLine(m.shell)
+	cmd := exec.Command(argv[0], argv[1:]...)
+	if len(j.argv) > 0 {
+		quoteArgs(cmd) // the session wrapper, in an MSYS shell on Windows (see quoteArgs)
+	}
 	cmd.Dir = j.Cwd
+	if len(j.vars) != 0 {
+		cmd.Env = append(cmd.Environ(), j.vars...)
+	}
 	cmd.Stdout, cmd.Stderr = logf, logf
 	setProcessGroup(cmd)
 	stdin, err := cmd.StdinPipe()
@@ -1174,7 +1221,7 @@ func (m *jobManager) removeFiles(id int) {
 	// Not while advanceMark writes the read mark, which it would leave behind.
 	m.marks.Lock()
 	defer m.marks.Unlock()
-	for _, ext := range []string{".log", ".exit", ".read", ".expired"} {
+	for _, ext := range []string{".log", ".exit", ".read", ".expired", ".ready"} {
 		_ = os.Remove(m.path(id, ext))
 	}
 	// writeAtomic's temporary files, left by a gomcp that died mid-write.
@@ -1189,7 +1236,20 @@ func (m *jobManager) removeFiles(id int) {
 
 // list returns every job, oldest first.
 func (m *jobManager) list() []jobMeta {
-	entries, _ := os.ReadDir(m.dir)
+	jobs, _ := m.readJobs()
+	return jobs
+}
+
+// Cleanup also needs to know if the list is incomplete.
+func (m *jobManager) readJobs() ([]jobMeta, error) {
+	entries, err := os.ReadDir(m.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var readErr error
 	var jobs []jobMeta
 	for _, e := range entries {
 		name, ok := strings.CutSuffix(e.Name(), ".json")
@@ -1202,10 +1262,31 @@ func (m *jobManager) list() []jobMeta {
 		}
 		if j, err := m.load(id); err == nil {
 			jobs = append(jobs, j)
+		} else if _, statErr := os.Stat(m.path(id, ".json")); !errors.Is(statErr, os.ErrNotExist) {
+			readErr = fmt.Errorf("reading job %d: %w", id, err)
 		}
 	}
 	sort.Slice(jobs, func(a, b int) bool { return jobs[a].ID < jobs[b].ID })
-	return jobs
+	return jobs, readErr
+}
+
+// sessionJobsInUse includes jobs that cannot currently be confirmed finished.
+func (m *jobManager) sessionJobsInUse(ctx context.Context, id string) ([]string, error) {
+	jobs, err := m.readJobs()
+	var ids []string
+	for _, j := range jobs {
+		if j.AgentSession != id {
+			continue
+		}
+		owner := m
+		if j.Backend == "tmux" && j.TmuxSocket != "" && j.TmuxSocket != m.socket {
+			owner = newJobManager(m.dir, j.TmuxSocket, "tmux", m.shell)
+		}
+		if st := owner.state(ctx, j); st.Running || st.Unknown {
+			ids = append(ids, strconv.Itoa(j.ID))
+		}
+	}
+	return ids, err
 }
 
 // maxID is the highest job id with a metadata file, or 0.

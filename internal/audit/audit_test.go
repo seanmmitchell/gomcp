@@ -20,8 +20,8 @@ func TestSQLite(t *testing.T) {
 			t.Errorf("database file mode = %v (%v), want 0600", fi.Mode().Perm(), err)
 		}
 	}
-	if applied, version, err := st.Migrated(context.Background()); err != nil || len(applied) != 2 || version != 2 {
-		t.Errorf("a new database: applied %v, version %d (%v); want 1 and 2", applied, version, err)
+	if applied, version, err := st.Migrated(context.Background()); err != nil || len(applied) != 3 || version != 3 {
+		t.Errorf("a new database: applied %v, version %d (%v); want 1 to 3", applied, version, err)
 	}
 	if st.Shared() {
 		t.Error("a SQLite store says other hosts share it")
@@ -36,8 +36,8 @@ func TestSQLite(t *testing.T) {
 	if err != nil || len(recs) != 2+3 { // exercise pruned two of four
 		t.Fatalf("after reopening: %d records (%v), want 5", len(recs), err)
 	}
-	if applied, version, err := st.Migrated(context.Background()); err != nil || len(applied) != 0 || version != 2 {
-		t.Errorf("after reopening: applied %v, version %d (%v); want none, 2", applied, version, err)
+	if applied, version, err := st.Migrated(context.Background()); err != nil || len(applied) != 0 || version != 3 {
+		t.Errorf("after reopening: applied %v, version %d (%v); want none, 3", applied, version, err)
 	}
 }
 
@@ -185,7 +185,7 @@ func exercise(t *testing.T, st *Store) {
 		{Started: now.Add(-48 * time.Hour), Duration: time.Second, Host: "old-host", Tool: "bash", Args: `{"command":"apt update"}`, OK: true, Output: "done"},
 		{Started: now.Add(-47 * time.Hour), Duration: time.Second, Host: "kali", Tool: "list_directory", Args: `{"path":"/srv"}`, OK: true},
 		{Started: now.Add(-time.Hour), Duration: 1500 * time.Millisecond, Host: "kali", Tool: "read_file", Args: `{"path":"/etc/shadow"}`, Error: "permission denied", Client: "claude-code 2.1", Transport: "stdio", Remote: "192.0.2.7:51000"},
-		{Started: now, Duration: 20 * time.Millisecond, Host: "kali", Tool: "bash", Args: `{"command":"echo 100%_DONE"}`, OK: true, Output: "a long output that is cut", Session: "s1", Transport: "http"},
+		{Started: now, Duration: 20 * time.Millisecond, Host: "kali", Tool: "bash", Args: `{"command":"echo 100%_DONE"}`, OK: true, Output: "a long output that is cut", Session: "s1", Transport: "http", AgentSession: "0a1b2c3d"},
 	}
 	for _, c := range calls {
 		if err := st.Record(ctx, c); err != nil {
@@ -205,7 +205,7 @@ func exercise(t *testing.T, st *Store) {
 		t.Fatalf("all, newest first = %+v", all)
 	}
 	newest := all[0]
-	if !newest.Started.Equal(now) || newest.Duration != 20*time.Millisecond || newest.Session != "s1" || newest.Transport != "http" {
+	if !newest.Started.Equal(now) || newest.Duration != 20*time.Millisecond || newest.Session != "s1" || newest.Transport != "http" || newest.AgentSession != "0a1b2c3d" {
 		t.Errorf("round trip lost fields: %+v", newest)
 	}
 	if !strings.HasPrefix(newest.Output, "a long out") || !strings.Contains(newest.Output, "more bytes not stored") {
@@ -217,6 +217,9 @@ func exercise(t *testing.T, st *Store) {
 	}
 	if got := q(tools.AuditQuery{Tool: "bash"}); len(got) != 2 {
 		t.Errorf("tool filter: %d", len(got))
+	}
+	if got := q(tools.AuditQuery{AgentSession: "0a1b2c3d"}); len(got) != 1 || got[0].Tool != "bash" || got[0].AgentSession != "0a1b2c3d" {
+		t.Errorf("session filter: %+v", got)
 	}
 	if got := q(tools.AuditQuery{Host: "kali", Since: now.Add(-2 * time.Hour)}); len(got) != 2 {
 		t.Errorf("host and since: %d", len(got))

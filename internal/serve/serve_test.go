@@ -125,8 +125,8 @@ func TestHandlerAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Tools) != len(tools.Names) {
-		t.Errorf("%d tools over HTTP, want %d", len(list.Tools), len(tools.Names))
+	if len(list.Tools) != len(tools.Names)-3 { // all but the session tools of stateful mode
+		t.Errorf("%d tools over HTTP, want %d", len(list.Tools), len(tools.Names)-3)
 	}
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "guest_health"})
 	if err != nil || res.IsError {

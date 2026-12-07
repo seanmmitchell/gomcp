@@ -111,7 +111,44 @@ type Config struct {
 	// CIDRs, host names (allowed whatever they resolve to) or "*" for any.
 	// CheckWaitHosts validates them.
 	WaitHosts []string
+	// Mode is ModeStateless (the default: every call stands alone) or
+	// ModeStateful: agents open a session with session_start and pass its
+	// id to every other tool; the session has a workspace directory and
+	// keeps the working directory and exported variables of its bash calls
+	// (see sessions.go).
+	Mode string
+	// WorkspaceDir is where stateful mode creates each session's workspace,
+	// WorkspaceDir/<id>. Default ~/gomcp-workspaces; there is none without
+	// a home directory.
+	WorkspaceDir string
+	// SessionIdle closes a session unused for this long (see
+	// WatchSessions), and removes the record of one closed this long ago.
+	// Default 7 days; negative for never.
+	SessionIdle time.Duration
 }
+
+// The modes of Config.Mode.
+const (
+	ModeStateless = "stateless"
+	ModeStateful  = "stateful"
+)
+
+// WorkspaceDir is the absolute directory stateful mode creates the
+// sessions' workspaces in: cfg.WorkspaceDir or its default. "" without a
+// home directory, where it must be set.
+func WorkspaceDir(cfg Config) string {
+	dir := cfg.withDefaults().WorkspaceDir
+	if dir == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		return abs
+	}
+	return dir
+}
+
+// stateful reports whether c serves sessions.
+func (c Config) stateful() bool { return c.Mode == ModeStateful }
 
 func (c Config) withDefaults() Config {
 	if c.MaxOutput <= 0 {
@@ -149,6 +186,15 @@ func (c Config) withDefaults() Config {
 	if c.Logger == nil {
 		c.Logger = slog.New(slog.DiscardHandler)
 	}
+	if c.Mode == "" {
+		c.Mode = ModeStateless
+	}
+	if h, err := os.UserHomeDir(); c.WorkspaceDir == "" && err == nil && h != "" {
+		c.WorkspaceDir = filepath.Join(h, "gomcp-workspaces")
+	}
+	if c.SessionIdle == 0 {
+		c.SessionIdle = 7 * 24 * time.Hour
+	}
 	return c
 }
 
@@ -161,14 +207,16 @@ type Info struct {
 }
 
 // Mutating lists the tools --read-only turns off (with job_output and
-// job_list, which need bash).
-var Mutating = []string{"bash", "job_input", "job_kill", "write_file", "edit_file"}
+// job_list, which need bash). session_close is one: it deletes what a
+// session kept; sessions on a read-only server end by idle expiry.
+var Mutating = []string{"bash", "job_input", "job_kill", "write_file", "edit_file", "session_close"}
 
 // Names lists every tool in the order they are registered.
 var Names = []string{
 	"guest_health", "bash", "job_output", "job_input", "job_kill", "job_list", "wait_for",
 	"read_file", "write_file", "edit_file", "list_directory", "file_info", "find_files", "search_text",
 	"list_processes", "service_status", "journal", "network_info", "list_packages", "audit_log",
+	"session_start", "session_list", "session_close",
 }
 
 // Register adds the enabled tools to s and returns their names. It fails on
@@ -178,6 +226,11 @@ func Register(s *mcp.Server, cfg Config) ([]string, error) {
 	case "", "auto", "tmux", "pipe":
 	default:
 		return nil, fmt.Errorf("job backend %q: use auto, tmux or pipe", cfg.JobBackend)
+	}
+	switch cfg.Mode {
+	case "", ModeStateless, ModeStateful:
+	default:
+		return nil, fmt.Errorf("mode %q: use %s or %s", cfg.Mode, ModeStateless, ModeStateful)
 	}
 	if cfg.JobBackend == "tmux" && !have("tmux") {
 		return nil, fmt.Errorf("job backend tmux: tmux is not installed")
@@ -189,8 +242,20 @@ func Register(s *mcp.Server, cfg Config) ([]string, error) {
 		if !slices.Contains(Names, d) {
 			return nil, fmt.Errorf("unknown tool %q (tools: %s)", d, strings.Join(Names, ", "))
 		}
+		if cfg.Mode == ModeStateful && strings.HasPrefix(d, "session_") {
+			return nil, fmt.Errorf("%s cannot be turned off in stateful mode: the other tools need a session", d)
+		}
 	}
 	r := newRegistry(s, cfg)
+	if s != nil && r.cfg.stateful() && r.enabled("bash", true) {
+		if r.cfg.WorkspaceDir == "" {
+			return nil, errors.New("stateful mode needs a directory for the sessions' workspaces: there is no home directory, so set --workspace-dir")
+		}
+		if !posixShell(r.cfg.Shell) {
+			r.cfg.Logger.Warn("stateful mode: the shell is not a POSIX shell, so sessions keep no cd or exported variables between bash calls; "+
+				"--shell with bash -lc (on Windows, Git Bash's bin\\bash.exe) keeps them", "shell", strings.Join(r.cfg.Shell, " "))
+		}
+	}
 	r.addAll()
 	var names []string
 	for _, i := range r.infos {
@@ -199,6 +264,40 @@ func Register(s *mcp.Server, cfg Config) ([]string, error) {
 		}
 	}
 	return names, nil
+}
+
+// WatchSessions closes, in stateful mode, the sessions left unused for
+// their idle limit (cfg.SessionIdle of the server that started them),
+// checking every minute until ctx ends; it removes the records of sessions
+// closed that long ago, and the call records of bash calls that a gomcp
+// that died left behind. It covers the sessions of every gomcp process
+// that shares cfg's data directory. In stateless mode it returns at once:
+// sessions then keep their variables until a stateful gomcp runs again.
+func WatchSessions(ctx context.Context, cfg Config) {
+	r := newRegistry(nil, cfg)
+	if !r.cfg.stateful() {
+		return
+	}
+	idle := max(r.cfg.SessionIdle, 0)
+	// A call record without a deadline is older than any call that can
+	// still be running.
+	stale := r.cfg.MaxTimeout + time.Hour
+	busy := func(id string) bool {
+		jobs, err := r.jobs.sessionJobsInUse(ctx, id)
+		return err != nil || len(jobs) != 0
+	}
+	tick := time.NewTicker(time.Minute)
+	defer tick.Stop()
+	for {
+		for _, id := range r.sessions.sweep(time.Now(), idle, stale, busy) {
+			r.cfg.Logger.Info("session expired", "session", id, "idle", FormatDuration(idle))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 // WatchJobs stops background jobs that pass their time limit, checking
@@ -225,6 +324,8 @@ type registry struct {
 	infos  []Info
 	jobs   *jobManager
 	host   string
+	// sessions is the session store (stateful mode; unused otherwise).
+	sessions *sessionStore
 }
 
 func newRegistry(s *mcp.Server, cfg Config) *registry {
@@ -235,6 +336,8 @@ func newRegistry(s *mcp.Server, cfg Config) *registry {
 		cfg:    cfg,
 		jobs:   newJobManager(filepath.Join(cfg.DataDir, "jobs"), cfg.TmuxSocket, cfg.JobBackend, cfg.Shell),
 		host:   host,
+
+		sessions: newSessionStore(filepath.Join(cfg.DataDir, "sessions"), cfg.WorkspaceDir, cfg.SessionIdle),
 	}
 }
 
@@ -250,6 +353,7 @@ func (r *registry) addAll() {
 	r.addNetwork()
 	r.addPackages()
 	r.addAudit()
+	r.addSessions()
 	sort.SliceStable(r.infos, func(a, b int) bool {
 		return slices.Index(Names, r.infos[a].Name) < slices.Index(Names, r.infos[b].Name)
 	})
@@ -264,6 +368,11 @@ func (r *registry) enabled(name string, mutating bool) bool {
 	}
 	if name == "audit_log" && r.cfg.Audit == nil {
 		return false
+	}
+	if strings.HasPrefix(name, "session_") {
+		// Served in stateful mode only, and there always: without them
+		// no other tool can be called.
+		return r.cfg.stateful()
 	}
 	return !slices.Contains(r.cfg.Disabled, name)
 }
@@ -298,6 +407,18 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 			t.Annotations.DestructiveHint = ptr(true)
 		}
 	}
+	// In stateful mode every tool but session_start and session_list needs
+	// the caller's session as its session argument, which add checks: the
+	// tool finds the session in its context (see sessionFrom).
+	free := slices.Contains(sessionFree, t.Name)
+	inSession := r.cfg.stateful() && !free
+	if r.cfg.stateful() {
+		schema, err := sessionSchema[In](free, r.enabled("bash", true))
+		if err != nil {
+			panic(fmt.Sprintf("tool %s: %v", t.Name, err)) // a tool's input type is wrong
+		}
+		t.InputSchema = schema
+	}
 	log, max := r.cfg.Logger, r.cfg.MaxOutput
 	mcp.AddTool(r.server, t, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 		ctx, cancelReq := linkRequest(ctx)
@@ -311,13 +432,39 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 		if err == nil {
 			err = argErr
 		}
+		// The session the call is recorded under: the caller's, or for
+		// session_start the one it starts, whose id is reserved now so the
+		// record carries it.
+		var session string
+		switch {
+		case inSession:
+			session = sessionArg(req)
+			if err == nil {
+				ctx, err = r.useSession(ctx, session)
+				if err == nil {
+					defer ctx.Value(sessionKey{}).(sessionUse).release()
+				}
+			}
+		case t.Name == "session_start" && r.cfg.stateful():
+			if err == nil {
+				session, err = r.sessions.reserve()
+				ctx = context.WithValue(ctx, newSessionKey{}, newSession{id: session, client: clientName(req)})
+			}
+		case r.cfg.stateful():
+			if a := sessionArg(req); validSessionID(a) {
+				session = a
+			}
+		}
 		// The call is recorded before it runs, so it leaves a trace even
 		// if gomcp dies during it. With --audit-required it does not run
 		// unless that worked. (audit_log, which only reads the log, is
 		// recorded when it ends: it would list itself as running.)
-		rec := r.record(req, t.Name, args, start, err == nil && t.Name != "audit_log")
+		rec := r.record(req, t.Name, args, session, start, err == nil && t.Name != "audit_log")
 		if err == nil && rec != nil {
 			err = rec.err
+			if err != nil && t.Name == "session_start" {
+				r.sessions.discard(session) // not started
+			}
 		}
 		if err == nil {
 			// Cancelled while its start was being recorded: too late to
@@ -352,10 +499,15 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 		// Record before logging: a log write that fails or kills gomcp
 		// (stderr gone with the SSH client) must not cost the record.
 		rec.finish(elapsed, out, err)
+		attrs := []any{"tool", t.Name}
+		if session != "" {
+			attrs = append(attrs, "session", clipLine(session, 64))
+		}
+		attrs = append(attrs, "args", clip(args, 512), "duration", elapsed.Round(time.Millisecond), "bytes", len(out))
 		if err != nil {
-			log.Warn("tool call failed", "tool", t.Name, "args", clip(args, 512), "duration", elapsed.Round(time.Millisecond), "bytes", len(out), "error", clip(err.Error(), 1024))
+			log.Warn("tool call failed", append(attrs, "error", clip(err.Error(), 1024))...)
 		} else {
-			log.Info("tool call", "tool", t.Name, "args", clip(args, 512), "duration", elapsed.Round(time.Millisecond), "bytes", len(out))
+			log.Info("tool call", attrs...)
 		}
 		if err != nil {
 			return nil, nil, err
@@ -399,7 +551,7 @@ const RemoteHeader = "X-Gomcp-Remote-Addr"
 // two steps (CallStarter), the start is written now, before the tool runs.
 // If that fails the call runs anyway and is recorded whole when it ends,
 // unless Config.AuditRequired refuses it (the error is set).
-func (r *registry) record(req *mcp.CallToolRequest, tool, args string, start time.Time, early bool) *auditCall {
+func (r *registry) record(req *mcp.CallToolRequest, tool, args, session string, start time.Time, early bool) *auditCall {
 	if r.cfg.Audit == nil {
 		return nil
 	}
@@ -411,6 +563,8 @@ func (r *registry) record(req *mcp.CallToolRequest, tool, args string, start tim
 		Transport: r.cfg.Transport,
 		Remote:    r.cfg.Remote,
 		PID:       os.Getpid(),
+
+		AgentSession: clipLine(session, 64),
 	}
 	if req != nil {
 		if req.Extra != nil && req.Extra.Header != nil {
@@ -420,10 +574,8 @@ func (r *registry) record(req *mcp.CallToolRequest, tool, args string, start tim
 		}
 		if req.Session != nil {
 			c.Session = req.Session.ID()
-			if p := req.Session.InitializeParams(); p != nil && p.ClientInfo != nil {
-				// The client names itself: keep the name, not a payload.
-				c.Client = clipLine(strings.TrimSpace(p.ClientInfo.Name+" "+p.ClientInfo.Version), 256)
-			}
+			// The client names itself: keep the name, not a payload.
+			c.Client = clientName(req)
 		}
 	}
 	a := &auditCall{r: r, rec: c}

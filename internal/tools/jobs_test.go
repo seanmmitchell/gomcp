@@ -41,6 +41,7 @@ func (m *memAudit) Query(_ context.Context, q AuditQuery) ([]CallRecord, error) 
 		switch {
 		case q.ID != 0 && c.ID != q.ID,
 			q.Tool != "" && c.Tool != q.Tool,
+			q.AgentSession != "" && c.AgentSession != q.AgentSession,
 			q.Failed && c.OK,
 			!q.Since.IsZero() && c.Started.Before(q.Since),
 			q.Contains != "" && !strings.Contains(c.Args+c.Output+c.Error, q.Contains):

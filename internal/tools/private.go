@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -73,8 +74,8 @@ func (r *registry) private() privateState {
 
 // toolPath is filePath for the file tools: on a server without bash it
 // also refuses gomcp's private state.
-func (r *registry) toolPath(p string) (string, error) {
-	path, err := filePath(p)
+func (r *registry) toolPath(ctx context.Context, p string) (string, error) {
+	path, err := filePathIn(r.dir(ctx), p)
 	if err != nil {
 		return "", err
 	}

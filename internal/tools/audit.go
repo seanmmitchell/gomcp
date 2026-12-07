@@ -19,20 +19,23 @@ import (
 
 // CallRecord is one tool call in the audit log.
 type CallRecord struct {
-	ID        int64
-	Started   time.Time
-	Duration  time.Duration
-	Host      string
-	Tool      string
-	Args      string // the arguments the call ran with, as JSON
-	OK        bool
-	Error     string
-	Output    string // possibly shortened by the store
-	Client    string // MCP client name and version
-	Session   string // MCP session id (HTTP)
-	Remote    string // client address
-	Transport string // stdio or http
-	PID       int    // the gomcp process that ran the call
+	ID       int64
+	Started  time.Time
+	Duration time.Duration
+	Host     string
+	Tool     string
+	Args     string // the arguments the call ran with, as JSON
+	OK       bool
+	Error    string
+	Output   string // possibly shortened by the store
+	Client   string // MCP client name and version
+	Session  string // MCP session id (HTTP)
+	// AgentSession is the gomcp session (session_start, stateful mode)
+	// the call was made in; empty without one.
+	AgentSession string
+	Remote       string // client address
+	Transport    string // stdio or http
+	PID          int    // the gomcp process that ran the call
 	// State is empty for a call that ended. A call whose start was recorded
 	// but not its end is StateRunning, StateInterrupted or StateUnfinished.
 	State string
@@ -52,8 +55,10 @@ type AuditQuery struct {
 	Since    time.Time
 	Failed   bool   // only calls that failed or did not finish
 	Contains string // in the arguments, output or error
-	Limit    int
-	ID       int64 // a single record
+	// AgentSession keeps to the calls made in this gomcp session.
+	AgentSession string
+	Limit        int
+	ID           int64 // a single record
 }
 
 // Audit stores tool calls and answers queries (internal/audit implements
@@ -104,12 +109,21 @@ type auditIn struct {
 	Failed   bool   `json:"failed,omitempty" jsonschema:"only calls that failed or did not finish"`
 	Contains string `json:"contains,omitempty" jsonschema:"only calls whose arguments, output or error contain this text (at most 512 bytes)"`
 	Host     string `json:"host,omitempty" jsonschema:"only calls on this host, in an audit database shared by several hosts (other hosts only if the server allows it)"`
-	Limit    int    `json:"limit,omitempty" jsonschema:"most calls to list (default 50)"`
+	// Not "session": in stateful mode that is the caller's own session.
+	InSession string `json:"in_session,omitempty" jsonschema:"only calls made in this gomcp session (an id like s1a2b3c4d5e6f, as the SESSION column shows)"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"most calls to list (default 50)"`
+}
+
+// withheldArgsText lists withheldArgs for audit_log's description, without
+// session_close: its only argument is the session id, not a command, text,
+// file contents, URL or search.
+func withheldArgsText() string {
+	return strings.Join(slices.DeleteFunc(slices.Clone(withheldArgs), func(n string) bool { return strings.HasPrefix(n, "session_") }), ", ")
 }
 
 func (r *registry) addAudit() {
 	desc := "Search the audit log of tool calls made on this host by any MCP client, in this or " +
-		"earlier sessions: when, which tool, arguments, success, duration and client. Use it to see " +
+		"earlier connections: when, which tool, arguments, success, duration and client. Use it to see " +
 		"what was already done or changed here before acting. id shows one call in full with its output. " +
 		"A call is recorded when it starts: one without a result is RUNNING, INTERRUPTED when gomcp " +
 		"stopped during it, or UNFINISHED when that cannot be told."
@@ -117,7 +131,7 @@ func (r *registry) addAudit() {
 		desc += " It shows the arguments and output of every client's calls."
 	} else {
 		desc += " This server does not run bash, so audit_log withholds the output and errors of every call " +
-			"and the arguments of " + strings.Join(withheldArgs, ", ") + " (commands, typed text, file contents, " +
+			"and the arguments of " + withheldArgsText() + " (commands, typed text, file contents, " +
 			"URLs and searches), and contains is not available. For the same reason the file tools and wait_for " +
 			"refuse paths in gomcp's data directory and audit database here, which hold them and the output of " +
 			"background jobs; wait_for with job still tells whether a job recorded there has ended, and how."
@@ -215,7 +229,7 @@ func (r *registry) auditLog(ctx context.Context, in auditIn) (string, error) {
 		// It would tell, match by match, what this server withholds.
 		return "", errors.New("contains is not available on this server: it would search the output and arguments audit_log withholds here; list calls by tool and since instead")
 	}
-	q := AuditQuery{ID: in.ID, Tool: in.Tool, Host: in.Host, Failed: in.Failed, Contains: in.Contains, Limit: in.Limit}
+	q := AuditQuery{ID: in.ID, Tool: in.Tool, Host: in.Host, AgentSession: in.InSession, Failed: in.Failed, Contains: in.Contains, Limit: in.Limit}
 	if !r.cfg.AuditAllHosts && r.sharedAudit() {
 		// In a database shared by several hosts, the other hosts' calls
 		// (their arguments and output) are not for this host's clients.
@@ -268,16 +282,27 @@ func (r *registry) auditLog(ctx context.Context, in auditIn) (string, error) {
 // FormatRecords renders records as a table, one line each. Stored values
 // are escaped (see escape), so none can break a row or add one.
 func FormatRecords(recs []CallRecord) string {
+	// The SESSION column is there when a call was made in a gomcp session
+	// (stateful mode), so a log without any reads as before.
+	sessions := slices.ContainsFunc(recs, func(c CallRecord) bool { return c.AgentSession != "" })
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tTIME (UTC)\tHOST\tTOOL\tRESULT\tTOOK\tCLIENT\tARGUMENTS")
+	if sessions {
+		fmt.Fprintln(tw, "ID\tTIME (UTC)\tHOST\tSESSION\tTOOL\tRESULT\tTOOK\tCLIENT\tARGUMENTS")
+	} else {
+		fmt.Fprintln(tw, "ID\tTIME (UTC)\tHOST\tTOOL\tRESULT\tTOOK\tCLIENT\tARGUMENTS")
+	}
 	for _, c := range recs {
 		took := "-"
 		if c.State == "" {
 			took = c.Duration.Round(time.Millisecond).String()
 		}
+		host := orDash(escape(c.Host, false))
+		if sessions {
+			host += "\t" + orDash(escape(c.AgentSession, false))
+		}
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c.ID, c.Started.UTC().Format("2006-01-02 15:04:05"),
-			orDash(escape(c.Host, false)), escape(c.Tool, false), outcome(c), took, orDash(escape(c.Client, false)),
+			host, escape(c.Tool, false), outcome(c), took, orDash(escape(c.Client, false)),
 			clipLine(escape(c.Args, false), 120))
 	}
 	tw.Flush()
@@ -297,6 +322,7 @@ func FormatRecord(c CallRecord) string {
 	field("id", strconv.FormatInt(c.ID, 10))
 	field("time", c.Started.UTC().Format(time.RFC3339)+" ("+ago(c.Started)+")")
 	field("host", escape(c.Host, false))
+	field("session", escape(c.AgentSession, false))
 	field("tool", escape(c.Tool, false))
 	res := outcome(c)
 	pid := "gomcp"
@@ -319,7 +345,7 @@ func FormatRecord(c CallRecord) string {
 	field("client", escape(c.Client, false))
 	field("remote", escape(c.Remote, false))
 	field("transport", escape(c.Transport, false))
-	field("session", escape(c.Session, false))
+	field("mcp sess", escape(c.Session, false)) // the MCP transport's session; within the column
 	field("arguments", escape(c.Args, false))
 	if c.Error != "" {
 		field("error", indent(escape(c.Error, true), strings.Repeat(" ", 11)))
