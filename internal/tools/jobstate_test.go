@@ -194,6 +194,14 @@ func TestTmuxNoSession(t *testing.T) {
 	}
 }
 
+func TestAttachHintQuotesRecordedSocket(t *testing.T) {
+	m := newJobManager(t.TempDir(), "observer", "pipe", nil)
+	j := jobMeta{Backend: "tmux", Session: "gomcp-1", TmuxSocket: "team's jobs"}
+	if got := m.attachHint(j); got != `tmux -L 'team'\''s jobs' attach -t '=gomcp-1'` {
+		t.Fatalf("attach hint: %s", got)
+	}
+}
+
 // tmuxManager returns a job manager on a tmux server of its own, and a
 // function that runs tmux commands on that server.
 func tmuxManager(t *testing.T, name string) (*jobManager, func(args ...string) (string, error)) {

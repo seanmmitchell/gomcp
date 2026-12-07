@@ -86,7 +86,7 @@ func TestJobsTmux(t *testing.T) {
 
 	// An interactive prompt: wait for it, answer it, read the screen.
 	got := ok(t, cs, "bash", map[string]any{"command": "read -p 'name? ' n; echo hi $n; sleep 60", "background": true})
-	contains(t, got, "tmux -L "+socket+" attach -t '=gomcp-")
+	contains(t, got, "tmux -L "+shellQuote(socket)+" attach -t '=gomcp-")
 	id := jobID(t, got)
 	contains(t, ok(t, cs, "job_output", map[string]any{"id": id, "offset": 0, "wait_for": `name\? $`, "wait": 10}), "name? ", "wait_for matched")
 	contains(t, ok(t, cs, "job_input", map[string]any{"id": id, "input": "bob", "wait_for": "hi bob"}), "hi bob")

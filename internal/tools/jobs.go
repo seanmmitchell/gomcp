@@ -259,7 +259,7 @@ func (m *jobManager) attachHint(j jobMeta) string {
 	}
 	// Quoted: zsh (the default shell on Kali and macOS) expands a word
 	// that starts with = to a command's path.
-	return fmt.Sprintf("tmux -L %s attach -t '%s'", m.jobSocket(j), tmuxSession(j.Session))
+	return fmt.Sprintf("tmux -L %s attach -t %s", shellQuote(m.jobSocket(j)), shellQuote(tmuxSession(j.Session)))
 }
 
 // allocate reserves the next job id by creating its metadata file.
