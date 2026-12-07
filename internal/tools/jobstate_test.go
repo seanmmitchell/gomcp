@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -182,7 +183,7 @@ func TestTmuxNoSession(t *testing.T) {
 		{"tmux exited with status 1: no server running on /tmp/tmux-1000/gomcp", true},
 		{"tmux exited with status 1: can't find session: =gomcp-1", true},
 		{"tmux exited with status 1: can't find pane: %99", true},
-		{"tmux is not installed (not found in PATH)", true},
+		{"tmux is not installed (not found in PATH)", false},
 		{"tmux exited with status 1: error connecting to /tmp/tmux-1000/gomcp (Permission denied)", false},
 		{"tmux timed out after 10s", false},
 		{"context canceled", false},
@@ -661,8 +662,121 @@ func TestDurableDecisionOutlivesReservation(t *testing.T) {
 	if err := os.Remove(blocker); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Remove(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.save(j); err != nil {
+		t.Fatal(err)
+	}
 	m.removeFiles(j)
 	if _, err := os.Stat(m.launchPath(j)); !os.IsNotExist(err) {
 		t.Fatalf("decision left after removal: %v", err)
+	}
+}
+
+func TestDurableRecordCompatibility(t *testing.T) {
+	m := newJobManager(t.TempDir(), "unused", "pipe", nil)
+	j := jobMeta{Durable: true, Launcher: &launchOwner{PID: os.Getpid()}, Started: time.Now()}
+	if _, err := m.allocate(&j); err != nil {
+		t.Fatal(err)
+	}
+	// A pre-durability server accepts a record only if its top-level ID
+	// matches the filename. It must skip this job even after publication.
+	b, err := os.ReadFile(m.path(j.ID, ".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacy struct{ ID int }
+	if err := json.Unmarshal(b, &legacy); err != nil || legacy.ID == j.ID {
+		t.Fatalf("legacy reader accepts durable reservation: %+v, %v", legacy, err)
+	}
+	committed := j
+	committed.Launcher, committed.Pane = nil, "%1"
+	if err := publishNew(m.launchPath(j), committed); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		got, err := m.load(j.ID)
+		if err != nil || !got.Durable || got.Pane != committed.Pane || got.Launcher != nil {
+			t.Fatalf("loading committed durable job: %+v, %v", got, err)
+		}
+	}
+	check()
+	// Earlier durable versions wrote either the reservation or the
+	// committed metadata at the top level.
+	if err := m.save(j); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if err := m.save(committed); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(m.launchPath(j)); err != nil {
+		t.Fatal(err)
+	}
+	check()
+}
+
+func TestDurableMissingTmuxClient(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	m := newJobManager(t.TempDir(), "unused", "pipe", nil)
+	j := jobMeta{ID: 1, Durable: true, Backend: "tmux", Started: time.Now()}
+	if err := m.save(j); err != nil {
+		t.Fatal(err)
+	}
+	if st := m.state(t.Context(), j); !st.Unknown {
+		t.Fatalf("without the worker's client: %+v", st)
+	}
+	if _, err := m.kill(t.Context(), j, "", true); err == nil {
+		t.Fatal("removed a job while the worker was unreachable")
+	}
+	m.keep = 0
+	m.prune(t.Context())
+	if _, err := m.load(j.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.path(j.ID, ".exit"), []byte("17"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if st := m.state(t.Context(), j); st.Exit == nil || *st.Exit != 17 {
+		t.Fatalf("recorded exit without the client: %+v", st)
+	}
+}
+
+func TestDurableOrphanDecisionRecovery(t *testing.T) {
+	m := newJobManager(t.TempDir(), "unused", "pipe", nil)
+	current := jobMeta{ID: 2, Durable: true, Started: time.Now()}
+	old := current
+	old.Started = old.Started.Add(-time.Hour)
+	removed := current
+	removed.ID = 1
+	aborted := current
+	aborted.ID, aborted.Launcher = 3, &launchOwner{PID: os.Getpid()}
+	if err := m.save(current); err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range []jobMeta{current, old, removed, aborted} {
+		if err := publishNew(m.launchPath(j), j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.reapOrphanDecisions()
+	m.reapOrphanDecisions()
+	for _, j := range []jobMeta{removed, old} {
+		if _, err := os.Stat(m.launchPath(j)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("orphan decision for job %d: %v", j.ID, err)
+		}
+	}
+	for _, j := range []jobMeta{current, aborted} {
+		if _, err := os.Stat(m.launchPath(j)); err != nil {
+			t.Errorf("lost decision for job %d: %v", j.ID, err)
+		}
+	}
+	// Even a stale cleanup from the old launch must leave the newer
+	// generation intact.
+	m.removeFiles(old)
+	if _, err := m.load(current.ID); err != nil {
+		t.Fatal(err)
 	}
 }

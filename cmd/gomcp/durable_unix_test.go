@@ -38,6 +38,7 @@ func TestDurableJobSurvivesRestart(t *testing.T) {
 	task := filepath.Join(dir, "report")
 	script := `#!/bin/sh
 echo run >> "$0.runs"
+echo "$SSH_AUTH_SOCK" > "$0.worker-env"
 echo initial-output
 while [ ! -f "$0.release" ]; do sleep 0.05; done
 echo final-output
@@ -56,6 +57,9 @@ exit 23
 	shim := `#!/bin/sh
 for arg do
     case "$GOMCP_STAGE:$arg" in
+        shutdown:new-session)
+            : > "$GOMCP_PAUSED"
+            exec sleep 60 ;;
         reserve:new-session) ;;
         prepare:pipe-pane|abort:pipe-pane) "$GOMCP_TMUX" "$@" || exit $? ;;
         commit:'#{session_name} #{pane_dead} #{pane_pid} g#{pane_dead_signal}') ;;
@@ -76,7 +80,7 @@ exec "$GOMCP_TMUX" "$@"
 	connect := func(t *testing.T, stage string) (*mcp.ClientSession, *exec.Cmd) {
 		t.Helper()
 		cmd := exec.Command(os.Args[0], "serve", "--data-dir", dir, "--durable-jobs-dir", dir, "--audit-db", "off", "--job-backend", "pipe")
-		cmd.Env = append(os.Environ(), "GOMCP_TEST_MAIN=1")
+		cmd.Env = append(os.Environ(), "GOMCP_TEST_MAIN=1", "SSH_AUTH_SOCK=/submitter-agent")
 		if stage != "" {
 			cmd.Env = append(cmd.Env, "PATH="+shimDir+":"+os.Getenv("PATH"), "GOMCP_TMUX="+realTmux,
 				"GOMCP_STAGE="+stage, "GOMCP_PAUSED="+filepath.Join(dir, "paused-"+stage))
@@ -112,6 +116,7 @@ exec "$GOMCP_TMUX" "$@"
 	}
 	socket := filepath.Join(dir, "durable.sock")
 	worker := exec.Command("tmux", "-D", "-f", os.DevNull, "-S", socket)
+	worker.Env = append(os.Environ(), "SSH_AUTH_SOCK=/worker-agent")
 	worker.Stderr = os.Stderr
 	if err := worker.Start(); err != nil {
 		t.Fatal(err)
@@ -129,7 +134,7 @@ exec "$GOMCP_TMUX" "$@"
 	waitFor(t, socket)
 	// The lost reply leaves the client without an ID. Discover the job
 	// through another server, just as a reconnecting client would.
-	for _, stage := range []string{"reserve", "prepare", "abort", "commit"} {
+	for _, stage := range []string{"reserve", "prepare", "abort", "shutdown", "commit"} {
 		t.Run(stage, func(t *testing.T) {
 			submit, launcher := connect(t, stage)
 			defer func() { _ = launcher.Process.Kill(); _ = submit.Close() }()
@@ -165,13 +170,26 @@ exec "$GOMCP_TMUX" "$@"
 				if err != nil {
 					t.Fatal(err)
 				}
-				var intent struct{ Started time.Time }
+				var intent struct {
+					Job struct{ Started time.Time } `json:"durable_job"`
+				}
 				if err := json.Unmarshal(b, &intent); err != nil {
 					t.Fatal(err)
 				}
-				decision := filepath.Join(dir, "jobs", fmt.Sprintf("%d.%d.launch", id, intent.Started.UnixNano()))
+				decision := filepath.Join(dir, "jobs", fmt.Sprintf("%d.%d.launch", id, intent.Job.Started.UnixNano()))
 				if err := os.Link(metaPath, decision); err != nil {
 					t.Fatal(err)
+				}
+				if out := call(t, cs, "job_list", nil, false); !strings.Contains(out, "interrupted during startup") {
+					t.Fatal(out)
+				}
+				if out := call(t, cs, "wait_for", map[string]any{"job": id, "timeout": 1}, false); !strings.Contains(out, "interrupted during startup") {
+					t.Fatal(out)
+				}
+				call(t, cs, "job_kill", map[string]any{"id": id, "remove": true}, false)
+				call(t, cs, "job_output", args, true)
+				if files, err := os.ReadDir(filepath.Join(dir, "jobs")); err != nil || len(files) != 1 || files[0].Name() != "next" {
+					t.Fatalf("files left with publisher paused: %v, %v", files, err)
 				}
 				if err := launcher.Process.Signal(syscall.SIGCONT); err != nil {
 					t.Fatal(err)
@@ -187,20 +205,30 @@ exec "$GOMCP_TMUX" "$@"
 				if _, err := os.Stat(task + ".runs"); !os.IsNotExist(err) {
 					t.Fatalf("aborted task ran: %v", err)
 				}
+				if _, err := os.Stat(decision); !os.IsNotExist(err) {
+					t.Fatalf("aborted decision left after publisher returned: %v", err)
+				}
 				return
 			}
-			if err := launcher.Process.Kill(); err != nil {
+			sig := os.Kill
+			if stage == "shutdown" {
+				sig = syscall.SIGTERM
+			}
+			if err := launcher.Process.Signal(sig); err != nil {
 				t.Fatal(err)
 			}
-			_ = submit.Close()
+			if stage != "shutdown" {
+				_ = submit.Close()
+			}
 			select {
 			case got := <-result:
-				if got.err == nil {
-					t.Fatal("expected to lose the submission reply")
+				if got.err == nil && (stage != "shutdown" || !got.res.IsError) {
+					t.Fatalf("unexpected submission reply: %+v", got)
 				}
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
+			_ = submit.Close()
 			observer, _ := connect(t, "")
 			defer observer.Close()
 			if stage == "commit" {
@@ -217,7 +245,10 @@ exec "$GOMCP_TMUX" "$@"
 				if runs, err := os.ReadFile(task + ".runs"); err != nil || string(runs) != "run\n" {
 					t.Fatalf("executions: %q, %v", runs, err)
 				}
-				for _, suffix := range []string{".release", ".runs"} {
+				if env, err := os.ReadFile(task + ".worker-env"); err != nil || string(env) != "/worker-agent\n" {
+					t.Fatalf("task SSH_AUTH_SOCK = %q, %v", env, err)
+				}
+				for _, suffix := range []string{".release", ".runs", ".worker-env"} {
 					if err := os.Remove(task + suffix); err != nil {
 						t.Fatal(err)
 					}

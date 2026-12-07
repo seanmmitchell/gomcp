@@ -15,6 +15,8 @@ import (
 	"time"
 )
 
+var errNotInstalled = errors.New("not found in PATH")
+
 // result is the outcome of a finished command.
 type result struct {
 	Output   string // combined stdout and stderr, clipped
@@ -121,7 +123,7 @@ func runCommand(ctx context.Context, o runOpts, name string, args ...string) (re
 	var exitErr *exec.ExitError
 	if err != nil && !errors.As(err, &exitErr) && !errors.Is(err, exec.ErrWaitDelay) {
 		if errors.Is(err, exec.ErrNotFound) {
-			return res, fmt.Errorf("%s is not installed (not found in PATH)", name)
+			return res, fmt.Errorf("%s is not installed (%w)", name, errNotInstalled)
 		}
 		return res, err
 	}
