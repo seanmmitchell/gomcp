@@ -265,8 +265,10 @@ error with the tool and its arguments (errors show at every `--log-level`). With
 every call but `audit_log` whose start cannot be recorded is refused instead; `audit_log`, which only
 reads the log, is recorded when it ends and runs even when that fails. A call cancelled while its
 start is being recorded (gomcp is stopping, or the client went away) does not run either, and is
-recorded as not run. A result that cannot be stored when its call ends (the database is down or
-locked) is kept in memory, up to 1000 results per execution process. A disconnected worker stays
+recorded as not run. If optional auditing fails at startup, the worker tries to record the whole
+call when it finishes. A database outage lasting through both writes can leave that call without
+an audit receipt. Once the start has been recorded, a result that cannot be stored when the call
+ends is kept in memory, up to 1000 results per execution process. A disconnected worker stays
 alive to retry those writes. When the worker itself shuts down, it makes a final attempt of up to
 3 seconds. Until it is stored, the gomcp process that ran the call
 shows its result, and other gomcp processes show the call without one (`RUNNING`, or `UNFINISHED`

@@ -307,6 +307,10 @@ func TestRecoveredTmuxJobOperations(t *testing.T) {
 			t.Fatal("short job did not finish")
 		}
 	}
+	list, err = r.jobList(ctx, jobListIn{})
+	if err != nil || !strings.Contains(list, original.attachHint(short)) {
+		t.Fatalf("listing the retained terminal of a finished job: %s, %v", list, err)
+	}
 	r.jobs.keep = 0
 	r.jobs.prune(ctx)
 	if _, err := tm("has-session", "-t", tmuxSession(short.Session)); err == nil {
@@ -314,8 +318,7 @@ func TestRecoveredTmuxJobOperations(t *testing.T) {
 	}
 }
 
-// Finished records have an exit file, so listing their original attach
-// commands works even on a system without the tmux client.
+// An exit file and recorded socket cannot prove the old session still exists.
 func TestJobListAttachSockets(t *testing.T) {
 	m := newJobManager(t.TempDir(), "replacement", "pipe", nil)
 	for i, name := range []string{"original one", "another'one", ""} {
@@ -332,8 +335,8 @@ func TestJobListAttachSockets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	contains(t, list, "ATTACH", "tmux -L 'original one' attach -t '=gomcp-1'", "tmux -L "+shellQuote("another'one")+" attach -t '=gomcp-2'")
-	if strings.Contains(list, "replacement") || strings.Contains(list, "attach -t '=gomcp-3'") {
+	contains(t, list, "ATTACH", "exited 0")
+	if strings.Contains(list, "tmux -L") || strings.Contains(list, "[attach as ") {
 		t.Fatalf("offered an unverified socket: %s", list)
 	}
 }
@@ -608,6 +611,19 @@ func TestTmuxSameNameOtherGomcp(t *testing.T) {
 	if _, err := m.output(ctx, old, outputOpts{Screen: true, Max: 1000}); err == nil {
 		t.Error("screen of the old job showed the other gomcp's pane")
 	}
+	r := &registry{jobs: m}
+	checkListing := func() {
+		t.Helper()
+		list, err := r.jobList(ctx, jobListIn{})
+		if err != nil || strings.Contains(list, m.attachHint(old)) {
+			t.Fatalf("offered an unrelated session's attach command: %s, %v", list, err)
+		}
+	}
+	checkListing()
+	if err := os.WriteFile(m.path(old.ID, ".exit"), []byte("0"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkListing()
 	m.prune(ctx)
 	m.keep = 50 // so the job started below is not pruned once it exits
 	if _, err := m.load(4); err == nil {

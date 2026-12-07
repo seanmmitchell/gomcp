@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,6 +23,36 @@ func workerTestDB(t *testing.T, dir string) *sql.DB {
 	}
 	t.Cleanup(func() { db.Close() })
 	return db
+}
+
+// An exclusive lock prevents the worker from enabling WAL on a new connection.
+// SQLite negotiates this before GORM gets to its context-aware Ping.
+func TestWorkerAuditOpenDeadline(t *testing.T) {
+	dir := privateDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "audit.db"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := workerTestDB(t, dir)
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(t.Context(), "BEGIN EXCLUSIVE"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(context.Background(), "ROLLBACK")
+	w := newWorkerAudit(state{auditDB: "sqlite", dataDir: dir}, 0, slog.Default())
+	defer w.close()
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := w.open(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("opening a locked database: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("audit open took %v with a 150 ms deadline", elapsed)
+	}
 }
 
 func TestWorkerStartsDuringAuditOutage(t *testing.T) {

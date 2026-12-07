@@ -178,6 +178,9 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 		header += "\tATTACH"
 	}
 	fmt.Fprintln(tw, header+"\tCWD\tCOMMAND")
+	canAttach := tmuxJobs && have("tmux")
+	owners := make(map[string]map[string]string)
+	attached := false
 	for _, j := range jobs {
 		st := r.jobs.state(ctx, j)
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st))
@@ -186,20 +189,51 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 		}
 		if tmuxJobs {
 			hint := ""
-			if j.TmuxSocket != "" || st.Running {
-				hint = r.jobs.attachHint(j)
+			if canAttach && j.Backend == "tmux" && !st.Unknown {
+				hint = r.jobs.verifiedAttachHint(ctx, j, st, owners)
+				attached = attached || hint != ""
 			}
 			fmt.Fprintf(tw, "\t%s", orDash(hint))
 		}
 		fmt.Fprintf(tw, "\t%s\t%s\n", j.Cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
 	}
 	tw.Flush()
-	if tmuxJobs {
+	if attached {
 		fmt.Fprintf(&b, "[attach as %s]", currentUser())
-	} else if !r.jobs.tmux {
+	} else if !tmuxJobs && !r.jobs.tmux {
 		b.WriteString("[no tmux: jobs are plain processes; install tmux for attachable, interactive jobs]")
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+// The job list has already verified the pane of a running job. An exit file
+// alone says nothing about the retained terminal: after a tmux restart a
+// different job can use the same session name. Check session ownership once
+// per recorded socket for all such rows.
+func (m *jobManager) verifiedAttachHint(ctx context.Context, j jobMeta, st jobState, owners map[string]map[string]string) string {
+	if st.Running && st.PID > 0 && st.PID == j.PID {
+		return m.attachHint(j)
+	}
+	if j.TmuxSocket == "" || ctx.Err() != nil {
+		return ""
+	}
+	sessions, checked := owners[j.TmuxSocket]
+	if !checked {
+		sessions = make(map[string]string)
+		out, err := m.tmuxCmd(ctx, j, "list-sessions", "-F", "#{session_name} #{"+tmuxOwner+"}")
+		if err == nil {
+			for line := range strings.SplitSeq(out, "\n") {
+				if name, mark, ok := strings.Cut(line, " "); ok {
+					sessions[name] = mark
+				}
+			}
+		}
+		owners[j.TmuxSocket] = sessions
+	}
+	if sessions[j.Session] == m.ownerMark(j.ID) {
+		return m.attachHint(j)
+	}
+	return ""
 }
 
 // limitText is a job's time limit for job_list: what is left while it

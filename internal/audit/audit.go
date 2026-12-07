@@ -162,7 +162,6 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 	var (
 		dialector gorm.Dialector
 		dialect   goose.Dialect
-		readDSN   string
 	)
 	switch o.Driver {
 	case "sqlite":
@@ -172,11 +171,7 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 		if err := prepareSQLiteFile(o.DSN); err != nil {
 			return nil, err
 		}
-		// WAL and a busy timeout let several gomcp processes (one per SSH
-		// session plus the service) share the file.
-		dsn := o.DSN + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
-		dialector, dialect = sqlite.Open(dsn), goose.DialectSQLite3
-		readDSN = dsn + "&_pragma=query_only(1)" // audit_log cannot write through it
+		dialect = goose.DialectSQLite3
 	case "postgres":
 		if o.DSN == "" {
 			return nil, errors.New("the PostgreSQL audit database needs a DSN, e.g. postgres://user:pass@host/db")
@@ -196,13 +191,19 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 		err     error
 	)
 	for attempt, delay := 1, 100*time.Millisecond; ; attempt, delay = attempt+1, delay*2 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if o.Driver == "sqlite" {
+			dialector = sqlite.Open(sqliteDSN(ctx, o.DSN))
+		}
 		db, applied, err = connect(ctx, dialector, dialect, o.Driver, !o.NoMigrate)
 		if err == nil || o.Driver != "sqlite" || attempt == 6 || !sqliteContended(err) {
 			break
 		}
 		select {
 		case <-ctx.Done():
-			return nil, err
+			return nil, ctx.Err()
 		case <-time.After(delay):
 		}
 	}
@@ -224,13 +225,27 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 		st.log = slog.Default()
 	}
 	st.bg, st.stopBg = context.WithCancel(context.Background())
-	if readDSN != "" {
-		if st.read, err = openReader(ctx, readDSN); err != nil {
+	if o.Driver == "sqlite" {
+		// audit_log cannot write through the query pool.
+		if st.read, err = openReader(ctx, sqliteDSN(ctx, o.DSN)+"&_pragma=query_only(1)"); err != nil {
 			closeDB(db)
 			return nil, err
 		}
 	}
 	return st, nil
+}
+
+// The driver applies connection pragmas before GORM's first version query,
+// without accepting a context. Limit the wait for the WAL lock to the time
+// left for this attempt. Subsequent tool writes use the normal busy timeout.
+func sqliteDSN(ctx context.Context, path string) string {
+	const busy = 5 * time.Second
+	openWait := busy
+	if deadline, ok := ctx.Deadline(); ok {
+		openWait = max(0, min(busy, time.Until(deadline)))
+	}
+	return fmt.Sprintf("%s?_pragma=busy_timeout(%d)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(%d)",
+		path, openWait.Milliseconds(), busy.Milliseconds())
 }
 
 // connect opens the database and migrates it, or with migrate false checks
