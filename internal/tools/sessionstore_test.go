@@ -394,3 +394,22 @@ func TestClosedSessionRetriesSecretCleanupWithoutRetention(t *testing.T) {
 		t.Fatal("closed record lost", err)
 	}
 }
+
+func TestSweepFinishesInterruptedRetirement(t *testing.T) {
+	s := newSessionStore(t.TempDir(), "", time.Hour)
+	m := newTestSession(t, s, "purging", false)
+	if _, err := s.close(m.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	retired := filepath.Join(s.dir, ".retired-"+m.ID)
+	if err := os.Rename(s.path(m.ID), retired); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.load(m.ID); err == nil {
+		t.Fatal("retired session is visible")
+	}
+	s.sweep(time.Now(), 0, time.Hour, nil)
+	if _, err := os.Stat(retired); !os.IsNotExist(err) {
+		t.Fatal("retired files survived sweep", err)
+	}
+}

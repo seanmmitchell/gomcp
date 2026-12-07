@@ -537,6 +537,13 @@ func TestSessionJob(t *testing.T) {
 			// signal it handles does not end the job.
 			j = job(`trap 'echo got-usr1' USR1; echo ready; while :; do sleep 0.1; done`)
 			ok(t, cs, "job_output", map[string]any{"session": id, "id": j, "offset": 0, "wait": 10, "wait_for": "ready"})
+			if backend == "tmux" {
+				observer := newJobManager(filepath.Join(cfg.DataDir, "jobs"), cfg.TmuxSocket+"-other", "tmux", cfg.Shell)
+				jobs, err := observer.sessionJobsInUse(t.Context(), id)
+				if err != nil || !slices.Contains(jobs, strconv.Itoa(j)) {
+					t.Fatalf("job on its owner's socket missing: %v, %v", jobs, err)
+				}
+			}
 			contains(t, ok(t, cs, "job_kill", map[string]any{"session": id, "id": j, "signal": "USR1"}), "now running")
 			ok(t, cs, "job_output", map[string]any{"session": id, "id": j, "wait": 10, "wait_for": "got-usr1"})
 			ok(t, cs, "job_kill", map[string]any{"session": id, "id": j, "signal": "KILL"})
@@ -630,8 +637,15 @@ func TestActiveSessionProtectsWait(t *testing.T) {
 			t.Fatal("wait_for never acquired its session")
 		}
 	}
+	snapshot, err := store.callDir(id, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if ids := store.sweep(time.Now().Add(time.Hour), cfg.SessionIdle, time.Hour, nil); len(ids) != 0 {
 		t.Fatalf("expired active wait: %v", ids)
+	}
+	if !isDir(snapshot) {
+		t.Fatal("sweep removed a call snapshot while the session was active")
 	}
 	if err := os.WriteFile(file, nil, 0600); err != nil {
 		t.Fatal(err)
@@ -710,7 +724,10 @@ func TestUnknownJobKeepsSessionWorkspace(t *testing.T) {
 	}
 	ws := filepath.Join(cfg.WorkspaceDir, id)
 	contains(t, ok(t, cs, "session_close", map[string]any{"session": id}), "is kept")
-	busy := func(id string) bool { return len(r.jobs.sessionJobsInUse(t.Context(), id)) > 0 }
+	busy := func(id string) bool {
+		jobs, err := r.jobs.sessionJobsInUse(t.Context(), id)
+		return err != nil || len(jobs) > 0
+	}
 	r.sessions.sweep(time.Now().Add(2*time.Hour), time.Hour, time.Hour, busy)
 	if _, err := r.sessions.load(id); err != nil || !isDir(ws) {
 		t.Fatal("unknown job lost its workspace", err)
@@ -721,5 +738,47 @@ func TestUnknownJobKeepsSessionWorkspace(t *testing.T) {
 	r.sessions.sweep(time.Now().Add(3*time.Hour), time.Hour, time.Hour, busy)
 	if isDir(ws) {
 		t.Fatal("kept an empty workspace after its job ended")
+	}
+}
+
+func TestSessionRestoreWithShellTracing(t *testing.T) {
+	if !have("bash") {
+		t.Skip("needs bash")
+	}
+	cfg := statefulConfig(t)
+	cfg.Shell = []string{"bash", "-xvc"}
+	cs := connect(t, cfg)
+	id := startSession(t, cs, "trace")
+	bash := sessionBash(t, cs, id)
+	bash("export STORED=private_test_value")
+	contains(t, ok(t, cs, "session_list", map[string]any{"id": id}), "STORED")
+	output := bash("echo tracing-works")
+	if strings.Contains(output, "private_test_value") {
+		t.Fatal("traced a stored value on restore")
+	}
+	contains(t, output, "+ echo tracing-works")
+}
+
+func TestWorkspaceCleanupRetriesIncompleteJobList(t *testing.T) {
+	cfg := statefulConfig(t)
+	cfg.JobBackend = "pipe"
+	cfg.SessionIdle = time.Hour
+	r := newRegistry(nil, cfg)
+	cs := connect(t, cfg)
+	id := startSession(t, cs, "workspace")
+	number, err := r.jobs.allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := filepath.Join(cfg.WorkspaceDir, id)
+	contains(t, ok(t, cs, "session_close", map[string]any{"session": id}), "is kept", "job records")
+	r.jobs.removeFiles(number)
+	busy := func(id string) bool {
+		jobs, err := r.jobs.sessionJobsInUse(t.Context(), id)
+		return err != nil || len(jobs) > 0
+	}
+	r.sessions.sweep(time.Now().Add(2*time.Hour), cfg.SessionIdle, time.Hour, busy)
+	if isDir(workspace) {
+		t.Fatal("workspace cleanup did not recover")
 	}
 }

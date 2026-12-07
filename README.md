@@ -89,10 +89,10 @@ Each call is still a fresh `bash -lc`, so timeouts, process-group kills, `sudo` 
 before. It runs a fixed wrapper script that changes to the session's directory, sources the variables
 the session exported, runs the command with `eval`, and when the command ends writes the working
 directory and the exported variables for gomcp to compare with those it started with. The command is
-an argument of the script, never part of it. A background job saves nothing: once the session's
-directory and variables are set, the wrapper `exec`s `bash -c` (the shell without its login flag) for
-the command, so the job's process is the command's, and a signal from `job_kill` reaches it as without
-sessions. Functions and unexported variables from the login profile do not reach such a job. That
+an argument of the script, never part of it. For a background job, the wrapper changes directory and
+loads a private snapshot of the session's variables before gomcp reports the job as started. It then
+uses `exec` to run the configured shell with its login flag removed. This lets `job_kill` signals
+reach the command. Functions and unexported variables from the login profile do not reach such a job. That
 needs a POSIX shell (`bash`, `sh`, `dash`, `ash`): with another `--shell`, such as PowerShell on
 Windows without Git Bash on `PATH`, each call starts in the session's directory and keeps nothing. On
 Windows the shell must be an MSYS2 or Cygwin one, as Git Bash's are: gomcp quotes the wrapper's
@@ -103,10 +103,11 @@ service and SSH sessions) share them, and they outlive restarts. Two calls of on
 processes that end at the same moment can lose one's variables: the last to finish wins. The
 variables a session exported are kept with their values (tokens, say), mode 0600 in the private data
 directory, until the session closes: with `session_close`, or after `--session-idle` (7 days) without
-a call. Each session keeps the idle limit of the server that started it, and sessions only expire
-while a stateful gomcp runs on that data directory: switching back to stateless leaves the variables
+a call. The idle period starts when the last active tool call finishes. Each session keeps the idle
+limit of the server that started it. Sessions expire while a stateful gomcp runs on that data directory: switching back to stateless leaves the variables
 on disk until one does. Closing deletes them and removes the workspace if it is empty and none of the
-session's background jobs still runs in it; a workspace with files is kept, and background jobs keep
+session's background jobs still runs in it. If a job's status is unknown, cleanup waits until it can
+confirm the job has ended. A workspace with files is kept, and background jobs keep
 running. `session_list` shows the open sessions, most recently used first, and with `id` one session in
 detail, with the names (never the values) of its variables.
 

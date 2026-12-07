@@ -283,7 +283,8 @@ func WatchSessions(ctx context.Context, cfg Config) {
 	// still be running.
 	stale := r.cfg.MaxTimeout + time.Hour
 	busy := func(id string) bool {
-		return len(r.jobs.sessionJobsInUse(ctx, id)) != 0
+		jobs, err := r.jobs.sessionJobsInUse(ctx, id)
+		return err != nil || len(jobs) != 0
 	}
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()

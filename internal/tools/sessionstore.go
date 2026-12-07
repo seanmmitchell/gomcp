@@ -174,12 +174,15 @@ func (s *sessionStore) create(id, topic, client string, workspace bool) (session
 		return m, err
 	}
 	err = errors.Join(
-		writeFileAtomic(s.path(id, "session.json"), b),
 		writeFileAtomic(s.path(id, "used"), nil),
 		writeFileAtomic(s.path(id, "env"), nil),
 	)
 	if err == nil && m.Workspace != "" {
 		err = writeFileAtomic(s.path(id, "cwd"), []byte(m.Workspace))
+	}
+	if err == nil {
+		// Publish the discoverable session only after its state is ready.
+		err = writeFileAtomic(s.path(id, "session.json"), b)
 	}
 	if err != nil {
 		if m.Workspace != "" {
@@ -266,8 +269,15 @@ func (s *sessionStore) use(id string, details bool) (sessionMeta, error) {
 		return m, closedErr(m, details)
 	}
 	now := time.Now()
-	if err := os.Chtimes(s.path(id, "used"), now, now); errors.Is(err, os.ErrNotExist) {
-		_ = writeFileAtomic(s.path(id, "used"), nil)
+	used := s.path(id, "used")
+	if err := os.Chtimes(used, now, now); err != nil {
+		// Older sessions published their metadata before creating used.
+		if errors.Is(err, os.ErrNotExist) {
+			err = writeFileAtomic(used, nil)
+		}
+		if err != nil {
+			return m, fmt.Errorf("recording session use: %w", err)
+		}
 	}
 	m.LastUsed = now.UTC()
 	return m, nil
@@ -335,9 +345,6 @@ func (s *sessionStore) setCwd(id, cwd string) error {
 // env reads the session's variables.
 func (s *sessionStore) env(id string) (envDelta, error) {
 	b, err := readFileRetry(s.path(id, "env"))
-	if errors.Is(err, os.ErrNotExist) {
-		return envDelta{}, nil
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -441,24 +448,72 @@ func (s *sessionStore) list() []sessionMeta {
 	return out
 }
 
-// sweep closes the sessions left unused for their idle limit (idle for a
-// session without one; 0: never), and removes the records of sessions
-// closed that long ago. A session with a bash call still running is in
-// use. It removes the call records of calls that are over (left by a
-// gomcp that died during the call): past their deadline, or older than
-// stale for one without a deadline. A session's empty workspace is removed
-// with it unless busy reports that it still has background jobs running.
-// It returns the ids it closed.
+// sweep retries cleanup of closed sessions and expires idle ones. Exclusive
+// access protects both the idle decision and the temporary files of active
+// calls. A crashed process automatically releases its shared activity lock.
 func (s *sessionStore) sweep(now time.Time, idle, stale time.Duration, busy func(id string) bool) []string {
 	entries, _ := os.ReadDir(s.dir)
 	var expired []string
 	for _, e := range entries {
-		id := e.Name()
-		if !e.IsDir() || !validSessionID(id) {
+		if !e.IsDir() {
 			continue
 		}
+		id := e.Name()
+		if old, ok := strings.CutPrefix(id, ".retired-"); ok && validSessionID(old) {
+			_ = os.RemoveAll(filepath.Join(s.dir, id))
+			continue
+		}
+		if !validSessionID(id) {
+			continue
+		}
+		if _, err := os.Stat(s.path(id, "session.json")); err != nil {
+			// Only reclaim an abandoned reservation, never unreadable state.
+			if fi, serr := e.Info(); errors.Is(err, os.ErrNotExist) && serr == nil && now.Sub(fi.ModTime()) > stale {
+				s.discard(id)
+			}
+			continue
+		}
+		activity := s.activity(id)
+		if locked, err := activity.TryLock(); err != nil || !locked {
+			// Explicit close can overlap a long call. A previous cleanup
+			// failure should still be retried on the next sweep.
+			if s.closed(id) {
+				_ = s.cleanSecrets(id)
+			}
+			continue
+		}
+		closed, retire := s.sweepIdle(id, now, idle, stale, busy)
+		_ = activity.Unlock()
+		if closed {
+			expired = append(expired, id)
+		}
+		if retire {
+			// On Windows the lock handle must be closed before renaming.
+			// The closed marker prevents new admissions in this interval.
+			// Detach the whole record before deleting any part of it.
+			retired := filepath.Join(s.dir, ".retired-"+id)
+			if err := os.Rename(s.path(id), retired); err == nil {
+				_ = os.RemoveAll(retired)
+			}
+		}
+	}
+	return expired
+}
+
+// sweepIdle runs with exclusive access. Legacy processes do not take the
+// activity lock, so honor their unexpired shell call directories too.
+func (s *sessionStore) sweepIdle(id string, now time.Time, idle, stale time.Duration, busy func(string) bool) (closed, retire bool) {
+	m, err := s.load(id)
+	if err != nil {
+		return false, false
+	}
+	limit := m.idleLimit(idle)
+	if m.Closed == nil {
+		calls, err := os.ReadDir(s.path(id, "calls"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, false
+		}
 		running := false
-		calls, _ := os.ReadDir(s.path(id, "calls"))
 		for _, c := range calls {
 			if callOver(c, now, stale) {
 				_ = os.RemoveAll(s.path(id, "calls", c.Name()))
@@ -466,53 +521,28 @@ func (s *sessionStore) sweep(now time.Time, idle, stale time.Duration, busy func
 				running = true
 			}
 		}
-		m, err := s.load(id)
-		if err != nil {
-			// A reservation whose session_start never finished.
-			if fi, err := e.Info(); err == nil && now.Sub(fi.ModTime()) > stale {
-				if _, err := os.Stat(s.path(id, "session.json")); errors.Is(err, os.ErrNotExist) {
-					s.discard(id)
-				}
+		if running || limit <= 0 || now.Sub(m.LastUsed) <= limit {
+			return false, false
+		}
+		closed, err = s.close(id, true)
+		if err != nil || !closed {
+			return closed, false
+		}
+	} else if s.cleanSecrets(id) != nil {
+		return false, false
+	}
+	if m.Workspace != "" {
+		// A server with another workspace root leaves cleanup to the owner.
+		if _, err := os.Lstat(m.Workspace); !errors.Is(err, os.ErrNotExist) {
+			if err != nil || !s.ownWorkspace(m) || busy != nil && busy(id) {
+				return closed, false
 			}
-			continue
-		}
-		limit := m.idleLimit(idle)
-		if m.Closed == nil && (limit <= 0 || running || now.Sub(m.LastUsed) <= limit) {
-			continue
-		}
-		activity := s.activity(id)
-		if locked, err := activity.TryLock(); err != nil || !locked {
-			continue
-		}
-		// A call may have finished since we first read used. No call can
-		// start between this second read and writing the closed marker.
-		m, err = s.load(id)
-		if err != nil {
-			_ = activity.Unlock()
-			continue
-		}
-		if m.Closed == nil && limit > 0 && now.Sub(m.LastUsed) > limit {
-			if ok, _ := s.close(id, true); ok {
-				expired = append(expired, id)
-				m, err = s.load(id)
+			if _, err := removeIfEmpty(m.Workspace); err != nil {
+				return closed, false
 			}
-		}
-		retire := false
-		if err == nil && m.Closed != nil && s.cleanSecrets(id) == nil && (busy == nil || !busy(id)) {
-			if s.ownWorkspace(m) {
-				removeIfEmpty(m.Workspace)
-			}
-			// Another server may have a different workspace root. Leave
-			// that root's cleanup to a server configured to manage it.
-			retire = limit > 0 && now.Sub(*m.Closed) > limit &&
-				(m.Workspace == "" || s.ownWorkspace(m) || !isDir(m.Workspace))
-		}
-		_ = activity.Unlock()
-		if retire {
-			s.discard(id)
 		}
 	}
-	return expired
+	return closed, m.Closed != nil && limit > 0 && now.Sub(*m.Closed) > limit
 }
 
 // ownWorkspace reports whether m's workspace is the one this store would
@@ -523,15 +553,23 @@ func (s *sessionStore) ownWorkspace(m sessionMeta) bool {
 }
 
 // removeIfEmpty removes dir if it is an empty directory, and reports it.
-func removeIfEmpty(dir string) bool {
-	if dir == "" {
-		return false
-	}
+func removeIfEmpty(dir string) (bool, error) {
 	fi, err := os.Lstat(dir)
-	if err != nil || !fi.IsDir() {
-		return false
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	return os.Remove(dir) == nil // fails for a directory with anything in it
+	if err != nil {
+		return false, err
+	}
+	if !fi.IsDir() {
+		return false, nil
+	}
+	err = os.Remove(dir)
+	// Go maps a nonempty directory to fs.ErrExist on Unix and Windows.
+	if errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // writeFileAtomic writes b to path through a temporary file and a rename,

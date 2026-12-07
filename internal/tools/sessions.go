@@ -98,11 +98,17 @@ func (r *registry) useSession(ctx context.Context, id string) (context.Context, 
 			"and pass the id it returns as session to every other tool (session_list shows the open sessions)")
 	}
 	// Validate before constructing the lock path, including for unknown IDs.
-	if _, err := r.sessions.load(id); err != nil {
+	if !validSessionID(id) {
+		_, err := r.sessions.load(id)
 		return ctx, err
 	}
 	lock := r.sessions.activity(id)
 	if _, err := lock.TryRLockContext(ctx, 20*time.Millisecond); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if _, loadErr := r.sessions.load(id); loadErr != nil {
+				return ctx, loadErr
+			}
+		}
 		return ctx, err
 	}
 	m, err := r.sessions.use(id, r.auditDetails())
@@ -402,6 +408,9 @@ func (r *registry) sessionClose(ctx context.Context, _ sessionCloseIn) (string, 
 	}
 	closed, err := r.sessions.close(m.ID, false)
 	if err != nil {
+		if closed {
+			return "", fmt.Errorf("session %s is closed; cleanup will be retried: %w", m.ID, err)
+		}
 		return "", err
 	}
 	if !closed {
@@ -419,19 +428,30 @@ func (r *registry) sessionClose(ctx context.Context, _ sessionCloseIn) (string, 
 		defer activity.Unlock()
 	}
 	var jobs []string
+	var jobErr error
 	if bash {
-		jobs = r.jobs.sessionJobsInUse(ctx, m.ID)
+		jobs, jobErr = r.jobs.sessionJobsInUse(ctx, m.ID)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "session %s closed: later calls with its id fail.", m.ID)
 	if m.Bash {
 		b.WriteString(" The variables it kept were deleted.")
 	}
+	removed := false
+	if alone && jobErr == nil && len(jobs) == 0 && r.sessions.ownWorkspace(m) {
+		removed, err = removeIfEmpty(m.Workspace)
+		if err != nil {
+			return "", fmt.Errorf("session %s is closed; workspace cleanup will be retried: %w", m.ID, err)
+		}
+	}
 	switch {
-	case alone && len(jobs) == 0 && r.sessions.ownWorkspace(m) && removeIfEmpty(m.Workspace):
+	case removed:
 		fmt.Fprintf(&b, " Its workspace %s was empty and is removed.", m.Workspace)
 	case isDir(m.Workspace):
 		fmt.Fprintf(&b, " Its workspace %s is kept.", m.Workspace)
+	}
+	if jobErr != nil {
+		b.WriteString(" Workspace cleanup will retry when job records can be read.")
 	}
 	if len(jobs) > 0 {
 		// Their directory stays: an empty workspace is removed later.

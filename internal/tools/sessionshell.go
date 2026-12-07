@@ -80,7 +80,10 @@ var sessionScript = oneLine(`
 GOMCP_SESSION=$1; GOMCP_WORKSPACE=$2; export GOMCP_SESSION GOMCP_WORKSPACE;
 __gomcp_e=$3; __gomcp_w=$4; __gomcp_d=$5; __gomcp_c=$6; __gomcp_ready=$7; __gomcp_os=$8; shift 8; __gomcp_saved=; __gomcp_b=; __gomcp_awk=; __gomcp_t=${BASH_VERSION:+1};
 [ "$PWD" -ef "$__gomcp_w" ] || command cd -- "$__gomcp_w" || exit 125;
+case $- in *x*) __gomcp_x=1; set +x ;; *) __gomcp_x= ;; esac;
+case $- in *v*) __gomcp_v=1; set +v ;; *) __gomcp_v= ;; esac;
 command . "$__gomcp_e" || { command printf '%s\n' "gomcp: could not restore the session's variables from $__gomcp_e (was the session closed?)" >&2; exit 125; };
+[ -z "$__gomcp_v" ] || set -v; [ -z "$__gomcp_x" ] || set -x;
 if [ -n "$__gomcp_ready" ]; then : >"$__gomcp_ready" || exit 125; exec "$@" "$__gomcp_c" "$0"; fi;
 if [ -n "$__gomcp_t" ] && command -v compgen >/dev/null 2>&1; then __gomcp_b=1;
 else __gomcp_awk=$(command -v awk 2>/dev/null || command -p -v awk 2>/dev/null); fi;

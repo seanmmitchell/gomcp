@@ -242,20 +242,27 @@ func (m *jobManager) waitForRestore(ctx context.Context, j jobMeta) error {
 	ready := m.path(j.ID, ".ready")
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
+	var nextStateCheck time.Time
 	for {
 		if _, err := os.Stat(ready); err == nil {
 			return nil
 		} else if !os.IsNotExist(err) {
 			return err
 		}
-		state := m.state(ctx, j)
-		if !state.Running && !state.Unknown {
-			// A short job may have signalled and exited after the first stat.
-			if _, err := os.Stat(ready); err == nil {
-				return nil
+		// Checking a tmux job can start a process. Poll the marker more
+		// often so a slow login profile does not spawn 20 clients a second.
+		if now := time.Now(); !now.Before(nextStateCheck) {
+			nextStateCheck = now.Add(time.Second)
+			state := m.state(ctx, j)
+			if !state.Running && !state.Unknown {
+				// A short job may have signalled and exited after the first stat.
+				if _, err := os.Stat(ready); err == nil {
+					return nil
+				}
+				return fmt.Errorf("ended before restoring its session (%s)", state.Text)
 			}
-			return fmt.Errorf("ended before restoring its session (%s)", state.Text)
 		}
+
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("waiting for the shell to restore its session: %w", ctx.Err())

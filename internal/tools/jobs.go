@@ -70,6 +70,8 @@ type jobMeta struct {
 	EndMark string `json:"end_mark,omitempty"`
 	// AgentSession is the gomcp session (stateful mode) that started the job.
 	AgentSession string `json:"agent_session,omitempty"`
+	// TmuxSocket identifies the server that owns the job when other gomcp processes share its data directory.
+	TmuxSocket string `json:"tmux_socket,omitempty"`
 
 	// argv, when set, runs the job instead of the shell with Command: a
 	// session's shell (see sessionArgv). Not saved.
@@ -401,6 +403,9 @@ func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit tim
 // does not start with a digit) and cleanTerminal removes.
 func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 	j.Backend, j.Session = "tmux", fmt.Sprintf("gomcp-%d", j.ID)
+	if j.AgentSession != "" {
+		j.TmuxSocket = m.socket
+	}
 	j.EndMark = "gomcp-end-" + rand.Text()
 	channel := fmt.Sprintf("gomcp-go-%d", j.ID)
 	script := `tmux wait-for "$1"; exitf=$2 logf=$3 endm=$4; ` +
@@ -1231,7 +1236,20 @@ func (m *jobManager) removeFiles(id int) {
 
 // list returns every job, oldest first.
 func (m *jobManager) list() []jobMeta {
-	entries, _ := os.ReadDir(m.dir)
+	jobs, _ := m.readJobs()
+	return jobs
+}
+
+// Cleanup also needs to know if the list is incomplete.
+func (m *jobManager) readJobs() ([]jobMeta, error) {
+	entries, err := os.ReadDir(m.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var readErr error
 	var jobs []jobMeta
 	for _, e := range entries {
 		name, ok := strings.CutSuffix(e.Name(), ".json")
@@ -1244,23 +1262,31 @@ func (m *jobManager) list() []jobMeta {
 		}
 		if j, err := m.load(id); err == nil {
 			jobs = append(jobs, j)
+		} else if _, statErr := os.Stat(m.path(id, ".json")); !errors.Is(statErr, os.ErrNotExist) {
+			readErr = fmt.Errorf("reading job %d: %w", id, err)
 		}
 	}
 	sort.Slice(jobs, func(a, b int) bool { return jobs[a].ID < jobs[b].ID })
-	return jobs
+	return jobs, readErr
 }
 
 // sessionJobsInUse includes jobs that cannot currently be confirmed finished.
-func (m *jobManager) sessionJobsInUse(ctx context.Context, id string) []string {
+func (m *jobManager) sessionJobsInUse(ctx context.Context, id string) ([]string, error) {
+	jobs, err := m.readJobs()
 	var ids []string
-	for _, j := range m.list() {
-		if j.AgentSession == id {
-			if state := m.state(ctx, j); state.Running || state.Unknown {
-				ids = append(ids, strconv.Itoa(j.ID))
-			}
+	for _, j := range jobs {
+		if j.AgentSession != id {
+			continue
+		}
+		owner := m
+		if j.Backend == "tmux" && j.TmuxSocket != "" && j.TmuxSocket != m.socket {
+			owner = newJobManager(m.dir, j.TmuxSocket, "tmux", m.shell)
+		}
+		if st := owner.state(ctx, j); st.Running || st.Unknown {
+			ids = append(ids, strconv.Itoa(j.ID))
 		}
 	}
-	return ids
+	return ids, err
 }
 
 // maxID is the highest job id with a metadata file, or 0.
