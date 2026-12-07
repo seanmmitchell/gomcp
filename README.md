@@ -98,7 +98,12 @@ and the worker's environment. Put its arguments and working directory in the
 script. Use the returned ID with `job_list`, `job_output`, `wait_for` or
 `job_kill`. A replacement server using the same data directory sees the same ID,
 output offset and exit status, including when the job finished during downtime.
-Restarting the worker itself or rebooting the host ends running jobs. The usual
+If the launch reply is lost, check `job_list` before submitting the task again.
+An MCP server that dies before handing the task to the worker leaves an
+`interrupted during startup` record. The executable has not run. Once the
+worker has accepted the launch, it runs the task once and its output stays
+available from the first `job_output` read. Restarting gomcp never replays a
+submission. Restarting the worker itself or rebooting the host ends running jobs. The usual
 job deadlines are checked again when gomcp is available.
 
 To enable durable jobs under systemd, configure both services to use the same data directory.

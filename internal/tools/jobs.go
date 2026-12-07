@@ -43,16 +43,24 @@ import (
 //	<id>.exit  exit code  <id>.read the read mark: the end of the output
 //	                                the last read returned
 //	<id>.expired  the time limit, once the job was stopped for passing it
+//	<id>.<start>.launch  immutable durable startup decision (published metadata or aborted reservation)
 //	next       the next job id
+
+// launchOwner identifies the gomcp process still preparing a durable job.
+type launchOwner struct {
+	PID     int    `json:"pid"`
+	StartID string `json:"start_id,omitempty"`
+}
 
 // jobMeta is a job's <id>.json.
 type jobMeta struct {
-	ID      int    `json:"id"`
-	Command string `json:"command"`
-	Cwd     string `json:"cwd"`
-	Backend string `json:"backend"`           // tmux or pipe
-	Durable bool   `json:"durable,omitempty"` // uses the independent tmux server in the data directory
-	Session string `json:"session,omitempty"`
+	ID       int          `json:"id"`
+	Command  string       `json:"command"`
+	Cwd      string       `json:"cwd"`
+	Backend  string       `json:"backend"`            // tmux or pipe
+	Durable  bool         `json:"durable,omitempty"`  // uses the independent tmux server in the data directory
+	Launcher *launchOwner `json:"launcher,omitempty"` // set only in the initial durable reservation
+	Session  string       `json:"session,omitempty"`
 	// Pane is the tmux pane the job's command runs in (e.g. %3). A person
 	// may split the window or open more; the job is this pane, not the
 	// active one. Empty in jobs started by older versions.
@@ -244,7 +252,7 @@ func (m *jobManager) attachHint(j jobMeta) string {
 }
 
 // allocate reserves the next job id by creating its metadata file.
-func (m *jobManager) allocate() (int, error) {
+func (m *jobManager) allocate(j *jobMeta) (int, error) {
 	if err := os.MkdirAll(m.dir, 0o700); err != nil {
 		return 0, err
 	}
@@ -255,14 +263,23 @@ func (m *jobManager) allocate() (int, error) {
 	// Never go below the jobs that exist, even if next was unreadable.
 	next = max(next, m.maxID()+1, 1)
 	for id := next; id < next+10000; id++ {
-		f, err := os.OpenFile(m.path(id, ".json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		var err error
+		if j.Durable {
+			j.ID, j.Backend, j.Session = id, "tmux", fmt.Sprintf("gomcp-%d-%d", id, j.Started.UnixNano())
+			err = publishNew(m.path(id, ".json"), *j)
+		} else {
+			var f *os.File
+			f, err = os.OpenFile(m.path(id, ".json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err == nil {
+				_ = f.Close()
+			}
+		}
 		if errors.Is(err, os.ErrExist) {
 			continue
 		}
 		if err != nil {
 			return 0, err
 		}
-		f.Close()
 		// Write and rename, so another process never reads a torn file.
 		tmp := filepath.Join(m.dir, fmt.Sprintf("next.%d.tmp", id))
 		if err := os.WriteFile(tmp, []byte(strconv.Itoa(id+1)), 0o600); err == nil {
@@ -273,6 +290,29 @@ func (m *jobManager) allocate() (int, error) {
 		return id, nil
 	}
 	return 0, errors.New("no free job id")
+}
+
+// publishNew installs a complete record only if this process wins the name.
+// Durable launches use Unix hard links so an observer never sees partial JSON,
+// and a competing commit or abort cannot replace the winner.
+func publishNew(path string, j jobMeta) error {
+	b, err := json.Marshal(j)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(b)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Link(f.Name(), path)
 }
 
 func (m *jobManager) save(j jobMeta) error {
@@ -292,7 +332,25 @@ func (m *jobManager) load(id int) (jobMeta, error) {
 	if err := json.Unmarshal(b, &j); err != nil || j.ID != id {
 		return j, fmt.Errorf("job %d: unreadable metadata", id)
 	}
+	if j.Launcher != nil {
+		b, err := os.ReadFile(m.launchPath(j))
+		if err == nil {
+			var decision jobMeta
+			if json.Unmarshal(b, &decision) != nil || decision.ID != id || !decision.Durable || !decision.Started.Equal(j.Started) {
+				return j, fmt.Errorf("job %d: unreadable launch decision", id)
+			}
+			return decision, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return j, err
+		}
+	}
 	return j, nil
+}
+
+// Scope the decision to this launch even if an ID is later reused.
+func (m *jobManager) launchPath(j jobMeta) string {
+	return m.path(j.ID, fmt.Sprintf(".%d.launch", j.Started.UnixNano()))
 }
 
 func (m *jobManager) tmuxCmd(ctx context.Context, j jobMeta, args ...string) (string, error) {
@@ -345,15 +403,21 @@ func (m *jobManager) launch(ctx context.Context, j jobMeta, argv []string, limit
 	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
 		return jobMeta{}, fmt.Errorf("cwd %s is not a directory", cwd)
 	}
-	id, err := m.allocate()
-	if err != nil {
-		return jobMeta{}, fmt.Errorf("allocating a job: %w", err)
+	j.Cwd, j.Started = cwd, time.Now().UTC()
+	if j.Durable {
+		pid := os.Getpid()
+		start, _ := processStartID(pid)
+		j.Launcher = &launchOwner{PID: pid, StartID: start}
 	}
-	j.ID, j.Cwd, j.Started = id, cwd, time.Now().UTC()
 	if limit > 0 {
 		d := j.Started.Add(limit)
 		j.Deadline = &d
 	}
+	id, err := m.allocate(&j)
+	if err != nil {
+		return jobMeta{}, fmt.Errorf("allocating a job: %w", err)
+	}
+	j.ID = id
 	if m.tmux || j.Durable {
 		err = m.startTmux(ctx, &j, argv)
 	} else {
@@ -396,16 +460,22 @@ func (m *jobManager) launch(ctx context.Context, j jobMeta, argv []string, limit
 // lines would be lost. The mark is an OSC sequence that tmux ignores (it
 // does not start with a digit) and cleanTerminal removes.
 func (m *jobManager) startTmux(ctx context.Context, j *jobMeta, argv []string) error {
-	j.Backend, j.Session = "tmux", fmt.Sprintf("gomcp-%d", j.ID)
+	if !j.Durable {
+		j.Backend, j.Session = "tmux", fmt.Sprintf("gomcp-%d", j.ID)
+	}
 	j.EndMark = "gomcp-end-" + rand.Text()
 	channel := fmt.Sprintf("gomcp-go-%d", j.ID)
 	gate := `tmux wait-for "$1"; `
 	if j.Durable {
-		// Publication releases the job. If the launcher dies beforehand,
-		// discard its idle pane. No further MCP call is needed after publication.
-		channel = m.path(j.ID, ".json")
-		gate = `n=0; until grep -qF -- "$4" "$1" 2>/dev/null; do ` +
-			`n=$((n+1)); if [ "$n" -ge 600 ]; then tmux kill-pane -t "$TMUX_PANE"; exit 1; fi; sleep 0.1; done; exec </dev/null; `
+		// Both commit (in Go) and abort (in the pane) link to the same name.
+		// A late publisher cannot report success after the startup gate timed out.
+		// Check the winning record even when the launcher just died after commit.
+		channel = m.launchPath(*j)
+		gate = `decision=$1; intent=${1%.*.launch}.json; n=0; ` +
+			`while [ ! -f "$decision" ]; do n=$((n+1)); ` +
+			`if [ "$n" -ge 600 ] || ! kill -0 ` + strconv.Itoa(j.Launcher.PID) + ` 2>/dev/null; then ` +
+			`[ -f "$intent" ] || break; ln "$intent" "$decision" 2>/dev/null; fi; sleep 0.1; done; ` +
+			`if ! grep -qF -- "$4" "$decision" 2>/dev/null; then tmux kill-pane -t "$TMUX_PANE"; exit 1; fi; exec </dev/null; `
 	}
 	script := gate + `exitf=$2 logf=$3 endm=$4; ` +
 		`if cd -- "$5"; then shift 5; trap : INT TERM QUIT USR1 USR2; "$@"; rc=$?; else rc=1; fi; ` +
@@ -461,14 +531,18 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta, argv []string) e
 	// Fields are separated by spaces: without a UTF-8 locale tmux prints a
 	// tab (as any control or non-ASCII byte) as "_".
 	ids, err := m.tmuxCmd(ctx, *j, "display-message", "-p", "-t", tmuxPane(j.Session), "#{pane_id} #{pane_pid}")
-	if f := strings.Fields(ids); err == nil && len(f) == 2 && strings.HasPrefix(f[0], "%") {
-		j.Pane = f[0]
-		j.PID, _ = strconv.Atoi(f[1])
-	} else {
-		abandon()
-		if err == nil {
+	if err == nil {
+		fields := strings.Fields(ids)
+		if len(fields) == 2 && strings.HasPrefix(fields[0], "%") {
+			j.Pane = fields[0]
+			j.PID, err = strconv.Atoi(fields[1])
+		}
+		if err != nil || j.PID <= 0 {
 			err = fmt.Errorf("unexpected reply %q", ids)
 		}
+	}
+	if err != nil {
+		abandon()
 		return fmt.Errorf("finding the job's pane: %w", err)
 	}
 	logCmd := noHash("cat >> " + shellQuote(m.path(j.ID, ".log")))
@@ -477,8 +551,12 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta, argv []string) e
 		return fmt.Errorf("recording output: %w", err)
 	}
 	if j.Durable {
-		if err := m.save(*j); err != nil {
+		j.Launcher = nil
+		if err := publishNew(m.launchPath(*j), *j); err != nil {
 			abandon()
+			if errors.Is(err, os.ErrExist) {
+				return errors.New("durable job startup was interrupted before publication")
+			}
 			return fmt.Errorf("publishing durable job: %w", err)
 		}
 		return nil
@@ -561,6 +639,28 @@ func (m *jobManager) state(ctx context.Context, j jobMeta) jobState {
 // endState is the job's status from its exit file, or else from tmux or
 // the process table.
 func (m *jobManager) endState(ctx context.Context, j jobMeta) jobState {
+	if owner := j.Launcher; owner != nil {
+		// A wait may have loaded the reservation before the launch decision.
+		// Observe the owner first, then the decision: it can commit and die
+		// between the two, but a dead launcher can never commit afterwards.
+		active := processAlive(owner.PID)
+		if active && owner.StartID != "" {
+			if start, ok := processStartID(owner.PID); ok {
+				active = start == owner.StartID
+			}
+		}
+		current, err := m.load(j.ID)
+		if err != nil {
+			return jobState{Unknown: true, Text: "unknown (" + err.Error() + ")"}
+		}
+		if current.Launcher != nil {
+			if active {
+				return jobState{Unknown: true, Text: "starting (waiting for durable job publication)"}
+			}
+			return jobState{Text: "interrupted during startup (task did not run)"}
+		}
+		j = current
+	}
 	if st, ok := m.exitState(j); ok {
 		return st
 	}
@@ -735,6 +835,9 @@ type outputOpts struct {
 // output returns the job's new output with a status header.
 func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (string, error) {
 	if o.Screen {
+		if j.Launcher != nil {
+			return "", errors.New("no durable job screen before startup completes")
+		}
 		if j.Backend != "tmux" {
 			return "", errors.New("screen needs a tmux job")
 		}
@@ -1196,7 +1299,7 @@ func (m *jobManager) removeJob(ctx context.Context, j jobMeta) {
 	// to another gomcp on the same tmux socket. Its mark says so even when
 	// the job's pane was closed and a pane a person added remains; a job
 	// from before sessions were marked is matched by its pane.
-	if j.Backend == "tmux" && (m.ownSession(ctx, j) || m.ownPane(ctx, j) == nil) {
+	if j.Backend == "tmux" && (m.ownSession(ctx, j) || (j.Launcher == nil && m.ownPane(ctx, j) == nil)) {
 		_, _ = m.tmuxCmd(ctx, j, "kill-session", "-t", tmuxSession(j.Session))
 	}
 	m.removeFiles(j.ID)
@@ -1209,11 +1312,13 @@ func (m *jobManager) removeFiles(id int) {
 	for _, ext := range []string{".log", ".exit", ".read", ".expired"} {
 		_ = os.Remove(m.path(id, ext))
 	}
-	// writeAtomic's temporary files, left by a gomcp that died mid-write.
+	// Remove the launch decision and any temporary job files left by a crash.
 	entries, _ := os.ReadDir(m.dir)
 	for _, e := range entries {
-		if tmp, _ := filepath.Match(strconv.Itoa(id)+".read.*.tmp", e.Name()); tmp {
-			_ = os.Remove(filepath.Join(m.dir, e.Name()))
+		for _, suffix := range []string{".read.*.tmp", ".json.*.tmp", ".*.launch", ".*.launch.*.tmp"} {
+			if match, _ := filepath.Match(strconv.Itoa(id)+suffix, e.Name()); match {
+				_ = os.Remove(filepath.Join(m.dir, e.Name()))
+			}
 		}
 	}
 	_ = os.Remove(m.path(id, ".json"))

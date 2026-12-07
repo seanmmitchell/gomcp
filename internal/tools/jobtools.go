@@ -249,10 +249,6 @@ func (r *registry) startBackground(ctx context.Context, in bashIn) (string, erro
 	if err != nil {
 		return "", err
 	}
-	first, err := r.jobs.output(ctx, j, outputOpts{Wait: time.Second, Max: r.cfg.MaxOutput / 4})
-	if err != nil {
-		first = "(could not read output: " + err.Error() + ")"
-	}
 	msg := fmt.Sprintf("started background job %d (%s backend). Use job_output to read it, job_input to type into it and job_kill to stop it.", j.ID, j.Backend)
 	if j.Durable {
 		msg = fmt.Sprintf("started durable job %d (%s). Use job_output to read it and job_kill to stop it.", j.ID, j.Command)
@@ -268,6 +264,15 @@ func (r *registry) startBackground(ctx context.Context, in bashIn) (string, erro
 		msg += "."
 	} else {
 		msg += " It has no time limit: stop it with job_kill once it is no longer needed."
+	}
+	if j.Durable {
+		// The launch reply can be lost in a restart. Leave all output unread
+		// until a client explicitly asks for it with the recovered ID.
+		return msg, nil
+	}
+	first, err := r.jobs.output(ctx, j, outputOpts{Wait: time.Second, Max: r.cfg.MaxOutput / 4})
+	if err != nil {
+		first = "(could not read output: " + err.Error() + ")"
 	}
 	return msg + "\n" + first, nil
 }
