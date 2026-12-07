@@ -69,7 +69,7 @@ func checkParents(dir string) error {
 	}
 	for _, d := range linkDirs {
 		paths = append(paths, d)
-		if !slices.ContainsFunc(homes, func(h string) bool { return within(h, d) }) {
+		if !slices.ContainsFunc(homes, func(h string) bool { return holds(d, h) }) {
 			paths = append(paths, parents(d, homes)...)
 		}
 	}
@@ -161,9 +161,22 @@ func resolve(path string, uid int) (string, []string, error) {
 	}
 }
 
-// within reports whether path is dir or below it; both are clean.
-func within(path, dir string) bool {
-	return path == dir || strings.HasPrefix(path, strings.TrimSuffix(dir, "/")+"/")
+// holds reports whether dir is path or one of its parents, comparing by
+// identity: dir comes from resolve, with every symlink resolved, while path
+// may go through one (macOS's /var is a link to /private/var).
+func holds(dir, path string) bool {
+	want, err := os.Stat(dir)
+	if err != nil {
+		return false
+	}
+	for p := path; ; p = filepath.Dir(p) {
+		if fi, err := os.Stat(p); err == nil && os.SameFile(fi, want) {
+			return true
+		}
+		if p == filepath.Dir(p) {
+			return false
+		}
+	}
 }
 
 // parents lists the directories above dir, nearest first: up to and
