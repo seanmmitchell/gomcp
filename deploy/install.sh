@@ -279,6 +279,8 @@ elif [ "$firewall" -eq 1 ]; then
 fi
 mv -f /etc/systemd/system/gomcp.service.new /etc/systemd/system/gomcp.service
 
+# These public fragments must be readable even when the installer used umask 077.
+chmod 0644 /etc/systemd/system/gomcp.service /etc/systemd/system/gomcp-calls.service /etc/systemd/system/gomcp-calls.socket
 # Automatic cross-unit execution requires these exact units and no drop-ins.
 sha256sum /etc/systemd/system/gomcp.service /etc/systemd/system/gomcp-calls.service \
 	/etc/systemd/system/gomcp-calls.socket >/etc/gomcp/call-units.sha256

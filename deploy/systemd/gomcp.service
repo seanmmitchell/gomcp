@@ -6,7 +6,10 @@
 #   (umask 077 && gomcp token > /etc/gomcp/token)          # root-only
 #   install -m 0600 deploy/systemd/gomcp.env.example /etc/gomcp/gomcp.env   # root-only; edit it
 #   install -m 0644 deploy/systemd/gomcp.service deploy/systemd/gomcp-calls.service deploy/systemd/gomcp-calls.socket /etc/systemd/system/
-#   # set User= in both services and SocketUser= in the socket, then:
+#   # Set User= in both services and SocketUser= in the socket. For stock
+#   # units with the same account, record the installed fragments as root:
+#   sha256sum /etc/systemd/system/gomcp.service /etc/systemd/system/gomcp-calls.service /etc/systemd/system/gomcp-calls.socket > /etc/gomcp/call-units.sha256
+#   chmod 0644 /etc/gomcp/call-units.sha256
 #   systemctl daemon-reload && systemctl enable --now gomcp
 #   journalctl -u gomcp -f        # one line per tool call
 #   gomcp audit                   # as User=: the audit log of tool calls
