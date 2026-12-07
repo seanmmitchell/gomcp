@@ -57,23 +57,34 @@ func (s state) auditOff() bool {
 	return s.auditDB == "off" || s.auditDB == "none" || s.auditDB == ""
 }
 
+// resolveAuditFile snapshots the credential used for this connection. A
+// running worker must identify its actual database even after a file rotates.
+func (s state) resolveAuditFile() (state, error) {
+	if s.auditOff() || s.auditDSNFile == "" {
+		return s, nil
+	}
+	if s.auditDSN != "" {
+		return s, errors.New("set --audit-dsn or --audit-dsn-file, not both")
+	}
+	b, err := os.ReadFile(s.auditDSNFile)
+	if err != nil {
+		return s, fmt.Errorf("reading the audit DSN: %w", err)
+	}
+	s.auditDSN, s.auditDSNFile = strings.TrimSpace(string(b)), ""
+	return s, nil
+}
+
 // openAudit opens the audit database the flags select, or returns nil for
 // --audit-db off.
 func openAudit(ctx context.Context, s state, maxOutput int, log *slog.Logger) (*audit.Store, error) {
 	if s.auditOff() {
 		return nil, nil
 	}
-	dsn := s.auditDSN
-	if s.auditDSNFile != "" {
-		if dsn != "" {
-			return nil, errors.New("set --audit-dsn or --audit-dsn-file, not both")
-		}
-		b, err := os.ReadFile(s.auditDSNFile)
-		if err != nil {
-			return nil, fmt.Errorf("reading the audit DSN: %w", err)
-		}
-		dsn = strings.TrimSpace(string(b))
+	s, err := s.resolveAuditFile()
+	if err != nil {
+		return nil, err
 	}
+	dsn := s.auditDSN
 	if dsn == "" && s.auditDB == "sqlite" {
 		if s.dataDir == "" { // never ./audit.db
 			return nil, errors.New("no data directory for the audit database: set --data-dir or --audit-dsn")

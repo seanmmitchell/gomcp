@@ -4,6 +4,7 @@ Description=Execute and record accepted gomcp calls
 [Service]
 User=CHANGEME
 EnvironmentFile=/etc/gomcp/gomcp.env
+Environment=GOMCP_CALL_SOCKET=auto
 LoadCredential=token:/etc/gomcp/token
 # Use the same credential as the MCP service for a private audit DSN.
 #LoadCredential=audit-dsn:/etc/gomcp/audit-dsn

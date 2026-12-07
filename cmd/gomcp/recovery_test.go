@@ -22,8 +22,14 @@ import (
 
 func restartClient(t *testing.T, ctx context.Context, args ...string) (*mcp.ClientSession, *exec.Cmd) {
 	t.Helper()
+	return restartClientLogged(t, ctx, nil, args...)
+}
+
+func restartClientLogged(t *testing.T, ctx context.Context, stderr io.Writer, args ...string) (*mcp.ClientSession, *exec.Cmd) {
+	t.Helper()
 	cmd := exec.Command(os.Args[0], append([]string{"serve"}, args...)...)
 	cmd.Env = append(os.Environ(), "GOMCP_TEST_MAIN=1")
+	cmd.Stderr = stderr
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "restart-test", Version: "1"}, nil).Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -65,7 +71,16 @@ func TestRecoverShellWaitAndSession(t *testing.T) {
 		command = "Add-Content runs once; while (!(Test-Path release)) { Start-Sleep -Milliseconds 100 }; Write-Output original-shell-output"
 	}
 	args := []string{"--data-dir", dir, "--workspace-dir", work, "--mode", "stateful", "--shell", shell, "--job-backend", "pipe"}
-	submit, proc := restartClient(t, ctx, args...)
+	logs, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logs.Close()
+	logged := make(chan string, 1)
+	go func() { b, _ := io.ReadAll(logs); logged <- string(b) }()
+	args = append(args, "--log-level", "error")
+	submit, proc := restartClientLogged(t, ctx, writer, args...)
+	writer.Close()
 	health := restartCall(t, ctx, submit, "guest_health", nil)
 	if !strings.Contains(health, "0 open") || !strings.Contains(health, "active calls=0, execution processes=0, active sessions=0") {
 		t.Fatal(health)
@@ -107,8 +122,20 @@ func TestRecoverShellWaitAndSession(t *testing.T) {
 			return true
 		})
 	}
+	stateless, _ := restartClient(t, ctx, "--data-dir", dir, "--mode", "stateless")
+	if text := restartCall(t, ctx, stateless, "guest_health", nil); !strings.Contains(text, "1 open") || !strings.Contains(text, "active sessions=1") {
+		t.Fatal(text)
+	}
 	if err := proc.Process.Kill(); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case text := <-logged:
+		if strings.Contains(text, "level=INFO") {
+			t.Fatalf("worker ignored --log-level: %s", text)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker held the dead transport's stderr open")
 	}
 	reconnected, _ := restartClient(t, ctx, args...)
 	if s := restartCall(t, ctx, reconnected, "session_list", nil); !strings.Contains(s, id) {
@@ -118,7 +145,7 @@ func TestRecoverShellWaitAndSession(t *testing.T) {
 	if !strings.Contains(health, "1 open") {
 		t.Fatal(health)
 	}
-	if (runtime.GOOS == "linux" || runtime.GOOS == "windows") && !strings.Contains(health, "active calls=2, execution processes=1, active sessions=1") {
+	if !strings.Contains(health, "active calls=2, execution processes=1, active sessions=1") {
 		t.Fatal(health)
 	}
 	if err := os.WriteFile(release, nil, 0600); err != nil {
@@ -158,14 +185,14 @@ func TestCallHandoffAtDisconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	cfg := newCallClient(t.Context(), tools.Config{DataDir: dir, Audit: a}, db, "").cfg
+	cfg := newCallClient(t.Context(), tools.Config{DataDir: dir, Audit: a}, db, "", slog.LevelInfo).cfg
 	policy, err := cfg.fingerprint()
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "output")
 	args, _ := json.Marshal(map[string]any{"path": path, "content": "once", "append": true})
-	f, _ := json.Marshal(workerFrame{7, &tools.Invocation{Tool: "write_file", Arguments: args}})
+	f, _ := json.Marshal(workerFrame{ID: 7, Call: &tools.Invocation{Tool: "write_file", Arguments: args}})
 	for _, whole := range []bool{false, true} {
 		var wire bytes.Buffer
 		if err := json.NewEncoder(&wire).Encode(workerHello{Policy: policy}); err != nil {
@@ -193,6 +220,84 @@ func TestCallHandoffAtDisconnect(t *testing.T) {
 			if err != nil || rerr != nil || len(rows) != 1 || !rows[0].OK || string(b) != "once" {
 				t.Fatalf("complete handoff: %q, %v, %v, %+v", b, err, rerr, rows)
 			}
+		}
+	}
+}
+
+func TestForwardedRequestCancellation(t *testing.T) {
+	dir := privateDir(t)
+	db := state{dataDir: dir, auditDB: "sqlite", auditMigrate: true}
+	a, err := openAudit(t.Context(), db, 1024, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	client := newCallClient(t.Context(), tools.Config{DataDir: dir, Audit: a, Transport: "http"}, db, "", slog.LevelError)
+	defer client.close()
+	request, abort := context.WithCancel(t.Context())
+	defer abort()
+	ctx := tools.WithRequest(request)
+	args, _ := json.Marshal(map[string]any{"file": filepath.Join(t.TempDir(), "absent"), "timeout": 20})
+	done := make(chan error, 1)
+	go func() { _, err := client.run(ctx, tools.Invocation{Tool: "wait_for", Arguments: args}); done <- err }()
+	untilRestart(t, func() bool {
+		rows, err := a.Query(t.Context(), tools.AuditQuery{Tool: "wait_for"})
+		return err == nil && len(rows) == 1
+	})
+	abort()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("wait succeeded after cancellation")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel did not reach worker")
+	}
+	rows, err := a.Query(t.Context(), tools.AuditQuery{Tool: "wait_for"})
+	if err != nil || len(rows) != 1 || !strings.Contains(rows[0].Error, tools.ErrClientGone.Error()) {
+		t.Fatalf("cancellation receipt: %+v, %v", rows, err)
+	}
+}
+
+func TestWorkerPolicySnapshotsAuditCredential(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "database")
+	cfg := state{auditDB: "postgres", auditDSNFile: path}
+	resolve := func(value string) workerConfig {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		st, err := cfg.resolveAuditFile()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return newCallClient(t.Context(), tools.Config{}, st, "", slog.LevelInfo).cfg
+	}
+	worker := resolve("database-a")
+	a, err := worker.fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	front := resolve("database-b")
+	b, err := front.fingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stillA, err := worker.fingerprint()
+	if err != nil || a == b || a != stillA {
+		t.Fatalf("rotating the credential did not distinguish the running worker: %v", err)
+	}
+}
+
+func TestAutomaticWorkerRequiresStockUnit(t *testing.T) {
+	const path = "/etc/systemd/system/gomcp.service"
+	props := "FragmentPath=" + path + "\nDropInPaths=\nNeedDaemonReload=no\n"
+	if !stockUnit(props, path) {
+		t.Fatal("stock units should use the independent worker")
+	}
+	for _, edited := range []string{strings.Replace(props, "DropInPaths=", "DropInPaths=/etc/systemd/system/gomcp.service.d/policy.conf", 1), strings.Replace(props, "=no", "=yes", 1), strings.Replace(props, path, "/run/systemd/system/gomcp.service", 1), strings.Replace(props, "DropInPaths=\n", "", 1)} {
+		if stockUnit(edited, path) {
+			t.Fatalf("unknown or modified unit accepted: %s", edited)
 		}
 	}
 }

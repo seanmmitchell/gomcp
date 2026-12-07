@@ -279,6 +279,10 @@ elif [ "$firewall" -eq 1 ]; then
 fi
 mv -f /etc/systemd/system/gomcp.service.new /etc/systemd/system/gomcp.service
 
+# Automatic cross-unit execution requires these exact units and no drop-ins.
+sha256sum /etc/systemd/system/gomcp.service /etc/systemd/system/gomcp-calls.service \
+	/etc/systemd/system/gomcp-calls.socket >/etc/gomcp/call-units.sha256
+chmod 0644 /etc/gomcp/call-units.sha256
 systemctl daemon-reload
 systemctl enable gomcp >/dev/null 2>&1
 systemctl restart gomcp

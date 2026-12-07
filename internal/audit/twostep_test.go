@@ -327,7 +327,7 @@ func TestUnfinishedState(t *testing.T) {
 	// Where the system tells when a process started, a process that
 	// started after the call is not the one that ran it.
 	running, reused := tools.StateRunning, tools.StateInterrupted
-	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" && runtime.GOOS != "darwin" && runtime.GOOS != "freebsd" {
 		running, reused = tools.StateUnfinished, tools.StateUnfinished
 	}
 	current := state(st, time.Now(), pid)

@@ -492,9 +492,9 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 				// The tool may have failed because of the shutdown or on its
 				// own; say only that it happened during it.
 				err = fmt.Errorf("while gomcp was shutting down: %w", err)
-			} else if err != nil && ctx.Err() != nil && clientGone(ctx) {
+			} else if err != nil && ctx.Err() != nil && ClientGone(ctx) {
 				// Stopped because its HTTP request ended (see linkRequest).
-				err = fmt.Errorf("%w: %w", errClientGone, err)
+				err = fmt.Errorf("%w: %w", ErrClientGone, err)
 			}
 		}
 		// A failed call may return the output it had so far (bash when it
@@ -557,13 +557,13 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 	})
 }
 
-// clientGone reports whether the HTTP request a call came in on has ended
+// ClientGone reports whether the HTTP request a call came in on has ended
 // (see linkRequest): the client aborted it or went away. It asks the
 // request itself, as the call's context may have ended with another cause
 // first.
-func clientGone(ctx context.Context) bool {
+func ClientGone(ctx context.Context) bool {
 	req, ok := ctx.Value(requestKey{}).(context.Context)
-	return ok && req.Err() != nil
+	return (ok && req.Err() != nil) || errors.Is(context.Cause(ctx), ErrClientGone)
 }
 
 // cancelled tells why a call must not start any more, or returns nil:
@@ -575,8 +575,8 @@ func (r *registry) cancelled(ctx context.Context) error {
 	switch {
 	case r.cfg.Calls != nil && r.cfg.Calls.ctx.Err() != nil:
 		return errShutdown
-	case clientGone(ctx):
-		return errClientGone
+	case ClientGone(ctx):
+		return ErrClientGone
 	case ctx.Err() != nil:
 		return context.Cause(ctx)
 	}

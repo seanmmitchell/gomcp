@@ -228,15 +228,12 @@ func (r *registry) health(ctx context.Context, _ healthIn) (string, error) {
 	field("user", fmt.Sprintf("%s (uid %s), sudo: %s", h.User, h.UID, h.Sudo))
 	field("server", fmt.Sprintf("%s, pid %d, up %s", version.String(), os.Getpid(), duration(time.Since(started))))
 
-	if r.cfg.stateful() {
-		n, err := r.sessions.openCount()
-		if err != nil {
-			field("sessions", "unknown")
-		} else {
-			field("sessions", fmt.Sprintf("%d open", n))
-		}
+	// Stateful and stateless transports can share the same directory.
+	n, err := r.sessions.openCount()
+	if err != nil {
+		field("sessions", "unknown")
 	} else {
-		field("sessions", "0 open (stateless mode)")
+		field("sessions", fmt.Sprintf("%d open", n))
 	}
 	if store, ok := r.cfg.Audit.(ActivityStore); ok {
 		query, cancel := context.WithTimeout(ctx, 3*time.Second)

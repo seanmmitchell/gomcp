@@ -168,7 +168,11 @@ limits and read-only redaction apply. `--audit-db off` opts out of call recordin
 
 The installer gives `gomcp-calls.service` a private socket and a separate systemd control
 group. Restarting `gomcp.service` leaves accepted calls and pipe input available to its
-replacement. The two services must use matching tool and audit settings. After a policy
+replacement. Automatic selection requires the stock installed units. With custom unit files
+or drop-ins, the transport uses a child in its own control group, preserving its OS restrictions.
+A full restart of that group also ends its children. To use the separate service with custom units,
+apply the same OS policy and credentials to the worker and explicitly set `GOMCP_CALL_SOCKET` to
+`/run/gomcp-calls/worker.sock` in both service units. Both services must use matching tool and audit settings. After a policy
 change or binary upgrade, let active calls finish before restarting the execution service to
 apply it. Stopping the execution service ends its work. A standalone or stdio server uses a
 private child process instead. A replacement can read that child's results and job output;
@@ -241,8 +245,7 @@ A call is recorded when it starts, before the tool runs, and completed when it e
 a result shows as `RUNNING` while the gomcp process that runs it is alive, and as `INTERRUPTED` once
 that process is gone (killed, crashed or restarted during the call). Where gomcp cannot tell which, it
 shows `UNFINISHED`: for another host's calls, and when the process id is in use but gomcp cannot tell
-since when, so it may be a later process. That is the case on systems other than Linux and Windows,
-and for a process the system does not show in full: another user's process on Windows, or one that
+since when, so it may be a later process. That can happen for a process the system does not show in full, for example another user's process on Windows, or one that
 `/proc` hides on Linux (mounted with a `hidepid` option, or `ProtectProc=` in a systemd unit).
 Failed-call searches include all three.
 

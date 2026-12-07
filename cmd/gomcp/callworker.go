@@ -21,23 +21,17 @@ import (
 // service loads its own policy and audit credentials. Its clients send only
 // the policy fingerprint and the validated invocation.
 type workerConfig struct {
-	Config                          tools.Config
-	AuditDB, AuditDSN, AuditDSNFile string
-	AuditOutput                     int
+	Config            tools.Config
+	AuditDB, AuditDSN string
+	AuditOutput       int
+	LogLevel          slog.Level
 }
 
 func (c workerConfig) fingerprint() (string, error) {
-	// Transport and origin are properties of the caller. A systemd credential
-	// has a unit-specific directory, so compare the effective DSN instead.
+	// The transport identifies its caller. Log verbosity does not change
+	// the tool policy, so it need not match the independently managed unit.
 	c.Config.Transport, c.Config.Remote = "", ""
-	if c.AuditDSNFile != "" {
-		b, err := os.ReadFile(c.AuditDSNFile)
-		if err != nil {
-			return "", err
-		}
-		c.AuditDSN = string(b)
-		c.AuditDSNFile = ""
-	}
+	c.LogLevel = slog.LevelInfo
 	b, err := json.Marshal(c)
 	if err != nil {
 		return "", err
@@ -50,8 +44,9 @@ type workerHello struct {
 	Transport string
 }
 type workerFrame struct {
-	ID   uint64
-	Call *tools.Invocation
+	ID         uint64
+	Call       *tools.Invocation
+	ClientGone bool
 }
 type workerReply struct {
 	ID            uint64
@@ -83,8 +78,9 @@ type workerStream struct {
 	pending map[uint64]chan workerReply // protected by callClient.mu
 }
 
-func newCallClient(server context.Context, cfg tools.Config, audit state, socket string) *callClient {
-	return &callClient{server: server, cfg: workerConfig{Config: cfg, AuditDB: audit.auditDB, AuditDSN: audit.auditDSN, AuditDSNFile: audit.auditDSNFile, AuditOutput: audit.auditOutput}, socket: socket}
+func newCallClient(server context.Context, cfg tools.Config, audit state, socket string, level slog.Level) *callClient {
+	return &callClient{server: server, cfg: workerConfig{Config: cfg, AuditDB: audit.auditDB, AuditDSN: audit.auditDSN, AuditOutput: audit.auditOutput, LogLevel: level}, socket: socket}
+
 }
 
 func (c *callClient) connect(ctx context.Context) (*workerStream, error) {
@@ -210,7 +206,7 @@ func (c *callClient) run(ctx context.Context, call tools.Invocation) (string, er
 		}
 		c.mu.Lock()
 		if s.pending[id] != nil {
-			if err := s.enc.Encode(workerFrame{ID: id}); err != nil {
+			if err := s.enc.Encode(workerFrame{ID: id, ClientGone: tools.ClientGone(ctx)}); err != nil {
 				s.conn.Close()
 			}
 		}
@@ -243,14 +239,27 @@ func startCallWorker() (io.ReadWriteCloser, error) {
 		in.Close()
 		return nil, err
 	}
-	cmd.Stdout, cmd.Stderr = w, os.Stderr
+	// Let the frontend relay logs while it is connected. The detached
+	// process must never keep the MCP client's stderr/SSH channel open.
+	logs, logWriter, err := os.Pipe()
+	if err != nil {
+		in.Close()
+		out.Close()
+		w.Close()
+		return nil, err
+	}
+	cmd.Stdout, cmd.Stderr = w, logWriter
 	if err = cmd.Start(); err != nil {
+		logs.Close()
+		logWriter.Close()
 		in.Close()
 		out.Close()
 		w.Close()
 		return nil, err
 	}
 	w.Close()
+	logWriter.Close()
+	go func() { defer logs.Close(); _, _ = io.Copy(os.Stderr, logs) }()
 	go func() { _ = cmd.Wait() }()
 	return workerConn{out, in, func() error { return errors.Join(in.Close(), out.Close()) }}, nil
 }
@@ -261,8 +270,8 @@ func runCallWorker(ctx context.Context, input io.Reader, output io.Writer) error
 	if err := dec.Decode(&cfg); err != nil {
 		return err
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	store, err := openAudit(ctx, state{dataDir: cfg.Config.DataDir, auditDB: cfg.AuditDB, auditDSN: cfg.AuditDSN, auditDSNFile: cfg.AuditDSNFile}, cfg.AuditOutput, log)
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	store, err := openAudit(ctx, state{dataDir: cfg.Config.DataDir, auditDB: cfg.AuditDB, auditDSN: cfg.AuditDSN}, cfg.AuditOutput, log)
 	if err != nil {
 		return enc.Encode(workerReply{Error: err.Error()})
 	}
@@ -298,7 +307,7 @@ func serveCalls(ctx context.Context, cfg workerConfig, executor *tools.Executor,
 	var wg sync.WaitGroup
 	defer wg.Wait() // EOF loses the reply channel, not accepted work.
 	var mu, write sync.Mutex
-	active := make(map[uint64]context.CancelFunc)
+	active := make(map[uint64]context.CancelCauseFunc)
 	var last uint64
 	for {
 		var f workerFrame
@@ -311,7 +320,11 @@ func serveCalls(ctx context.Context, cfg workerConfig, executor *tools.Executor,
 		mu.Lock()
 		if f.Call == nil {
 			if cancel := active[f.ID]; cancel != nil {
-				cancel()
+				if f.ClientGone {
+					cancel(tools.ErrClientGone)
+				} else {
+					cancel(context.Canceled)
+				}
 			}
 			mu.Unlock()
 			continue
@@ -321,11 +334,11 @@ func serveCalls(ctx context.Context, cfg workerConfig, executor *tools.Executor,
 			return errors.New("invalid call sequence")
 		}
 		last = f.ID
-		callctx, cancel := context.WithCancel(ctx)
+		callctx, cancel := context.WithCancelCause(ctx)
 		active[f.ID] = cancel
 		mu.Unlock()
 		wg.Go(func() {
-			defer cancel()
+			defer cancel(nil)
 			out, err := executor.Run(callctx, *f.Call)
 			reply := workerReply{ID: f.ID, Output: out}
 			if err != nil {

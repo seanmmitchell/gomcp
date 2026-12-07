@@ -411,6 +411,10 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	if o.http != "" {
 		cfg.Transport, cfg.Remote = "http", ""
 	}
+	o.state, err = o.state.resolveAuditFile()
+	if err != nil {
+		return err
+	}
 	store, err := openAudit(ctx, o.state, o.auditOutput, log)
 	if err != nil {
 		return err
@@ -433,13 +437,16 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 		}
 	}
 	if workerService {
+		if os.Getenv("GOMCP_CALL_SOCKET") == "auto" && callSocket(ctx, "auto", log) == "" {
+			return errors.New("custom systemd settings require explicit configuration of both call units")
+		}
 		if store == nil {
 			return errors.New("call-service needs the audit database")
 		}
 		if _, err := tools.Register(nil, cfg); err != nil {
 			return err
 		}
-		client := newCallClient(ctx, cfg, o.state, "")
+		client := newCallClient(ctx, cfg, o.state, "", level)
 		return runCallService(ctx, client.cfg)
 	}
 	// Drain local handlers and transport waiters before closing their audit
@@ -449,7 +456,8 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	// The original execution process finishes an accepted call even if this
 	// transport dies. The audit record is the reconnecting client's receipt.
 	if store != nil {
-		client := newCallClient(ctx, cfg, o.state, os.Getenv("GOMCP_CALL_SOCKET"))
+		socket := callSocket(ctx, os.Getenv("GOMCP_CALL_SOCKET"), log)
+		client := newCallClient(ctx, cfg, o.state, socket, level)
 		defer client.close()
 		cfg.Forward = client.run
 	}

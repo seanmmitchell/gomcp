@@ -38,7 +38,7 @@ Type=simple
 # The account the tools act as.
 User=CHANGEME
 EnvironmentFile=/etc/gomcp/gomcp.env
-Environment=GOMCP_CALL_SOCKET=/run/gomcp-calls/worker.sock
+Environment=GOMCP_CALL_SOCKET=auto
 LoadCredential=token:/etc/gomcp/token
 # Optional PostgreSQL audit database (GOMCP_AUDIT_DB=postgres in gomcp.env),
 # its URL in a root-only file like the token (read as the audit-dsn
