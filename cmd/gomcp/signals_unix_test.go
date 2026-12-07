@@ -123,8 +123,9 @@ func (c *stdioChild) send(t *testing.T, msg string) {
 }
 
 // exit waits for gomcp to end and checks it exited 0, not by a signal,
-// with the bash call recorded as failed.
-func (c *stdioChild) exit(t *testing.T) {
+// with the end of the bash call recorded: failed, with an error that
+// contains wantErr. (Its start alone leaves a record that is not ok.)
+func (c *stdioChild) exit(t *testing.T, wantErr string) {
 	t.Helper()
 	done := make(chan error, 1)
 	go func() { done <- c.cmd.Wait() }()
@@ -148,8 +149,8 @@ func (c *stdioChild) exit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recs) != 1 || recs[0].OK {
-		t.Fatalf("audit records = %+v; want one failed bash call", recs)
+	if len(recs) != 1 || recs[0].OK || recs[0].State != "" || recs[0].Error == "" || !strings.Contains(recs[0].Error, wantErr) {
+		t.Fatalf("audit records = %+v; want one bash call that ended, failed with %q", recs, wantErr)
 	}
 }
 
@@ -161,7 +162,7 @@ func TestStdioClientGoneMidCall(t *testing.T) {
 	c.in.Close()
 	c.out.Close()
 	c.errPipe.Close()
-	c.exit(t)
+	c.exit(t, "")
 }
 
 func TestHangupStopsGracefully(t *testing.T) {
@@ -172,5 +173,5 @@ func TestHangupStopsGracefully(t *testing.T) {
 	if err := c.cmd.Process.Signal(syscall.SIGHUP); err != nil {
 		t.Fatal(err)
 	}
-	c.exit(t)
+	c.exit(t, "while gomcp was shutting down")
 }

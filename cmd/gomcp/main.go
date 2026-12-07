@@ -21,9 +21,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -119,9 +121,6 @@ type options struct {
 	waitTimeout, waitMaxTimeout                             time.Duration
 	jobTimeout, jobMaxTimeout                               time.Duration
 	state
-	// envErrs are bad GOMCP_* duration values, by flag name: an error
-	// unless the flag is given on the command line (see checkEnv).
-	envErrs map[string]error
 }
 
 // noLimit is how a duration flag that accepts "none" stores it; tools.Config
@@ -165,17 +164,31 @@ func (f durationFlag) Set(s string) error {
 	return nil
 }
 
-// checkEnv fails on a bad GOMCP_* duration whose flag was not given on the
-// command line, which would replace it.
-func (o *options) checkEnv(fs *flag.FlagSet) error {
+// checkEnv fails on a bad GOMCP_* duration or boolean whose flag was not
+// given on the command line, which would replace it.
+func (s *state) checkEnv(fs *flag.FlagSet) error {
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
-	for _, f := range []string{"timeout", "max-timeout", "wait-timeout", "wait-max-timeout", "job-timeout", "job-max-timeout"} {
-		if err := o.envErrs[f]; err != nil && !set[f] {
-			return err
+	for _, f := range slices.Sorted(maps.Keys(s.envErrs)) {
+		if !set[f] {
+			return s.envErrs[f]
 		}
 	}
 	return nil
+}
+
+// envWarnings are the warnings about GOMCP_* booleans read as false (see
+// flagSet) whose flag was not given on the command line.
+func (s *state) envWarnings(fs *flag.FlagSet) []string {
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	var out []string
+	for _, f := range slices.Sorted(maps.Keys(s.envWarns)) {
+		if !set[f] {
+			out = append(out, s.envWarns[f])
+		}
+	}
+	return out
 }
 
 // state are the flags for the data directory and the audit database,
@@ -185,10 +198,17 @@ type state struct {
 	auditDB, auditDSN, auditDSNFile, auditRetain string
 	auditOutput                                  int
 	auditMigrate                                 bool
+	// envErrs are bad GOMCP_* duration and boolean values, by flag name:
+	// an error unless the flag is given on the command line (see checkEnv).
+	// envWarns are bad booleans that are only warned about (envWarnings).
+	envErrs  map[string]error
+	envWarns map[string]string
 }
 
 // addStateFlags declares the data directory and audit database flags.
 func addStateFlags(fs *flag.FlagSet, s *state) {
+	s.envErrs = map[string]error{}
+	s.envWarns = map[string]string{}
 	str := func(p *string, flagName, env, def, help string) {
 		fs.StringVar(p, flagName, envOr(env, def), help+" ("+env+")")
 	}
@@ -196,7 +216,13 @@ func addStateFlags(fs *flag.FlagSet, s *state) {
 	str(&s.auditDB, "audit-db", "GOMCP_AUDIT_DB", "sqlite", "audit database: sqlite, postgres or off")
 	str(&s.auditDSN, "audit-dsn", "GOMCP_AUDIT_DSN", "", "SQLite file (default <data-dir>/audit.db) or PostgreSQL URL; prefer --audit-dsn-file for passwords")
 	str(&s.auditDSNFile, "audit-dsn-file", "GOMCP_AUDIT_DSN_FILE", "", "file holding the audit DSN")
-	fs.BoolVar(&s.auditMigrate, "audit-migrate", envBoolOr("GOMCP_AUDIT_MIGRATE", true), "create and upgrade the audit schema on start; false only checks it, for a database role that may not change it (GOMCP_AUDIT_MIGRATE)")
+	// false protects the schema, so another value is an error (checkEnv):
+	// a typo must not migrate with a role meant only to use it.
+	migrate, err := envBoolOr("GOMCP_AUDIT_MIGRATE", true)
+	if err != nil {
+		s.envErrs["audit-migrate"] = err
+	}
+	fs.BoolVar(&s.auditMigrate, "audit-migrate", migrate, "create and upgrade the audit schema on start; false only checks it, for a database role that may not change it (GOMCP_AUDIT_MIGRATE)")
 }
 
 // flagSet declares the serve flags with defaults from the environment.
@@ -226,14 +252,30 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.auditRetain, "audit-retention", "GOMCP_AUDIT_RETENTION", "", "delete audit records older than this, e.g. 90d (default: keep all)")
 	fs.IntVar(&o.auditOutput, "audit-output", envInt("GOMCP_AUDIT_OUTPUT", 65536), "most bytes of each call's output to keep in the audit log; 0 keeps none (GOMCP_AUDIT_OUTPUT)")
 	addStateFlags(fs, &o.state)
-	fs.BoolVar(&o.readOnly, "read-only", envBool("GOMCP_READ_ONLY"), "turn off bash, the job tools, write_file and edit_file (GOMCP_READ_ONLY)")
-	fs.BoolVar(&o.sudo, "sudo", envBool("GOMCP_SUDO"), "run journalctl, systemctl and ss through sudo -n for a full view (GOMCP_SUDO)")
-	fs.BoolVar(&o.auditRequired, "audit-required", envBool("GOMCP_AUDIT_REQUIRED"), "refuse a tool call whose start cannot be recorded in the audit log, instead of running it unrecorded (GOMCP_AUDIT_REQUIRED)")
-	fs.BoolVar(&o.auditAllHosts, "audit-log-all-hosts", envBool("GOMCP_AUDIT_LOG_ALL_HOSTS"), "let audit_log show the calls of every host sharing the audit database, not only this host's (GOMCP_AUDIT_LOG_ALL_HOSTS)")
-	fs.BoolVar(&o.auditLogDetails, "audit-log-details", envBool("GOMCP_AUDIT_LOG_DETAILS"), "let audit_log show the output, errors and commands of every call on a server without bash (--read-only), which withholds them by default, and let its file tools open the data directory and audit database (GOMCP_AUDIT_LOG_DETAILS)")
+	// A GOMCP_* boolean that is neither true nor false (systemd keeps a
+	// comment after a value as part of it) is an error (checkEnv) when the
+	// flag turns on a protection: a typo must not leave --read-only or
+	// --audit-required off. When the flag grants more, the value is read as
+	// false, as gomcp always did, with a warning (envWarnings): false is the
+	// safe reading, and a gomcp.env kept by an upgrade keeps working.
+	boolean := func(p *bool, flagName, env string, protects bool, help string) {
+		v, err := envBool(env)
+		if err != nil {
+			if protects {
+				o.envErrs[flagName] = err
+			} else {
+				o.envWarns[flagName] = fmt.Sprintf("%s=%q is neither true nor false: read as false (use true or false, with no comment after it)", env, strings.TrimSpace(os.Getenv(env)))
+			}
+		}
+		fs.BoolVar(p, flagName, v, help+" ("+env+")")
+	}
+	boolean(&o.readOnly, "read-only", "GOMCP_READ_ONLY", true, "turn off bash, the job tools, write_file and edit_file")
+	boolean(&o.sudo, "sudo", "GOMCP_SUDO", false, "run journalctl, systemctl and ss through sudo -n for a full view")
+	boolean(&o.auditRequired, "audit-required", "GOMCP_AUDIT_REQUIRED", true, "refuse every tool call but audit_log (which only reads the log) whose start cannot be recorded in the audit log, instead of running it unrecorded")
+	boolean(&o.auditAllHosts, "audit-log-all-hosts", "GOMCP_AUDIT_LOG_ALL_HOSTS", false, "let audit_log show the calls of every host sharing the audit database, not only this host's")
+	boolean(&o.auditLogDetails, "audit-log-details", "GOMCP_AUDIT_LOG_DETAILS", false, "let audit_log show the output, errors and arguments of every call on a server without bash (--read-only), which withholds them by default, and let its file tools open the data directory and audit database")
 	fs.IntVar(&o.maxOutput, "max-output", envInt("GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
 	// Durations take days too (7d). A bad GOMCP_* value is an error (checkEnv).
-	o.envErrs = map[string]error{}
 	dur := func(p *time.Duration, flagName, env string, def time.Duration, none bool, help string) {
 		*p = def
 		f := durationFlag{p: p, none: none}
@@ -302,6 +344,9 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 	// Logs go to stderr: on stdio, stdout carries the protocol.
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
+	for _, w := range o.envWarnings(fs) {
+		log.Warn(w)
+	}
 
 	// systemd's LoadCredential (247+) hands the root-only token and DSN
 	// files to the service in $CREDENTIALS_DIRECTORY.
@@ -431,6 +476,9 @@ func cmdTools(args []string, stdout, stderr io.Writer) error {
 	if err := o.checkEnv(fs); err != nil {
 		return err
 	}
+	for _, w := range o.envWarnings(fs) {
+		fmt.Fprintln(stderr, "gomcp: warning:", w)
+	}
 	cfg := o.toolsConfig(nil)
 	if err := tools.CheckWaitHosts(cfg.WaitHosts); err != nil {
 		return err
@@ -536,12 +584,23 @@ func envOr(key, def string) string {
 	return def
 }
 
-func envBool(key string) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+// envBool reads a boolean variable: 1, t, true, yes or on, or 0, f,
+// false, no or off, in any case; unset or empty is false. Another value is
+// an error.
+func envBool(key string) (bool, error) { return envBoolOr(key, false) }
+
+// envBoolOr is envBool with def for a variable that is unset or empty.
+func envBoolOr(key string, def bool) (bool, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	switch strings.ToLower(v) {
+	case "":
+		return def, nil
 	case "1", "t", "true", "yes", "on":
-		return true
+		return true, nil
+	case "0", "f", "false", "no", "off":
+		return false, nil
 	}
-	return false
+	return def, fmt.Errorf("%s=%q: use true or false", key, v)
 }
 
 func envInt(key string, def int) int {

@@ -29,15 +29,33 @@ func stopProcessGroup(cmd *exec.Cmd, _ time.Duration) (release func(), err error
 
 // killTree ends pid and its descendants with taskkill /T, falling back to
 // the process alone. Windows has no POSIX process groups or signals.
+// taskkill also fails when a descendant exits while it walks the tree, and
+// the fallback then fails on a pid that has ended (Access is denied while a
+// handle to it is still open): what counts is that pid has ended.
 func killTree(pid int) error {
 	if err := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run(); err == nil {
 		return nil
 	}
 	p, err := os.FindProcess(pid)
-	if err != nil {
-		return err
+	if err == nil {
+		err = p.Kill()
 	}
-	return p.Kill()
+	if err != nil && processEnded(pid, time.Second) {
+		return nil
+	}
+	return err
+}
+
+// processEnded reports whether pid is not a running process, waiting up to
+// d for it to end: TerminateProcess returns before the process has ended.
+func processEnded(pid int, d time.Duration) bool {
+	h, err := syscall.OpenProcess(syscall.SYNCHRONIZE, false, uint32(pid))
+	if err != nil {
+		return !processAlive(pid)
+	}
+	defer syscall.CloseHandle(h)
+	ev, err := syscall.WaitForSingleObject(h, uint32(d/time.Millisecond))
+	return err == nil && ev == syscall.WAIT_OBJECT_0
 }
 
 func owner(any) string { return "" }

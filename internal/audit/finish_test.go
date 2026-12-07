@@ -155,6 +155,50 @@ func TestCloseStoresKeptResults(t *testing.T) {
 	}
 }
 
+// While Finish writes a result, the process that ran the call shows it as
+// running, not as unfinished; then with its result, stored or kept.
+func TestRunningWhileFinishing(t *testing.T) {
+	setRetries(t, time.Hour, time.Hour)
+	var logs bytes.Buffer
+	st, _ := keptStores(t, &logs)
+	var (
+		id     atomic.Int64
+		down   atomic.Bool
+		during []string
+	)
+	hookResults(t, st, func() error {
+		if id := id.Swap(0); id != 0 { // Finish's write, not Close's
+			during = append(during, get(t, st, id).State)
+		}
+		if down.Load() {
+			return errors.New("database is locked")
+		}
+		return nil
+	})
+
+	ctx := context.Background()
+	stored := beginCall(t, st, "make")
+	id.Store(stored)
+	if err := st.Finish(ctx, stored, tools.CallRecord{Tool: "bash", OK: true, Output: "built"}); err != nil {
+		t.Fatal(err)
+	}
+	down.Store(true)
+	kept := beginCall(t, st, "make check")
+	id.Store(kept)
+	if err := st.Finish(ctx, kept, tools.CallRecord{Tool: "bash", Error: "exit status 2"}); err == nil {
+		t.Fatal("Finish with the database locked succeeded")
+	}
+	if !slices.Equal(during, []string{tools.StateRunning, tools.StateRunning}) {
+		t.Errorf("states while the results were written: %q, want running", during)
+	}
+	if r := get(t, st, stored); r.State != "" || !r.OK || r.Output != "built" {
+		t.Errorf("a call whose result was stored: %+v", r)
+	}
+	if r := get(t, st, kept); r.State != "" || r.OK || r.Error != "exit status 2" {
+		t.Errorf("a call whose result was kept: %+v", r)
+	}
+}
+
 // In the process that ran them, the calls whose results wait to be stored
 // are searched by those results, and the limit counts only the calls a
 // search lets through.
@@ -202,7 +246,7 @@ func TestQueryKeptResults(t *testing.T) {
 }
 
 // At most maxKept results wait to be stored: past that the oldest is
-// dropped, with a warning.
+// dropped, with an error in the log.
 func TestKeptResultsBound(t *testing.T) {
 	setRetries(t, time.Hour, time.Hour)
 	defer func(n int) { maxKept = n }(maxKept)
@@ -249,13 +293,14 @@ func TestKeptResultsBound(t *testing.T) {
 		}
 	}
 	l := logs.String()
-	if strings.Count(l, "dropping the oldest") != 1 || !strings.Contains(l, "record="+strconv.FormatInt(ids[0], 10)) {
+	if strings.Count(l, "level=ERROR msg=\"audit: too many call results wait to be stored; dropping the oldest") != 1 || !strings.Contains(l, "record="+strconv.FormatInt(ids[0], 10)) {
 		t.Errorf("log:\n%s", l)
 	}
 }
 
 // Close gives up on a database that does not answer, after closeTimeout,
-// and says which results were not stored.
+// and says which results were not stored, at the error level: a log that
+// shows only errors keeps it too.
 func TestCloseDoesNotHang(t *testing.T) {
 	setRetries(t, time.Hour, time.Hour)
 	defer func(d time.Duration) { closeTimeout = d }(closeTimeout)
@@ -283,7 +328,7 @@ func TestCloseDoesNotHang(t *testing.T) {
 		t.Errorf("Close took %s", took)
 	}
 	l := logs.String()
-	if !strings.Contains(l, "could not be stored") || !strings.Contains(l, "records=["+strconv.FormatInt(id, 10)+"]") {
+	if !strings.Contains(l, "level=ERROR msg=\"audit: the results of these calls could not be stored") || !strings.Contains(l, "records=["+strconv.FormatInt(id, 10)+"]") {
 		t.Errorf("log:\n%s", l)
 	}
 }

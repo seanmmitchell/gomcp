@@ -27,7 +27,12 @@ func symlink(t *testing.T, target, link string) {
 func safeBase(t *testing.T) string {
 	t.Helper()
 	base := t.TempDir()
-	if err := checkParents(filepath.Join(base, "x")); err != nil {
+	x := filepath.Join(base, "x") // checkParents resolves the whole path
+	if err := os.Mkdir(x, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(x)
+	if err := checkParents(x); err != nil {
 		t.Skipf("the test directory itself is not safe: %v", err)
 	}
 	return base

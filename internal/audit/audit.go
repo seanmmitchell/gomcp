@@ -54,10 +54,11 @@ type Options struct {
 	// unfinished calls are still running.
 	Host string
 	// NoMigrate leaves the schema as it is and only checks that it is
-	// current, for a database role that may not change it. Migrate with
-	// the owner's role then (gomcp audit migrate).
+	// current, for a database role that may not change it: it creates no
+	// table, not even goose's. Migrate with the owner's role then (gomcp
+	// audit migrate).
 	NoMigrate bool
-	// Logger gets the warnings about results Finish could not store
+	// Logger gets the errors about results Finish could not store
 	// (default: slog.Default()).
 	Logger *slog.Logger
 }
@@ -360,15 +361,30 @@ func migrateUp(ctx context.Context, dialect goose.Dialect, driver string, db *sq
 }
 
 // checkSchema fails unless the database has every embedded migration. It
-// needs only SELECT on goose_db_version.
+// only reads: SELECT on goose_db_version, and the catalog to find it.
 func checkSchema(ctx context.Context, dialect goose.Dialect, driver string, db *sql.DB) error {
 	p, err := provider(dialect, driver, db, false)
 	if err != nil {
 		return err
 	}
-	current, target, err := p.GetVersions(ctx)
-	if err != nil {
-		return fmt.Errorf("checking the audit database schema (with --audit-migrate=false): %w; run `gomcp audit migrate` with the database owner's DSN first", err)
+	// goose creates goose_db_version when it is missing, even to read the
+	// version: a table the host role created would then block the owner's
+	// migration. Look for it first, where goose does.
+	exists := `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'goose_db_version'`
+	if driver == "postgres" {
+		exists = `SELECT count(*) FROM pg_tables WHERE (current_schema() IS NULL OR schemaname = current_schema()) AND tablename = 'goose_db_version'`
+	}
+	var n int
+	if err := db.QueryRowContext(ctx, exists).Scan(&n); err != nil {
+		return fmt.Errorf("checking the audit database schema (with --audit-migrate=false): %w", err)
+	}
+	sources := p.ListSources()
+	current, target := int64(0), sources[len(sources)-1].Version
+	if n > 0 {
+		current, target, err = p.GetVersions(ctx)
+		if err != nil {
+			return fmt.Errorf("checking the audit database schema (with --audit-migrate=false): %w; run `gomcp audit migrate` with the database owner's DSN first", err)
+		}
 	}
 	if current < target {
 		return fmt.Errorf("the audit database schema is at version %d and this gomcp needs %d: run `gomcp audit migrate` with the database owner's DSN (--audit-migrate=false does not migrate)", current, target)
@@ -436,7 +452,7 @@ func (s *Store) flush() {
 	}
 	s.mu.Unlock()
 	if len(ids) > 0 {
-		s.log.Warn("audit: the results of these calls could not be stored; their records stay unfinished", "records", ids, "error", err)
+		s.log.Error("audit: the results of these calls could not be stored; their records stay unfinished", "records", ids, "error", err)
 	}
 }
 
@@ -477,6 +493,8 @@ func (s *Store) Begin(ctx context.Context, c tools.CallRecord) (int64, error) {
 	if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
 		return 0, err
 	}
+	// The INSERT assigns the id: a query in the moment between its commit
+	// and this may still show the new call as unfinished.
 	s.mu.Lock()
 	s.running[row.ID] = true
 	s.mu.Unlock()
@@ -491,9 +509,13 @@ func (s *Store) Begin(ctx context.Context, c tools.CallRecord) (int64, error) {
 // this process shows the call with its result, and the others without one
 // (running, or unfinished where they cannot tell).
 func (s *Store) Finish(ctx context.Context, id int64, c tools.CallRecord) error {
-	s.mu.Lock()
-	delete(s.running, id) // the call has ended, whether its record is complete or not
-	s.mu.Unlock()
+	// The call shows as running until its result is stored or kept, and
+	// then with its result (Query looks for a kept one first).
+	defer func() {
+		s.mu.Lock()
+		delete(s.running, id)
+		s.mu.Unlock()
+	}()
 	res := result{
 		durationMs:  c.Duration.Milliseconds(),
 		ok:          c.OK,
@@ -557,7 +579,7 @@ func (s *Store) keep(k keptResult) bool {
 	}
 	s.mu.Unlock()
 	if dropped != nil {
-		s.log.Warn("audit: too many call results wait to be stored; dropping the oldest, its record stays unfinished",
+		s.log.Error("audit: too many call results wait to be stored; dropping the oldest, its record stays unfinished",
 			"record", dropped.id, "tool", dropped.tool, "kept", maxKept)
 	}
 	return true

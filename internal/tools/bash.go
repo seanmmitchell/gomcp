@@ -18,15 +18,22 @@ type bashIn struct {
 	Background bool   `json:"background,omitempty" jsonschema:"start the command as a background job and return its id at once: for long-running or interactive commands (servers, scans, REPLs, msfconsole, ssh)"`
 }
 
+// bashAsRoot is isRoot, replaced in tests to cover gomcp running as root
+// and as another user.
+var bashAsRoot = isRoot
+
 func (r *registry) addBash() {
 	shell := strings.Join(r.cfg.Shell, " ")
 	stop := "the command and its children are killed"
+	// Unless it runs as root, the server cannot signal root processes; sudo
+	// passes the SIGTERM on to its own command alone.
+	rootSurvives := runtime.GOOS != "windows" && !bashAsRoot()
 	if runtime.GOOS != "windows" {
-		// The server cannot signal root processes; sudo passes the SIGTERM
-		// on to its own command alone.
-		stop = fmt.Sprintf("the command's process group gets SIGTERM, then SIGKILL %s later. Root processes "+
-			"get neither, except that sudo passes the SIGTERM on to the command it started: processes that "+
-			"command started, and one that ignores SIGTERM, can keep running as root", killGrace)
+		stop = fmt.Sprintf("the command's process group gets SIGTERM, then SIGKILL %s later", killGrace)
+	}
+	if rootSurvives {
+		stop += ". Root processes get neither, except that sudo passes the SIGTERM on to the command it " +
+			"started: processes that command started, and one that ignores SIGTERM, can keep running as root"
 		if have("timeout") {
 			stop += ", so wrap long root commands as `sudo timeout -k 5 <secs> cmd`"
 		}
@@ -62,7 +69,11 @@ func (r *registry) addBash() {
 			out += "\n"
 		}
 		if res.TimedOut {
-			return fmt.Sprintf("%s[killed after %s timeout]", out, timeout), nil
+			note := ""
+			if rootSurvives {
+				note = "; root processes started with sudo may still be running"
+			}
+			return fmt.Sprintf("%s[stopped after %s timeout%s]", out, timeout, note), nil
 		}
 		if ctx.Err() != nil {
 			// The output so far goes to the audit record as output (not in

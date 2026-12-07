@@ -15,8 +15,14 @@
 #
 # Re-running upgrades the binary and unit and keeps the token, the settings
 # in gomcp.env and the firewall, and sets the owner and mode of the token
-# and gomcp.env again. A firewall written by install.sh moves to
-# the port gomcp.env listens on; a hand-written gomcp.nft is kept as is.
+# and gomcp.env again. It warns when a group or others could read the kept
+# token, or its group is not root (as earlier installs left it, readable by
+# that group); remove /etc/gomcp/token before a run for a new one. A firewall
+# written by install.sh moves to the port gomcp.env listens on; a
+# hand-written gomcp.nft is kept as is.
+# A kept gomcp.env must give GOMCP_READ_ONLY, GOMCP_AUDIT_REQUIRED and
+# GOMCP_AUDIT_MIGRATE as plain true or false (no comment after the value),
+# or the upgraded gomcp does not start.
 # Without --allow, and with no earlier firewall, no firewall is installed.
 # Run from an extracted release archive or a checkout (after `make build`).
 set -eu
@@ -197,12 +203,24 @@ mv -f /usr/local/bin/gomcp.new /usr/local/bin/gomcp
 
 # A new token goes to a new file, so an existing empty file cannot lend it a
 # wider mode. The owner and mode are set again on every run, so they follow
-# a systemd upgrade, another --user, or a file made by hand.
+# a systemd upgrade, another --user, or a file made by hand. A kept token
+# that its group or others could read (earlier installs on systemd before
+# 247 gave it to the --user's group, mode 0640) may have been copied, and
+# narrowing the file does not take it back: that gets a warning. So does
+# one whose group is not root even at mode 0600 or 0400, as it was most
+# likely narrowed by hand after such an install; this installer gives the
+# token group root.
 if [ ! -s "$token_file" ]; then
 	echo "Creating the bearer token in $token_file"
 	rm -f "$token_file.new"
 	(umask 077 && /usr/local/bin/gomcp token >"$token_file.new")
 	mv -f "$token_file.new" "$token_file"
+else
+	tmode="$(stat -L -c %a "$token_file")"
+	tgroup="$(stat -L -c %g "$token_file")"
+	if [ $((0$tmode & 044)) -ne 0 ] || [ "$tgroup" -ne 0 ]; then
+		echo "install.sh: warning: $token_file was mode $tmode with group $tgroup, so its group or other users can read the token or may have read it before it was narrowed, and a copy of it still works. For a new one, remove $token_file, run install.sh again and give the clients the new token." >&2
+	fi
 fi
 if [ "${sdver:-0}" -lt 247 ]; then
 	echo "systemd ${sdver:-?} has no LoadCredential: making $token_file readable by $user only"
