@@ -823,6 +823,39 @@ func (s *Store) Query(ctx context.Context, q tools.AuditQuery) ([]tools.CallReco
 	return out, nil
 }
 
+// Activity counts other calls with a live owner on this host. Read only
+// identities, so health never loads arguments, output or completed history.
+func (s *Store) Activity(ctx context.Context) (tools.Activity, error) {
+	var activity tools.Activity
+	var pending []toolCall
+	err := s.read.WithContext(ctx).Select("id", "pid", "host", "started_at", "agent_session").Where("finished = ? AND host = ? AND tool <> ?", false, text(s.host), "guest_health").Find(&pending).Error
+	if err != nil {
+		return activity, err
+	}
+	owners := make(map[int64]bool)
+	sessions := make(map[string]bool)
+	for _, r := range pending {
+		if err := ctx.Err(); err != nil {
+			return tools.Activity{}, err
+		}
+		if _, kept := s.keptFor(r.ID); kept {
+			continue
+		}
+		switch s.state(r) {
+		case tools.StateRunning:
+			activity.Calls++
+			owners[r.PID] = true
+			if r.AgentSession != "" {
+				sessions[r.AgentSession] = true
+			}
+		case tools.StateUnfinished:
+			activity.Unverified++
+		}
+	}
+	activity.Processes, activity.Sessions = len(owners), len(sessions)
+	return activity, nil
+}
+
 // state tells what became of a call that has no result: whether the gomcp
 // process that ran it is still there. Only this host's processes can be
 // checked, and only where the system tells when a process started can a

@@ -151,7 +151,7 @@ func (r *registry) addHealth() {
 		Name:  "guest_health",
 		Title: "Host health summary",
 		Description: "One-call health check of this host: OS, kernel, uptime, load, memory, swap, disk usage " +
-			"of /, failed systemd units, clock sync, the server's user and sudo access, and warnings for " +
+			"of /, open sessions, active MCP calls and their processes, failed systemd units, clock sync, the server's user and sudo access, and warnings for " +
 			"anything that looks wrong. Start here when asked how the machine is doing.",
 	}, false, r.health)
 }
@@ -227,6 +227,33 @@ func (r *registry) health(ctx context.Context, _ healthIn) (string, error) {
 	}
 	field("user", fmt.Sprintf("%s (uid %s), sudo: %s", h.User, h.UID, h.Sudo))
 	field("server", fmt.Sprintf("%s, pid %d, up %s", version.String(), os.Getpid(), duration(time.Since(started))))
+
+	if r.cfg.stateful() {
+		n, err := r.sessions.openCount()
+		if err != nil {
+			field("sessions", "unknown")
+		} else {
+			field("sessions", fmt.Sprintf("%d open", n))
+		}
+	} else {
+		field("sessions", "0 open (stateless mode)")
+	}
+	if store, ok := r.cfg.Audit.(ActivityStore); ok {
+		query, cancel := context.WithTimeout(ctx, 3*time.Second)
+		activity, err := store.Activity(query)
+		cancel()
+		if err != nil {
+			field("MCP work", "unknown")
+		} else {
+			v := fmt.Sprintf("active calls=%d, execution processes=%d, active sessions=%d", activity.Calls, activity.Processes, activity.Sessions)
+			if activity.Unverified != 0 {
+				v += fmt.Sprintf(", unverified calls=%d", activity.Unverified)
+			}
+			field("MCP work", v)
+		}
+	} else {
+		field("MCP work", "unavailable (no activity store)")
+	}
 
 	status := "status: ok\n"
 	if len(warn) > 0 {

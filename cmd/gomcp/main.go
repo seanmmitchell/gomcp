@@ -67,6 +67,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "serve", "server":
 		err = cmdServe(ctx, rest, stderr)
+	case "call-service":
+		err = cmdServer(ctx, rest, stderr, true)
+	case "call-worker":
+		err = runCallWorker(ctx, os.Stdin, stdout)
 	case "tools":
 		err = cmdTools(rest, stdout, stderr)
 	case "audit":
@@ -329,6 +333,10 @@ func (o *options) toolsConfig(log *slog.Logger) tools.Config {
 }
 
 func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
+	return cmdServer(ctx, args, stderr, false)
+}
+
+func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerService bool) error {
 	var o options
 	fs := flagSet("serve", &o, stderr)
 	if err := fs.Parse(args); err != nil {
@@ -418,18 +426,33 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 			// state like the data directory (tools.Config.PrivatePaths).
 			cfg.PrivatePaths = store.Files()
 		}
-		if err := startRetention(ctx, store, o.auditRetain, log); err != nil {
-			return err
+		if !workerService {
+			if err := startRetention(ctx, store, o.auditRetain, log); err != nil {
+				return err
+			}
 		}
 	}
-	// On shutdown, cancel the tool calls in flight (killing the commands
-	// they run), and let each finish and be recorded before the audit
-	// store closes (this defer runs before store.Close). The 15s count from
-	// the signal and include the HTTP drain, and store.Close takes at most
-	// 3s more to store the results it could not store before, so the whole
-	// shutdown stays within the unit's TimeoutStopSec=20s.
+	if workerService {
+		if store == nil {
+			return errors.New("call-service needs the audit database")
+		}
+		if _, err := tools.Register(nil, cfg); err != nil {
+			return err
+		}
+		client := newCallClient(ctx, cfg, o.state, "")
+		return runCallService(ctx, client.cfg)
+	}
+	// Drain local handlers and transport waiters before closing their audit
+	// connection. Accepted work has its own process and audit connection.
 	calls := tools.NewCalls()
 	cfg.Calls = calls
+	// The original execution process finishes an accepted call even if this
+	// transport dies. The audit record is the reconnecting client's receipt.
+	if store != nil {
+		client := newCallClient(ctx, cfg, o.state, os.Getenv("GOMCP_CALL_SOCKET"))
+		defer client.close()
+		cfg.Forward = client.run
+	}
 	defer context.AfterFunc(ctx, calls.Cancel)()
 	defer func() {
 		if !calls.Wait(15 * time.Second) {

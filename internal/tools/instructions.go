@@ -21,7 +21,7 @@ func Instructions(h Host, cfg Config, extra string) string {
 	}
 	if cfg.stateful() {
 		b.WriteString("This server keeps sessions: call session_start first, with a topic, then pass the id it " +
-			"returns as session to every tool except session_start and session_list. A session groups your calls " +
+			"returns as session to every tool except session_start, session_list and guest_health. A session groups your calls " +
 			"for one task; start one per task, and one per parallel line of work or subagent. ")
 		if shell {
 			b.WriteString("It has its own workspace directory, where its bash calls start. ")
@@ -53,7 +53,7 @@ func Instructions(h Host, cfg Config, extra string) string {
 	}
 	b.WriteString("Use wait_for instead of sleep loops to wait for a service, port, URL, log line or job. ")
 	if cfg.Audit != nil && !slices.Contains(cfg.Disabled, "audit_log") {
-		b.WriteString("Every tool call is recorded; audit_log shows what was done on this host before. ")
+		b.WriteString("Every tool call is recorded. After a server restart, use session_list in stateful mode and audit_log to find the original call and its result before submitting work again. ")
 	}
 	if cfg.stateful() && shell {
 		b.WriteString("Relative paths are resolved against the session's working directory (~ is " + h.Home + "); " +

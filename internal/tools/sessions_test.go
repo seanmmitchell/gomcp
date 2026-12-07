@@ -143,7 +143,7 @@ func TestSessionRequired(t *testing.T) {
 	cfg := statefulConfig(t)
 	cs := connect(t, cfg)
 	// Without a session the call is refused, by the schema.
-	if _, isErr := call(t, cs, "guest_health", nil); !isErr {
+	if _, isErr := call(t, cs, "list_directory", nil); !isErr {
 		t.Error("a call without a session ran")
 	}
 	fails(t, cs, "list_directory", map[string]any{"session": "s0a1b2c3d4e5f"}, "no session s0a1b2c3d4e5f")

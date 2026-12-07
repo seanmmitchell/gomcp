@@ -22,7 +22,7 @@ Issues and pull requests are welcome; see [Development](#development).
 
 | Tool | What it does | Changes the host |
 | --- | --- | --- |
-| `guest_health` | One-call health check: OS, kernel, uptime, load, memory, swap, disk, failed units, NTP sync, sudo access. Includes warnings | no |
+| `guest_health` | One-call health check: OS, kernel, uptime, load, memory, swap, disk, failed units, NTP sync, sudo access, open sessions, active calls and their execution processes. Includes warnings | no |
 | `bash` | Run a command with `bash -lc`. Returns combined output and the exit code. On timeout (default 15 min, max 24 h) its process group gets SIGTERM, then SIGKILL 2 s later. When gomcp does not itself run as root, root processes get neither, except that `sudo` passes the SIGTERM on to its command, so wrap long root commands as `sudo timeout -k 5 <secs> cmd`. With `background: true` it starts a [background job](#background-jobs) instead | **yes** |
 | `job_output` | New output of a background job since the last read, or from an offset. Can wait for a regex, or show the visible screen | no |
 | `job_input` | Type a line, or send keys such as `C-c`, `Up` or `Enter`, to a running job, then return what it printed | **yes** |
@@ -65,8 +65,8 @@ path again before each look. A link that changes between that check and the open
 By default gomcp is stateless: every `bash` call is a fresh shell, so `cd` and `export` are lost
 between calls and agents chain commands with `&&`. With `--mode stateful` it keeps sessions. An agent
 first calls `session_start` with a topic and gets an id such as `s1a2b3c4d5e6f`, which it passes as
-`session` to every other tool; they refuse a call without an open session (`session_start` and
-`session_list` need none). A session:
+`session` to every other tool; they refuse a call without an open session (`session_start`, `session_list` and
+`guest_health` need none). A session:
 
 - groups the agent's calls for one task: the audit log records each call's session (`audit_log`
   with `in_session`, `gomcp audit --session`), and `job_list` shows the session that started each job;
@@ -136,8 +136,8 @@ tmux -L gomcp attach -t '=gomcp-3'       # job 3 (= is an exact match, quoted fo
 Without tmux, or with `--job-backend pipe`, jobs run as plain processes with their output in a
 file. They can still be read, killed and sent lines of input, but have no terminal and can't be
 attached to. Job state and logs live in `<data-dir>/jobs`, so jobs outlive the MCP session that
-started them. The 50 most recent finished jobs are kept. Under systemd, restarting or stopping
-the unit ends its running jobs, because they belong to the unit's cgroup.
+started them. The 50 most recent finished jobs are kept. With the installed systemd units and auditing enabled,
+restarting the MCP transport preserves the worker that owns the jobs, including pipe-job input.
 
 A job runs for at most 7 days (`--job-timeout`). The `bash` call that starts it can set its own
 limit in seconds with `timeout`, or ask for none with `timeout: -1`, for something that should
@@ -146,6 +146,33 @@ that ask for no limit. A job past its limit gets SIGTERM, then SIGKILL 10 second
 `job_output` and `job_list` say it was stopped at its time limit. `gomcp serve` checks for such
 jobs every minute; jobs started by any gomcp process that shares the data directory are covered,
 but nothing stops them while no `gomcp serve` is running.
+
+### Recovering after an MCP server restart
+
+With the default audit database, ordinary foreground shell commands, file or journal waits and
+other tool calls run in an execution process. The original call owns its timeout, file position,
+session lock and audit ID. If the MCP transport dies, that call can finish while the client is
+disconnected. No per-call flag or named script is needed.
+
+1. Reconnect to the same host, data directory and audit database. Call `guest_health` to see
+   open sessions, live calls and the number of processes executing them. Health checks exclude
+   themselves. Unverifiable calls are reported separately.
+2. In stateful mode, use `session_list` to find the existing workspace and pass its ID again.
+3. Use `audit_log` with `tool` or `in_session` to find the original call. Query its numeric
+   `id` for the outcome and retained output. Use `job_list` and `job_output` for background jobs.
+
+The old JSON-RPC connection ends on restart. Reconnecting and reading the receipt never
+resubmits a command. If the execution process also dies, the unfinished receipt remains and
+the call is never replayed, including after a host reboot. Existing audit retention, output
+limits and read-only redaction apply. `--audit-db off` opts out of call recording and recovery.
+
+The installer gives `gomcp-calls.service` a private socket and a separate systemd control
+group. Restarting `gomcp.service` leaves accepted calls and pipe input available to its
+replacement. The two services must use matching tool and audit settings. After a policy
+change or binary upgrade, let active calls finish before restarting the execution service to
+apply it. Stopping the execution service ends its work. A standalone or stdio server uses a
+private child process instead. A replacement can read that child's results and job output;
+pipe input remains with the original execution process. Tmux jobs keep their own terminal.
 
 ### wait_for
 
@@ -414,8 +441,8 @@ claude mcp add my-vm -- ssh -T -o BatchMode=yes my-vm /usr/local/bin/gomcp
 
 The HTTP mode serves [streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http)
 at `http://<address>/mcp`. It runs stateless and requires a bearer token on every request.
-`/healthz` answers `ok` without a token. A tool call is cancelled when its request ends, so a
-client stops a call by closing the request.
+`/healthz` answers `ok` without a token. While the transport is running, closing the HTTP request cancels its tool call. If the transport
+itself restarts, the execution process can still finish and record the result.
 
 On a systemd machine, the installer in each release archive sets everything up. It creates a token,
 writes the settings, installs the unit, and can add an nftables rule that only lets your clients in:

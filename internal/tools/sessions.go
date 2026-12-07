@@ -18,10 +18,10 @@ import (
 )
 
 // sessionFree are the tools that need no session in stateful mode: the one
-// that opens it, and the one that finds it again. They take the session
+// that opens it, the one that finds it again, and the initial health check. They take the session
 // argument too, so an agent that passes it to every tool is not refused,
 // but do nothing with it (session_list names the session to show with id).
-var sessionFree = []string{"session_start", "session_list"}
+var sessionFree = []string{"session_start", "session_list", "guest_health"}
 
 // sessionArgText describes the session argument of the tools that need it.
 const sessionArgText = "required: your session id from session_start, like s1a2b3c4d5e6f (session_list shows the open sessions)"

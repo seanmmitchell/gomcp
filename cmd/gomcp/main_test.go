@@ -13,6 +13,14 @@ import (
 	"github.com/seanmmitchell/gomcp/internal/tools"
 )
 
+// Subprocess integration tests run this binary as the actual CLI, including
+// the one-shot worker spawned by a serving test process.
+func init() {
+	if os.Getenv("GOMCP_TEST_MAIN") == "1" || (len(os.Args) == 2 && os.Args[1] == "call-worker") {
+		main()
+	}
+}
+
 func runArgs(args ...string) (int, string, string) {
 	var out, errb bytes.Buffer
 	code := run(context.Background(), args, &out, &errb)

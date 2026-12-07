@@ -61,6 +61,14 @@ type AuditQuery struct {
 	ID           int64 // a single record
 }
 
+// Activity summarizes live work on this host, excluding health checks.
+type Activity struct {
+	Calls, Processes, Sessions, Unverified int
+}
+type ActivityStore interface {
+	Activity(context.Context) (Activity, error)
+}
+
 // Audit stores tool calls and answers queries (internal/audit implements
 // it with SQLite or PostgreSQL).
 type Audit interface {

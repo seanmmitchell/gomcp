@@ -11,6 +11,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -84,7 +85,7 @@ type Config struct {
 	JobBackend string
 	// Audit records every tool call and serves audit_log. Nil records
 	// nothing and leaves audit_log out.
-	Audit Audit
+	Audit Audit `json:"-"`
 	// AuditRequired refuses a call whose start cannot be recorded in the
 	// audit log, instead of running it unrecorded: every call but
 	// audit_log, which only reads the log and is recorded when it ends.
@@ -102,10 +103,12 @@ type Config struct {
 	Transport string
 	Remote    string
 	// Logger receives one line per tool call. Nil discards.
-	Logger *slog.Logger
+	Logger *slog.Logger `json:"-"`
 	// Calls, if set, tracks the calls in flight so the server can cancel
 	// and wait for them on shutdown (see Calls).
-	Calls *Calls
+	Calls *Calls `json:"-"`
+	// Forward hands accepted tools to their execution process. Nil runs them here.
+	Forward func(context.Context, Invocation) (string, error) `json:"-"`
 	// WaitHosts are the destinations wait_for port and url may connect to
 	// besides this host (loopback and its own addresses): IP addresses,
 	// CIDRs, host names (allowed whatever they resolve to) or "*" for any.
@@ -326,6 +329,7 @@ type registry struct {
 	host   string
 	// sessions is the session store (stateful mode; unused otherwise).
 	sessions *sessionStore
+	execute  map[string]func(context.Context, Invocation) (string, error)
 }
 
 func newRegistry(s *mcp.Server, cfg Config) *registry {
@@ -398,7 +402,7 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 	on := r.enabled(t.Name, mutating)
 	bash := r.enabled("bash", true)
 	r.infos = append(r.infos, Info{Name: t.Name, Title: t.Title, Mutating: mutating, Enabled: on})
-	if r.server == nil || !on {
+	if (r.server == nil && r.execute == nil) || !on {
 		return
 	}
 	if t.Annotations == nil {
@@ -407,7 +411,7 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 			t.Annotations.DestructiveHint = ptr(true)
 		}
 	}
-	// In stateful mode every tool but session_start and session_list needs
+	// In stateful mode most tools need
 	// the caller's session as its session argument, which add checks: the
 	// tool finds the session in its context (see sessionFrom).
 	free := slices.Contains(sessionFree, t.Name)
@@ -420,7 +424,7 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 		t.InputSchema = schema
 	}
 	log, max := r.cfg.Logger, r.cfg.MaxOutput
-	mcp.AddTool(r.server, t, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+	handle := func(ctx context.Context, req *mcp.CallToolRequest, in In, origin Invocation) (string, error) {
 		ctx, cancelReq := linkRequest(ctx)
 		defer cancelReq()
 		ctx, done, err := r.cfg.Calls.begin(ctx)
@@ -437,7 +441,7 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 		// record carries it.
 		var session string
 		switch {
-		case inSession:
+		case inSession || (r.cfg.stateful() && t.Name == "guest_health" && sessionArg(req) != ""):
 			session = sessionArg(req)
 			if err == nil {
 				ctx, err = r.useSession(ctx, session)
@@ -448,7 +452,7 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 		case t.Name == "session_start" && r.cfg.stateful():
 			if err == nil {
 				session, err = r.sessions.reserve()
-				ctx = context.WithValue(ctx, newSessionKey{}, newSession{id: session, client: clientName(req)})
+				ctx = context.WithValue(ctx, newSessionKey{}, newSession{id: session, client: origin.Client})
 			}
 		case r.cfg.stateful():
 			if a := sessionArg(req); validSessionID(a) {
@@ -459,7 +463,7 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 		// if gomcp dies during it. With --audit-required it does not run
 		// unless that worked. (audit_log, which only reads the log, is
 		// recorded when it ends: it would list itself as running.)
-		rec := r.record(req, t.Name, args, session, start, err == nil && t.Name != "audit_log")
+		rec := r.record(origin, t.Name, args, session, start, err == nil && t.Name != "audit_log")
 		if err == nil && rec != nil {
 			err = rec.err
 			if err != nil && t.Name == "session_start" {
@@ -509,6 +513,43 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 		} else {
 			log.Info("tool call", attrs...)
 		}
+		return out, err
+	}
+	if r.execute != nil {
+		r.execute[t.Name] = func(ctx context.Context, call Invocation) (string, error) {
+			var in In
+			if len(call.Arguments) > 0 {
+				if err := json.Unmarshal(call.Arguments, &in); err != nil {
+					return "", err
+				}
+			}
+			req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: t.Name, Arguments: call.Arguments}}
+			return handle(ctx, req, in, call)
+		}
+		return
+	}
+	mcp.AddTool(r.server, t, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+		call := Invocation{Tool: t.Name, Arguments: req.Params.Arguments, Client: clientName(req), Remote: r.cfg.Remote}
+		if req.Session != nil {
+			call.Session = req.Session.ID()
+		}
+		if req.Extra != nil && req.Extra.Header.Get(RemoteHeader) != "" {
+			call.Remote = req.Extra.Header.Get(RemoteHeader)
+		}
+		var out string
+		var err error
+		if r.cfg.Forward != nil && t.Name != "guest_health" && t.Name != "audit_log" && t.Name != "session_list" {
+			ctx, unlink := linkRequest(ctx)
+			defer unlink()
+			ctx, done, beginErr := r.cfg.Calls.begin(ctx)
+			defer done()
+			if beginErr != nil {
+				return nil, nil, beginErr
+			}
+			out, err = r.cfg.Forward(ctx, call)
+		} else {
+			out, err = handle(ctx, req, in, call)
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -551,7 +592,7 @@ const RemoteHeader = "X-Gomcp-Remote-Addr"
 // two steps (CallStarter), the start is written now, before the tool runs.
 // If that fails the call runs anyway and is recorded whole when it ends,
 // unless Config.AuditRequired refuses it (the error is set).
-func (r *registry) record(req *mcp.CallToolRequest, tool, args, session string, start time.Time, early bool) *auditCall {
+func (r *registry) record(origin Invocation, tool, args, session string, start time.Time, early bool) *auditCall {
 	if r.cfg.Audit == nil {
 		return nil
 	}
@@ -561,22 +602,12 @@ func (r *registry) record(req *mcp.CallToolRequest, tool, args, session string, 
 		Tool:      tool,
 		Args:      args,
 		Transport: r.cfg.Transport,
-		Remote:    r.cfg.Remote,
+		Remote:    origin.Remote,
+		Client:    origin.Client,
+		Session:   origin.Session,
 		PID:       os.Getpid(),
 
 		AgentSession: clipLine(session, 64),
-	}
-	if req != nil {
-		if req.Extra != nil && req.Extra.Header != nil {
-			if a := req.Extra.Header.Get(RemoteHeader); a != "" {
-				c.Remote = a
-			}
-		}
-		if req.Session != nil {
-			c.Session = req.Session.ID()
-			// The client names itself: keep the name, not a payload.
-			c.Client = clientName(req)
-		}
 	}
 	a := &auditCall{r: r, rec: c}
 	s, ok := r.cfg.Audit.(CallStarter)

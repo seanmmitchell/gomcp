@@ -247,6 +247,13 @@ fi
 chown 0:0 "$env_file"
 chmod 0600 "$env_file"
 
+# The call socket is private to the service account. Its execution unit
+# is independent of the transport and keeps systemd's cgroup stop policy.
+sed "s|^SocketUser=.*|SocketUser=$user|" "$here/systemd/gomcp-calls.socket" >/etc/systemd/system/gomcp-calls.socket
+sed "s|^User=.*|User=$user|" "$here/systemd/gomcp-calls.service" >/etc/systemd/system/gomcp-calls.service
+if [ "${sdver:-0}" -lt 247 ]; then
+	sed -i 's|^LoadCredential=token:.*|Environment=GOMCP_TOKEN_FILE=/etc/gomcp/token|' /etc/systemd/system/gomcp-calls.service
+fi
 sed "s|^User=.*|User=$user|" "$unit_src" >/etc/systemd/system/gomcp.service.new
 if [ "${sdver:-0}" -lt 247 ]; then
 	sed -i -e 's|^LoadCredential=token:.*|Environment=GOMCP_TOKEN_FILE=/etc/gomcp/token|' \
