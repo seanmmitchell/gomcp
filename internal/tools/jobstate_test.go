@@ -182,7 +182,7 @@ func TestTmuxNoSession(t *testing.T) {
 		{"tmux exited with status 1: no server running on /tmp/tmux-1000/gomcp", true},
 		{"tmux exited with status 1: can't find session: =gomcp-1", true},
 		{"tmux exited with status 1: can't find pane: %99", true},
-		{"tmux is not installed (not found in PATH)", true},
+		{"tmux is not installed (not found in PATH)", false},
 		{"tmux exited with status 1: error connecting to /tmp/tmux-1000/gomcp (Permission denied)", false},
 		{"tmux timed out after 10s", false},
 		{"context canceled", false},
@@ -207,7 +207,7 @@ func tmuxManager(t *testing.T, name string) (*jobManager, func(args ...string) (
 	if err := os.MkdirAll(m.dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return m, func(args ...string) (string, error) { return m.tmuxCmd(context.Background(), args...) }
+	return m, func(args ...string) (string, error) { return m.tmuxCmd(context.Background(), jobMeta{}, args...) }
 }
 
 // tmux matches a bare session name by prefix, so once gomcp-1 is gone a

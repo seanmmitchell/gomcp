@@ -300,7 +300,7 @@ func TestSessionSweep(t *testing.T) {
 	orphan, _ := s.reserve()
 	_ = os.Chtimes(s.path(orphan), old, old)
 
-	busy := func(id string) bool { return id == withJobs.ID }
+	busy := func(m sessionMeta) bool { return m.ID == withJobs.ID }
 	got := s.sweep(time.Now(), 0, time.Hour, busy)
 	slices.Sort(got)
 	want := []string{idle.ID, kept.ID, withJobs.ID}

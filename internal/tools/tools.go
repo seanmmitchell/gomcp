@@ -282,8 +282,8 @@ func WatchSessions(ctx context.Context, cfg Config) {
 	// A call record without a deadline is older than any call that can
 	// still be running.
 	stale := r.cfg.MaxTimeout + time.Hour
-	busy := func(id string) bool {
-		jobs, err := r.jobs.sessionJobsInUse(ctx, id)
+	busy := func(m sessionMeta) bool {
+		jobs, err := r.jobs.sessionJobsInUse(ctx, m)
 		return err != nil || len(jobs) != 0
 	}
 	tick := time.NewTicker(time.Minute)

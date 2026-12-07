@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -271,6 +272,35 @@ func (m *jobManager) waitForRestore(ctx context.Context, j jobMeta) error {
 	}
 }
 
+// finishStartup owns the job's private restore script after launch. A failed
+// handoff must stop the job before dropping a snapshot it may still need.
+func (m *jobManager) finishStartup(ctx context.Context, j jobMeta, dir string, err error) error {
+	if err == nil {
+		if j.Deadline != nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, *j.Deadline)
+			defer cancel()
+		}
+		err = m.waitForRestore(ctx, j)
+	}
+	if err == nil {
+		// The job already consumed the snapshot. A later session sweep
+		// can retry cleanup without reporting a failed launch to the caller.
+		_ = os.RemoveAll(dir)
+		return nil
+	}
+	if j.ID != 0 {
+		stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		_, killErr := m.kill(stop, j, "KILL", false)
+		if state := m.state(stop, j); state.Running || state.Unknown {
+			return fmt.Errorf("background job %d: %w (snapshot retained, job status: %s)", j.ID, errors.Join(err, killErr), state.Text)
+		}
+		err = fmt.Errorf("background job %d: %w (job_output shows its status and output)", j.ID, err)
+	}
+	return errors.Join(err, os.RemoveAll(dir))
+}
+
 // startBackground is bash with background set.
 func (r *registry) startBackground(ctx context.Context, in bashIn) (string, error) {
 	limit, note := r.jobLimit(in.Timeout)
@@ -288,23 +318,19 @@ func (r *registry) startBackground(ctx context.Context, in bashIn) (string, erro
 			dir = abs // the job and the session's shell get the same directory
 		}
 		launch := jobLaunch{session: m.ID}
+		var startup string
 		if posixShell(r.cfg.Shell) {
-			startup, err := r.sessions.shellCall(m.ID, r.cfg.DefaultTimeout)
+			startup, err = r.sessions.shellCall(m.ID, limit)
 			if err != nil {
 				return "", err
 			}
-			defer os.RemoveAll(startup)
 			launch.argv = func(ready string) []string { return r.sessionArgv(m, in.Command, dir, startup, ready) }
 		} else {
 			launch.vars = sessionVars(m)
 		}
 		j, err = r.jobs.startIn(ctx, in.Command, dir, limit, launch)
-		if err == nil && launch.argv != nil {
-			startup, cancel := context.WithTimeout(ctx, r.cfg.DefaultTimeout)
-			defer cancel()
-			if err := r.jobs.waitForRestore(startup, j); err != nil {
-				return "", fmt.Errorf("background job %d: %w (job_output shows its status and output)", j.ID, err)
-			}
+		if startup != "" {
+			err = r.jobs.finishStartup(ctx, j, startup, err)
 		}
 	} else {
 		j, err = r.jobs.start(ctx, in.Command, expandPath(in.Cwd), limit)
