@@ -424,7 +424,7 @@ func (m *jobManager) launch(ctx context.Context, j jobMeta, argv []string, limit
 		err = m.startPipe(&j)
 	}
 	if err != nil {
-		m.removeFiles(id)
+		m.removeFiles(j)
 		return jobMeta{}, err
 	}
 	if !j.Durable {
@@ -1180,7 +1180,7 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 		if !remove || j.Backend == "tmux" {
 			return "", errors.New(msg + " or removed")
 		}
-		m.removeFiles(j.ID)
+		m.removeFiles(j)
 		return msg + "; removed its record and output (its process, if any, was not touched)", nil
 	}
 	msg := ""
@@ -1302,26 +1302,31 @@ func (m *jobManager) removeJob(ctx context.Context, j jobMeta) {
 	if j.Backend == "tmux" && (m.ownSession(ctx, j) || (j.Launcher == nil && m.ownPane(ctx, j) == nil)) {
 		_, _ = m.tmuxCmd(ctx, j, "kill-session", "-t", tmuxSession(j.Session))
 	}
-	m.removeFiles(j.ID)
+	m.removeFiles(j)
 }
 
-func (m *jobManager) removeFiles(id int) {
+func (m *jobManager) removeFiles(j jobMeta) {
+	id := j.ID
 	// Not while advanceMark writes the read mark, which it would leave behind.
 	m.marks.Lock()
 	defer m.marks.Unlock()
 	for _, ext := range []string{".log", ".exit", ".read", ".expired"} {
 		_ = os.Remove(m.path(id, ext))
 	}
-	// Remove the launch decision and any temporary job files left by a crash.
+	// Remove temporary job files left by a crash.
 	entries, _ := os.ReadDir(m.dir)
 	for _, e := range entries {
-		for _, suffix := range []string{".read.*.tmp", ".json.*.tmp", ".*.launch", ".*.launch.*.tmp"} {
+		for _, suffix := range []string{".read.*.tmp", ".json.*.tmp", ".*.launch.*.tmp"} {
 			if match, _ := filepath.Match(strconv.Itoa(id)+suffix, e.Name()); match {
 				_ = os.Remove(filepath.Join(m.dir, e.Name()))
 			}
 		}
 	}
-	_ = os.Remove(m.path(id, ".json"))
+	// Keep the decision for as long as its reservation is visible. If
+	// removal is interrupted, a committed job must never look unstarted.
+	if err := os.Remove(m.path(id, ".json")); err == nil && j.Durable {
+		_ = os.Remove(m.launchPath(j))
+	}
 }
 
 // list returns every job, oldest first.

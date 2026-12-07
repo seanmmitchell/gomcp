@@ -413,7 +413,7 @@ func TestTmuxStartAfterLastSessionRemoved(t *testing.T) {
 		if _, err := tm("kill-session", "-t", tmuxSession(j.Session)); err != nil {
 			t.Fatal(err)
 		}
-		m.removeFiles(j.ID)
+		m.removeFiles(j)
 		time.Sleep(time.Duration(i%5) * time.Millisecond)
 	}
 }
@@ -634,5 +634,35 @@ func TestStateExitRecordedWhenTmuxFails(t *testing.T) {
 	}
 	if st := m.state(ctx, j); st.Exit == nil || *st.Exit != 5 {
 		t.Fatalf("state of a job that recorded its exit code: %+v, want exited 5", st)
+	}
+}
+
+// A cleanup interrupted before it can unlink the public reservation must
+// leave its launch decision available to the next server.
+func TestDurableDecisionOutlivesReservation(t *testing.T) {
+	m := newJobManager(t.TempDir(), "unused", "pipe", nil)
+	j := jobMeta{ID: 1, Durable: true, Started: time.Now()}
+	record := m.path(j.ID, ".json")
+	// A nonempty directory makes unlink fail on every test platform.
+	if err := os.Mkdir(record, 0700); err != nil {
+		t.Fatal(err)
+	}
+	blocker := filepath.Join(record, "blocker")
+	if err := os.WriteFile(blocker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishNew(m.launchPath(j), j); err != nil {
+		t.Fatal(err)
+	}
+	m.removeFiles(j)
+	if _, err := os.Stat(m.launchPath(j)); err != nil {
+		t.Fatalf("decision lost while reservation remains: %v", err)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	m.removeFiles(j)
+	if _, err := os.Stat(m.launchPath(j)); !os.IsNotExist(err) {
+		t.Fatalf("decision left after removal: %v", err)
 	}
 }

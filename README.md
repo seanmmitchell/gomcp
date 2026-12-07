@@ -119,7 +119,8 @@ To enable durable jobs under systemd, configure both services to use the same da
 
 With another supervisor, run `tmux -D -f /dev/null -S <data-dir>/durable.sock`
 as the same user in a separate service. Durable submission requires a running
-worker and a tmux version supporting `-D` and `-N`.
+worker, a data directory on a filesystem that supports hard links, and a tmux
+version supporting `-D` and `-N`.
 
 ### wait_for
 
