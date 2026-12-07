@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -96,18 +97,34 @@ func (r *registry) useSession(ctx context.Context, id string) (context.Context, 
 		return ctx, errors.New("session is required: this server keeps sessions. Call session_start with a topic " +
 			"and pass the id it returns as session to every other tool (session_list shows the open sessions)")
 	}
-	m, err := r.sessions.use(id)
-	if err != nil {
+	// Validate before constructing the lock path, including for unknown IDs.
+	if _, err := r.sessions.load(id); err != nil {
 		return ctx, err
 	}
-	return context.WithValue(ctx, sessionKey{}, m), nil
+	lock := r.sessions.activity(id)
+	if _, err := lock.TryRLockContext(ctx, 20*time.Millisecond); err != nil {
+		return ctx, err
+	}
+	m, err := r.sessions.use(id, r.auditDetails())
+	if err != nil {
+		_ = lock.Unlock()
+		return ctx, err
+	}
+	release := sync.OnceFunc(func() {
+		r.sessions.touch(id)
+		_ = lock.Unlock()
+	})
+	return context.WithValue(ctx, sessionKey{}, sessionUse{m, release}), nil
 }
 
-// sessionFrom is the session a call runs in, as it was when the call
-// started.
+type sessionUse struct {
+	meta    sessionMeta
+	release func()
+}
+
 func sessionFrom(ctx context.Context) (sessionMeta, bool) {
-	m, ok := ctx.Value(sessionKey{}).(sessionMeta)
-	return m, ok
+	use, ok := ctx.Value(sessionKey{}).(sessionUse)
+	return use.meta, ok
 }
 
 // dir is the directory relative paths of a call resolve against: its
@@ -389,17 +406,21 @@ func (r *registry) sessionClose(ctx context.Context, _ sessionCloseIn) (string, 
 	}
 	if !closed {
 		if now, err := r.sessions.load(m.ID); err == nil && now.Closed != nil {
-			return "", closedErr(now)
+			return "", closedErr(now, r.auditDetails())
 		}
 		return "", fmt.Errorf("session %s is already closed", m.ID)
 	}
-	var running []string
+	// The marker prevents new calls. Check other active calls before
+	// cleaning up: a background launch may still be publishing its job.
+	ctx.Value(sessionKey{}).(sessionUse).release()
+	activity := r.sessions.activity(m.ID)
+	alone, _ := activity.TryLock()
+	if alone {
+		defer activity.Unlock()
+	}
+	var jobs []string
 	if bash {
-		for _, j := range r.jobs.list() {
-			if j.AgentSession == m.ID && r.jobs.state(ctx, j).Running {
-				running = append(running, fmt.Sprint(j.ID))
-			}
-		}
+		jobs = r.jobs.sessionJobsInUse(ctx, m.ID)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "session %s closed: later calls with its id fail.", m.ID)
@@ -407,14 +428,14 @@ func (r *registry) sessionClose(ctx context.Context, _ sessionCloseIn) (string, 
 		b.WriteString(" The variables it kept were deleted.")
 	}
 	switch {
-	case len(running) == 0 && r.sessions.ownWorkspace(m) && removeIfEmpty(m.Workspace):
+	case alone && len(jobs) == 0 && r.sessions.ownWorkspace(m) && removeIfEmpty(m.Workspace):
 		fmt.Fprintf(&b, " Its workspace %s was empty and is removed.", m.Workspace)
 	case isDir(m.Workspace):
 		fmt.Fprintf(&b, " Its workspace %s is kept.", m.Workspace)
 	}
-	if len(running) > 0 {
+	if len(jobs) > 0 {
 		// Their directory stays: an empty workspace is removed later.
-		fmt.Fprintf(&b, " Its background jobs %s are still running (job_kill stops them).", strings.Join(running, ", "))
+		fmt.Fprintf(&b, " Workspace cleanup waits for background jobs %s to finish.", strings.Join(jobs, ", "))
 	}
 	return b.String(), nil
 }

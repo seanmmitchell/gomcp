@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/seanmmitchell/gomcp/internal/privfs"
 )
 
@@ -39,7 +40,7 @@ import (
 //	<data-dir>/sessions/<id>/cwd           where the next bash call starts
 //	<data-dir>/sessions/<id>/env           the variables the session set or
 //	                                        unset (values: they may be secrets)
-//	<data-dir>/sessions/<id>/env.sh        the same as sh, which bash sources
+//	<data-dir>/sessions/<id>/activity.lock shared while any tool uses the session
 //	<data-dir>/sessions/<id>/closed        made once, when the session closes
 //	<data-dir>/sessions/<id>/calls/<n>/    what one bash call left behind;
 //	                                        n starts with its deadline
@@ -175,7 +176,7 @@ func (s *sessionStore) create(id, topic, client string, workspace bool) (session
 	err = errors.Join(
 		writeFileAtomic(s.path(id, "session.json"), b),
 		writeFileAtomic(s.path(id, "used"), nil),
-		s.writeEnv(id, envDelta{}),
+		writeFileAtomic(s.path(id, "env"), nil),
 	)
 	if err == nil && m.Workspace != "" {
 		err = writeFileAtomic(s.path(id, "cwd"), []byte(m.Workspace))
@@ -243,26 +244,26 @@ func (s *sessionStore) load(id string) (sessionMeta, error) {
 }
 
 // closedErr is the error for a call in a closed session.
-func closedErr(m sessionMeta) error {
+func closedErr(m sessionMeta, details bool) error {
 	how := "was closed"
 	if m.Expired {
 		how = "expired (unused for too long) and was closed"
 	}
 	msg := fmt.Sprintf("session %s %s %s ago", m.ID, how, duration(time.Since(*m.Closed)))
-	if m.Workspace != "" && isDir(m.Workspace) {
+	if details && m.Workspace != "" && isDir(m.Workspace) {
 		msg += "; its workspace is still at " + m.Workspace
 	}
 	return errors.New(msg + ". Start a new session with session_start")
 }
 
 // use loads an open session for a call and records that it was used now.
-func (s *sessionStore) use(id string) (sessionMeta, error) {
+func (s *sessionStore) use(id string, details bool) (sessionMeta, error) {
 	m, err := s.load(id)
 	if err != nil {
 		return m, err
 	}
 	if m.Closed != nil {
-		return m, closedErr(m)
+		return m, closedErr(m, details)
 	}
 	now := time.Now()
 	if err := os.Chtimes(s.path(id, "used"), now, now); errors.Is(err, os.ErrNotExist) {
@@ -363,32 +364,41 @@ func (s *sessionStore) applyEnv(id string, changes envDelta) error {
 	if next.equal(cur) {
 		return nil
 	}
-	if err := s.writeEnv(id, next); err != nil {
-		// Put both files back as they were, so that what Go compares
-		// against is what the shell sources, and a call that makes the same
-		// change again writes it.
-		_ = s.writeEnv(id, cur)
+	if err := writeFileAtomic(s.path(id, "env"), next.encode()); err != nil {
 		return err
 	}
 	if s.closed(id) {
-		s.removeEnv(id)
+		return s.cleanSecrets(id)
 	}
 	return nil
 }
 
-// writeEnv stores the session's variables: the env file Go reads and the
-// env.sh the shell sources.
-func (s *sessionStore) writeEnv(id string, d envDelta) error {
-	if err := writeFileAtomic(s.path(id, "env"), d.encode()); err != nil {
+// cleanSecrets is idempotent. It also covers old two-file sessions and temp
+// files left by a writer that exited before renaming its snapshot.
+func (s *sessionStore) cleanSecrets(id string) error {
+	entries, err := os.ReadDir(s.path(id))
+	if err != nil {
 		return err
 	}
-	return writeFileAtomic(s.path(id, "env.sh"), d.script())
+	var errs []error
+	for _, entry := range entries {
+		name := entry.Name()
+		switch {
+		case name == "calls":
+			errs = append(errs, os.RemoveAll(s.path(id, name)))
+		case name == "env", name == "env.sh",
+			strings.HasPrefix(name, ".env.") && strings.HasSuffix(name, ".tmp"):
+			if err := os.Remove(s.path(id, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
-func (s *sessionStore) removeEnv(id string) {
-	for _, f := range []string{"env", "env.sh"} {
-		_ = os.Remove(s.path(id, f))
-	}
+// Each call uses its own shared lock handle. The OS releases it on process exit.
+func (s *sessionStore) activity(id string) *flock.Flock {
+	return flock.New(s.path(id, "activity.lock"))
 }
 
 // close closes an open session: it marks it closed for every process,
@@ -410,9 +420,8 @@ func (s *sessionStore) close(id string, expired bool) (bool, error) {
 	err = errors.Join(err, f.Close())
 	// The variables may hold secrets: they go with the session.
 	s.mu.Lock()
-	s.removeEnv(id)
+	err = errors.Join(err, s.cleanSecrets(id))
 	s.mu.Unlock()
-	_ = os.RemoveAll(s.path(id, "calls"))
 	return true, err
 }
 
@@ -467,21 +476,40 @@ func (s *sessionStore) sweep(now time.Time, idle, stale time.Duration, busy func
 			}
 			continue
 		}
-		removeWorkspace := func() {
-			if s.ownWorkspace(m) && (busy == nil || !busy(id)) {
-				removeIfEmpty(m.Workspace)
+		limit := m.idleLimit(idle)
+		if m.Closed == nil && (limit <= 0 || running || now.Sub(m.LastUsed) <= limit) {
+			continue
+		}
+		activity := s.activity(id)
+		if locked, err := activity.TryLock(); err != nil || !locked {
+			continue
+		}
+		// A call may have finished since we first read used. No call can
+		// start between this second read and writing the closed marker.
+		m, err = s.load(id)
+		if err != nil {
+			_ = activity.Unlock()
+			continue
+		}
+		if m.Closed == nil && limit > 0 && now.Sub(m.LastUsed) > limit {
+			if ok, _ := s.close(id, true); ok {
+				expired = append(expired, id)
+				m, err = s.load(id)
 			}
 		}
-		switch limit := m.idleLimit(idle); {
-		case limit <= 0:
-		case m.Closed != nil && now.Sub(*m.Closed) > limit:
-			removeWorkspace() // kept at close for its jobs
-			s.discard(id)
-		case m.Closed == nil && !running && now.Sub(m.LastUsed) > limit:
-			if ok, _ := s.close(id, true); ok {
-				removeWorkspace()
-				expired = append(expired, id)
+		retire := false
+		if err == nil && m.Closed != nil && s.cleanSecrets(id) == nil && (busy == nil || !busy(id)) {
+			if s.ownWorkspace(m) {
+				removeIfEmpty(m.Workspace)
 			}
+			// Another server may have a different workspace root. Leave
+			// that root's cleanup to a server configured to manage it.
+			retire = limit > 0 && now.Sub(*m.Closed) > limit &&
+				(m.Workspace == "" || s.ownWorkspace(m) || !isDir(m.Workspace))
+		}
+		_ = activity.Unlock()
+		if retire {
+			s.discard(id)
 		}
 	}
 	return expired

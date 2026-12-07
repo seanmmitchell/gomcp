@@ -21,7 +21,7 @@ import (
 //
 //  1. it exports GOMCP_SESSION and GOMCP_WORKSPACE, changes to the call's
 //     directory (again: a profile may have changed it) and sources the
-//     session's env.sh, the variables earlier calls exported or unset;
+//     call's private snapshot of the variables earlier calls exported or unset;
 //  2. a background job, which saves nothing, then execs a new shell (the
 //     bash tool's, without its login flag) for the command, so that the
 //     command's process is the job's, as without sessions: a signal from
@@ -45,7 +45,7 @@ import (
 // the script writes is data that gomcp parses (NUL-separated NAME=value
 // lists ending in an __GOMCP_END entry, so a list cut short is not taken
 // for one without variables); the one script gomcp writes from a session's
-// values, env.sh, quotes each value (see envDelta.script).
+// values quotes each value (see envDelta.script).
 //
 // The script shares the shell with the command, so it guards against
 // what the command may have changed: its names start with __gomcp_ (and
@@ -73,19 +73,15 @@ import (
 // arrays (which no program gets); and everything that is not an exported
 // variable or the directory.
 //
-// Arguments: $0 the shell's name for messages, $1 session id, $2
-// workspace, $3 the session's env.sh (which session_start creates and
-// session_close deletes: without it the call does not run), $4 the
-// directory the call starts in, $5 the output directory ("" for a
-// background job, which saves nothing), $6 the command, $7 and $8 the
-// shell and its flag a background job's command runs in. The paths are
-// absolute.
+// Arguments: $1 session ID, $2 workspace, $3 private restore script, $4
+// start directory, $5 foreground output directory, $6 command, $7 job
+// handoff marker, $8 host OS, then the configured non-login shell argv.
 var sessionScript = oneLine(`
 GOMCP_SESSION=$1; GOMCP_WORKSPACE=$2; export GOMCP_SESSION GOMCP_WORKSPACE;
-__gomcp_e=$3; __gomcp_w=$4; __gomcp_d=$5; __gomcp_c=$6; __gomcp_saved=; __gomcp_b=; __gomcp_awk=; __gomcp_t=${BASH_VERSION:+1};
+__gomcp_e=$3; __gomcp_w=$4; __gomcp_d=$5; __gomcp_c=$6; __gomcp_ready=$7; __gomcp_os=$8; shift 8; __gomcp_saved=; __gomcp_b=; __gomcp_awk=; __gomcp_t=${BASH_VERSION:+1};
 [ "$PWD" -ef "$__gomcp_w" ] || command cd -- "$__gomcp_w" || exit 125;
 command . "$__gomcp_e" || { command printf '%s\n' "gomcp: could not restore the session's variables from $__gomcp_e (was the session closed?)" >&2; exit 125; };
-[ -n "$__gomcp_d" ] || exec "$7" "$8" "$__gomcp_c" "$0";
+if [ -n "$__gomcp_ready" ]; then : >"$__gomcp_ready" || exit 125; exec "$@" "$__gomcp_c" "$0"; fi;
 if [ -n "$__gomcp_t" ] && command -v compgen >/dev/null 2>&1; then __gomcp_b=1;
 else __gomcp_awk=$(command -v awk 2>/dev/null || command -p -v awk 2>/dev/null); fi;
 __gomcp_dump() ( set +euxvaC -f; unset IFS; __gomcp_ok=; __gomcp_s=; __gomcp_a=' ';
@@ -101,7 +97,7 @@ __gomcp_dump() ( set +euxvaC -f; unset IFS; __gomcp_ok=; __gomcp_s=; __gomcp_a='
 		done;
 	fi;
 	[ -n "$__gomcp_ok" ] && command printf '__GOMCP_END=\000' );
-__gomcp_cwd() { command pwd -W 2>/dev/null || command pwd; };
+__gomcp_cwd() { if [ "$__gomcp_os" = windows ]; then command pwd -W 2>/dev/null || /usr/bin/cygpath -am .; else command pwd; fi; };
 __gomcp_save() { [ -z "$__gomcp_saved" ] || return 0; __gomcp_saved=1;
 	( set +euC; command umask 077; __gomcp_cwd >"$__gomcp_d/cwd"; __gomcp_dump >"$__gomcp_d/final"; : >"$__gomcp_d/done" ) || :; };
 __gomcp_ret() { return "$__gomcp_rc"; };
@@ -139,32 +135,73 @@ func posixShell(shell []string) bool {
 		strings.HasPrefix(flag, "-") && !strings.HasPrefix(flag, "--") && strings.HasSuffix(flag, "c")
 }
 
-// sessionArgv is the command line that runs command in session m, starting
-// in dir, for a shell that runs sessionScript (see posixShell). out is the
-// output directory of a foreground call, "" for a job.
-func (r *registry) sessionArgv(m sessionMeta, command, dir, out string) []string {
+// sessionArgv restores the snapshot in call before running the command.
+// A background shell signals ready once it has consumed that snapshot.
+func (r *registry) sessionArgv(m sessionMeta, command, dir, call, ready string) []string {
 	shell := r.cfg.Shell
 	argv0 := strings.TrimSuffix(filepath.Base(shell[0]), ".exe")
-	jobShell, jobFlag := plainShell(shell)
-	// With forward slashes on Windows: dash takes C:\x\env.sh for a bare
-	// name, which `.` looks up in PATH. MSYS reads C:/x as a Windows path.
-	return append(slices.Clone(shell), sessionScript, argv0, m.ID, filepath.ToSlash(m.Workspace),
-		filepath.ToSlash(r.sessions.path(m.ID, "env.sh")), filepath.ToSlash(dir), filepath.ToSlash(out), command,
-		jobShell, jobFlag)
+	argv := append(slices.Clone(shell), sessionScript, argv0, m.ID, filepath.ToSlash(m.Workspace),
+		filepath.ToSlash(filepath.Join(call, "restore.sh")), filepath.ToSlash(dir), filepath.ToSlash(call),
+		command, filepath.ToSlash(ready), runtime.GOOS)
+	if ready != "" {
+		argv = append(argv, plainShell(shell)...)
+	}
+	return argv
 }
 
-// plainShell is the shell a session's background job runs its command in
-// once sessionScript has set up the session: the bash tool's shell by its
-// full path (the session's PATH may not find it) with its last flag
-// without l, so not as a login shell again ("bash -lc" runs "bash -c").
-func plainShell(shell []string) (path, flag string) {
-	path = shell[0]
+// plainShell preserves the configured command options for the job. The
+// wrapper has already run the login profile.
+func plainShell(shell []string) []string {
+	path := shell[0]
 	if p, err := exec.LookPath(path); err == nil {
 		if abs, err := filepath.Abs(p); err == nil {
 			path = abs
 		}
 	}
-	return filepath.ToSlash(path), strings.ReplaceAll(shell[len(shell)-1], "l", "")
+	argv := []string{filepath.ToSlash(path)}
+	for i := 1; i < len(shell); i++ {
+		arg := shell[i]
+		switch arg {
+		case "--login", "-l":
+			continue
+		case "-o", "+o", "-O", "+O", "--rcfile", "--init-file":
+			if i+1 < len(shell) {
+				argv = append(argv, arg, shell[i+1])
+				i++
+				continue
+			}
+		default:
+			if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") {
+				arg = strings.ReplaceAll(arg, "l", "")
+				if arg == "-" {
+					continue
+				}
+			}
+		}
+		argv = append(argv, arg)
+	}
+	return argv
+}
+
+// shellCall writes a per-call restore script from the single committed env
+// file. Values stay off command lines, including the tmux client's argv.
+func (s *sessionStore) shellCall(id string, timeout time.Duration) (string, error) {
+	out, err := s.callDir(id, timeout)
+	if err != nil {
+		return "", err
+	}
+	env, err := s.env(id)
+	if err == nil {
+		err = os.WriteFile(filepath.Join(out, "restore.sh"), env.script(), 0600)
+	}
+	if err != nil || s.closed(id) {
+		_ = os.RemoveAll(out)
+		if err == nil {
+			err = errors.New("the session was closed during this call")
+		}
+		return "", err
+	}
+	return out, nil
 }
 
 // sessionStartDir is where a call in session m starts: cwd resolved against
@@ -204,7 +241,11 @@ func (r *registry) sessionEnv(m sessionMeta, dir string) []string {
 	if runtime.GOOS != "windows" && filepath.IsAbs(dir) {
 		env = append(env, "PWD="+dir)
 	}
-	return append(env, "GOMCP_SESSION="+m.ID, "GOMCP_WORKSPACE="+m.Workspace)
+	return append(env, sessionVars(m)...)
+}
+
+func sessionVars(m sessionMeta) []string {
+	return []string{"GOMCP_SESSION=" + m.ID, "GOMCP_WORKSPACE=" + m.Workspace}
 }
 
 // runInSession runs a foreground bash call in the session in ctx and
@@ -219,12 +260,15 @@ func (r *registry) runInSession(ctx context.Context, m sessionMeta, in bashIn, t
 		res, err = run(ctx, runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir)}, argv[0], argv[1:]...)
 		return res, before, "", err
 	}
-	out, err := r.sessions.callDir(m.ID, timeout)
+	out, err := r.sessions.shellCall(m.ID, timeout)
 	if err != nil {
+		if r.sessions.closed(m.ID) {
+			return result{}, "", "", errors.New("the session was closed during this call")
+		}
 		return result{}, "", "", err
 	}
 	defer os.RemoveAll(out)
-	argv := r.sessionArgv(m, in.Command, dir, out)
+	argv := r.sessionArgv(m, in.Command, dir, out, "")
 	// Every argument double-quoted on Windows (see quoteArgs).
 	res, err = run(ctx, runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir), QuoteArgs: true}, argv[0], argv[1:]...)
 	if err != nil {

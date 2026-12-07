@@ -74,6 +74,8 @@ type jobMeta struct {
 	// argv, when set, runs the job instead of the shell with Command: a
 	// session's shell (see sessionArgv). Not saved.
 	argv []string
+	// Session metadata for shells that do not use the POSIX wrapper.
+	vars []string
 }
 
 // commandLine is what the job runs: the shell with its command, or argv.
@@ -317,12 +319,18 @@ func (m *jobManager) tmuxCmd(ctx context.Context, args ...string) (string, error
 // start launches command in the background. A positive limit is the time
 // it may run before expire stops it; 0 is no limit.
 func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.Duration) (jobMeta, error) {
-	return m.startIn(ctx, command, cwd, limit, "", nil)
+	return m.startIn(ctx, command, cwd, limit, jobLaunch{})
 }
 
-// startIn is start for a job of a gomcp session, which runs argv (the
-// session wrapper in a POSIX shell, see sessionArgv) when it is set.
-func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit time.Duration, session string, argv []string) (jobMeta, error) {
+// jobLaunch supplies session metadata or builds the shell wrapper with a
+// job-owned handoff marker after the job ID has been allocated.
+type jobLaunch struct {
+	session string
+	vars    []string
+	argv    func(ready string) []string
+}
+
+func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit time.Duration, launch jobLaunch) (jobMeta, error) {
 	// Absolute, so a tmux job (which changes to it from its pane's own
 	// start directory) and a pipe job resolve it the same way.
 	if abs, err := filepath.Abs(cwd); err == nil {
@@ -335,7 +343,10 @@ func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit tim
 	if err != nil {
 		return jobMeta{}, fmt.Errorf("allocating a job: %w", err)
 	}
-	j := jobMeta{ID: id, Command: command, Cwd: cwd, Started: time.Now().UTC(), AgentSession: session, argv: argv}
+	j := jobMeta{ID: id, Command: command, Cwd: cwd, Started: time.Now().UTC(), AgentSession: launch.session, vars: launch.vars}
+	if launch.argv != nil {
+		j.argv = launch.argv(m.path(id, ".ready"))
+	}
 	if limit > 0 {
 		d := j.Started.Add(limit)
 		j.Deadline = &d
@@ -404,6 +415,10 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 		"new-session", "-d", "-s", j.Session, "-x", "200", "-y", "50",
 	}
 	cmd := []string{"sh", "-c", script, "sh", channel, m.path(j.ID, ".exit"), m.path(j.ID, ".log"), j.EndMark, j.Cwd}
+	if len(j.vars) != 0 {
+		cmd = append(cmd, "env")
+		cmd = append(cmd, j.vars...)
+	}
 	cmd = append(cmd, j.commandLine(m.shell)...)
 	for _, a := range cmd {
 		args = append(args, tmuxArg(a))
@@ -480,6 +495,9 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 		quoteArgs(cmd) // the session wrapper, in an MSYS shell on Windows (see quoteArgs)
 	}
 	cmd.Dir = j.Cwd
+	if len(j.vars) != 0 {
+		cmd.Env = append(cmd.Environ(), j.vars...)
+	}
 	cmd.Stdout, cmd.Stderr = logf, logf
 	setProcessGroup(cmd)
 	stdin, err := cmd.StdinPipe()
@@ -1198,7 +1216,7 @@ func (m *jobManager) removeFiles(id int) {
 	// Not while advanceMark writes the read mark, which it would leave behind.
 	m.marks.Lock()
 	defer m.marks.Unlock()
-	for _, ext := range []string{".log", ".exit", ".read", ".expired"} {
+	for _, ext := range []string{".log", ".exit", ".read", ".expired", ".ready"} {
 		_ = os.Remove(m.path(id, ext))
 	}
 	// writeAtomic's temporary files, left by a gomcp that died mid-write.
@@ -1230,6 +1248,19 @@ func (m *jobManager) list() []jobMeta {
 	}
 	sort.Slice(jobs, func(a, b int) bool { return jobs[a].ID < jobs[b].ID })
 	return jobs
+}
+
+// sessionJobsInUse includes jobs that cannot currently be confirmed finished.
+func (m *jobManager) sessionJobsInUse(ctx context.Context, id string) []string {
+	var ids []string
+	for _, j := range m.list() {
+		if j.AgentSession == id {
+			if state := m.state(ctx, j); state.Running || state.Unknown {
+				ids = append(ids, strconv.Itoa(j.ID))
+			}
+		}
+	}
+	return ids
 }
 
 // maxID is the highest job id with a metadata file, or 0.

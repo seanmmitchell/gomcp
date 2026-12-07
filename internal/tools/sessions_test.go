@@ -230,6 +230,10 @@ func TestSessionWithoutBash(t *testing.T) {
 	}
 	ok(t, cs, "session_close", map[string]any{"session": id2})
 	ok(t, full, "session_close", map[string]any{"session": id})
+	out, failed := call(t, cs, "list_directory", map[string]any{"session": id})
+	if !failed || !strings.Contains(out, "was closed") || strings.Contains(out, cfg.WorkspaceDir) {
+		t.Fatalf("restricted closed-session error: %q", out)
+	}
 }
 
 func TestSessionShellState(t *testing.T) {
@@ -435,9 +439,7 @@ func TestSessionShellGuards(t *testing.T) {
 			out, exports, after := fresh("mkdir d && cd d && export C=1 && exit 3")
 			contains(t, out, "[exit code 3]")
 			contains(t, exports, " C")
-			if runtime.GOOS != "windows" || shell[0] != "dash" { // MSYS dash has no pwd -W: it cannot name the directory
-				contains(t, after, "dir=d")
-			}
+			contains(t, after, "dir=d")
 		})
 	}
 }
@@ -594,4 +596,130 @@ func atoi(t *testing.T, s string) int {
 		t.Fatal(err)
 	}
 	return n
+}
+
+func TestActiveSessionProtectsWait(t *testing.T) {
+	cfg := statefulConfig(t)
+	cfg.SessionIdle = time.Minute
+	cfg.JobBackend = "pipe"
+	cs := connect(t, cfg)
+	id := startSession(t, cs, "waiting")
+	store := newRegistry(nil, cfg).sessions
+	file := filepath.Join(t.TempDir(), "ready")
+	result := make(chan error, 1)
+	go func() {
+		res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "wait_for", Arguments: map[string]any{"session": id, "file": file, "timeout": 15}})
+		if err == nil && res.IsError {
+			err = fmt.Errorf("wait failed: %v", res.Content)
+		}
+		result <- err
+	}()
+	// Wait for the call to hold the shared lock, then run another
+	// registry's sweep with a clock beyond the idle deadline.
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		lock := store.activity(id)
+		locked, err := lock.TryLock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !locked {
+			break
+		}
+		_ = lock.Unlock()
+		if time.Now().After(end) {
+			t.Fatal("wait_for never acquired its session")
+		}
+	}
+	if ids := store.sweep(time.Now().Add(time.Hour), cfg.SessionIdle, time.Hour, nil); len(ids) != 0 {
+		t.Fatalf("expired active wait: %v", ids)
+	}
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	ok(t, cs, "list_directory", map[string]any{"session": id})
+}
+
+func TestSessionJobRestoresBeforeClose(t *testing.T) {
+	if !have("bash") {
+		t.Skip("needs bash")
+	}
+	cfg := statefulConfig(t)
+	cfg.JobBackend = "pipe"
+	cfg.Shell = []string{"bash", "-o", "pipefail", "-c"}
+	cs := connect(t, cfg)
+	id := startSession(t, cs, "job")
+	other := startSession(t, cs, "observer")
+	bash := sessionBash(t, cs, id)
+	contains(t, bash("export JOB_VALUE=kept && false | true"), "[exit code 1]")
+	profile := filepath.Join(t.TempDir(), "profile")
+	if err := os.WriteFile(profile, []byte("sleep 2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BASH_ENV", filepath.ToSlash(profile))
+	out := ok(t, cs, "bash", map[string]any{"session": id, "background": true, "command": "echo value=$JOB_VALUE; false | true"})
+	match := regexp.MustCompile("started background job ([0-9]+)").FindStringSubmatch(out)
+	if len(match) != 2 {
+		t.Fatal(out)
+	}
+	job := atoi(t, match[1])
+	ok(t, cs, "session_close", map[string]any{"session": id})
+	ok(t, cs, "wait_for", map[string]any{"session": other, "job": job, "timeout": 15})
+	contains(t, ok(t, cs, "job_output", map[string]any{"session": other, "id": job, "offset": 0}), "value=kept", "exited 1")
+}
+
+func TestSessionNativeJobEnvironment(t *testing.T) {
+	if runtime.GOOS != "windows" || !have("powershell") {
+		t.Skip("needs Windows PowerShell")
+	}
+	cfg := statefulConfig(t)
+	cfg.Shell = []string{"powershell", "-NoProfile", "-NonInteractive", "-Command"}
+	cfg.JobBackend = "pipe"
+	cs := connect(t, cfg)
+	id := startSession(t, cs, "native job")
+	out := ok(t, cs, "bash", map[string]any{"session": id, "background": true, "command": "Write-Output $env:GOMCP_SESSION; Write-Output $env:GOMCP_WORKSPACE"})
+	match := regexp.MustCompile("started background job ([0-9]+)").FindStringSubmatch(out)
+	if len(match) != 2 {
+		t.Fatal(out)
+	}
+	job := atoi(t, match[1])
+	ok(t, cs, "wait_for", map[string]any{"session": id, "job": job, "timeout": 15})
+	contains(t, ok(t, cs, "job_output", map[string]any{"session": id, "id": job, "offset": 0}), id, filepath.Join(cfg.WorkspaceDir, id))
+}
+
+func TestUnknownJobKeepsSessionWorkspace(t *testing.T) {
+	cfg := statefulConfig(t)
+	cfg.JobBackend = "pipe"
+	cfg.SessionIdle = time.Hour
+	cs := connect(t, cfg)
+	id := startSession(t, cs, "unknown job")
+	r := newRegistry(nil, cfg)
+	number, err := r.jobs.allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another server knows the PID exists, but lacks its start identity.
+	job := jobMeta{ID: number, PID: os.Getpid(), Backend: "pipe", AgentSession: id, Started: time.Now()}
+	if err := r.jobs.save(job); err != nil {
+		t.Fatal(err)
+	}
+	if !r.jobs.state(t.Context(), job).Unknown {
+		t.Fatal("expected an unknown job")
+	}
+	ws := filepath.Join(cfg.WorkspaceDir, id)
+	contains(t, ok(t, cs, "session_close", map[string]any{"session": id}), "is kept")
+	busy := func(id string) bool { return len(r.jobs.sessionJobsInUse(t.Context(), id)) > 0 }
+	r.sessions.sweep(time.Now().Add(2*time.Hour), time.Hour, time.Hour, busy)
+	if _, err := r.sessions.load(id); err != nil || !isDir(ws) {
+		t.Fatal("unknown job lost its workspace", err)
+	}
+	if err := os.WriteFile(r.jobs.path(number, ".exit"), []byte("0"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.sessions.sweep(time.Now().Add(3*time.Hour), time.Hour, time.Hour, busy)
+	if isDir(ws) {
+		t.Fatal("kept an empty workspace after its job ended")
+	}
 }

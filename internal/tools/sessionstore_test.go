@@ -152,8 +152,8 @@ func TestSessionStore(t *testing.T) {
 	if !isDir(m.Workspace) {
 		t.Fatal("no workspace")
 	}
-	if _, err := os.Stat(s.path(m.ID, "env.sh")); err != nil {
-		t.Errorf("a new session has no env.sh: %v", err)
+	if _, err := os.Stat(s.path(m.ID, "env")); err != nil {
+		t.Errorf("a new session has no env: %v", err)
 	}
 	for _, bad := range []string{"", "..", "../../etc", "s0A1B2C3D4E5F", "s0a1b2c3d4e5", "s0a1b2c3d4e5f0", "0a1b2c3d4e5f", "s0a1b2c3d4e5/", m.ID + "/../x", m.ID + "\n"} {
 		if _, err := s.load(bad); err == nil || !strings.Contains(err.Error(), "not a session id") {
@@ -186,7 +186,7 @@ func TestSessionStore(t *testing.T) {
 	}
 	used := m.LastUsed
 	time.Sleep(10 * time.Millisecond)
-	if m, err = s.use(m.ID); err != nil || m.Cwd != sub || !m.LastUsed.After(used) {
+	if m, err = s.use(m.ID, true); err != nil || m.Cwd != sub || !m.LastUsed.After(used) {
 		t.Fatalf("use = %+v, %v", m, err)
 	}
 
@@ -220,37 +220,30 @@ func TestSessionStore(t *testing.T) {
 	if _, err := os.Stat(s.path(m.ID, "env.sh")); err == nil {
 		t.Error("a save after close wrote env.sh")
 	}
-	if _, err := s.use(m.ID); err == nil || !strings.Contains(err.Error(), "was closed") {
+	if _, err := s.use(m.ID, true); err == nil || !strings.Contains(err.Error(), "was closed") {
 		t.Errorf("use after close: %v", err)
 	}
 	if m, _ := s.load(m.ID); m.Closed == nil || m.Expired {
 		t.Errorf("closed session = %+v", m)
 	}
 
-	// A failed save leaves env and env.sh as they were, so the same change
-	// made again is saved.
-	m3 := newTestSession(t, s, "failed save", false)
-	blocker := s.path(m3.ID, "env.sh")
-	if err := os.Remove(blocker); err != nil {
+	// Each shell consumes a snapshot of one committed env version.
+	m3 := newTestSession(t, s, "snapshot", true)
+	if err := s.applyEnv(m3.ID, envDelta{"VALUE": sp("first")}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(blocker, "x"), 0o700); err != nil {
+	out, err := s.shellCall(m3.ID, time.Minute)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.applyEnv(m3.ID, envDelta{"TOKEN": sp("abc")}); err == nil {
-		t.Fatal("a save over a directory worked")
-	}
-	if got, _ := s.env(m3.ID); len(got) != 0 {
-		t.Errorf("env after a failed save = %v", got)
-	}
-	if err := os.RemoveAll(blocker); err != nil {
+	if err := s.applyEnv(m3.ID, envDelta{"VALUE": sp("second")}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.applyEnv(m3.ID, envDelta{"TOKEN": sp("abc")}); err != nil {
-		t.Fatal(err)
+	if b, err := os.ReadFile(filepath.Join(out, "restore.sh")); err != nil || string(b) != string((envDelta{"VALUE": sp("first")}).script()) {
+		t.Fatalf("call snapshot changed: %q, %v", b, err)
 	}
-	if b, _ := os.ReadFile(blocker); !strings.Contains(string(b), "TOKEN") {
-		t.Errorf("env.sh after the second save: %q", b)
+	if b, err := s.env(m3.ID); err != nil || !b.equal(envDelta{"VALUE": sp("second")}) {
+		t.Fatalf("committed environment = %v, %v", b, err)
 	}
 
 	// A reservation that is not taken is freed.
@@ -318,7 +311,7 @@ func TestSessionSweep(t *testing.T) {
 	if m, _ := s.load(idle.ID); m.Closed == nil || !m.Expired {
 		t.Errorf("idle session = %+v", m)
 	}
-	if _, err := s.use(idle.ID); err == nil || !strings.Contains(err.Error(), "expired") {
+	if _, err := s.use(idle.ID, true); err == nil || !strings.Contains(err.Error(), "expired") {
 		t.Errorf("use of an expired session: %v", err)
 	}
 	if _, err := os.Stat(s.path(idle.ID, "env")); err == nil {
@@ -343,7 +336,11 @@ func TestSessionSweep(t *testing.T) {
 	}
 	// A closed session is forgotten once it has been closed for its limit,
 	// and its workspace goes with it once its jobs are done.
-	s.sweep(time.Now().Add(72*time.Hour), 0, time.Hour, nil)
+	s.sweep(time.Now().Add(72*time.Hour), 0, time.Hour, busy)
+	if _, err := s.load(withJobs.ID); err != nil || !isDir(withJobs.Workspace) {
+		t.Fatal("forgot a workspace with a live job", err)
+	}
+	s.sweep(time.Now().Add(73*time.Hour), 0, time.Hour, nil)
 	if _, err := s.load(idle.ID); err == nil {
 		t.Error("a session closed long ago is still kept")
 	}
@@ -365,5 +362,35 @@ func TestSessionStoreRelative(t *testing.T) {
 	m := newTestSession(t, s, "rel", true)
 	if !filepath.IsAbs(m.Workspace) {
 		t.Errorf("workspace %q", m.Workspace)
+	}
+}
+
+func TestClosedSessionRetriesSecretCleanupWithoutRetention(t *testing.T) {
+	s := newSessionStore(t.TempDir(), "", -1)
+	m := newTestSession(t, s, "cleanup", false)
+	// An undeletable old env.sh makes close report its cleanup failure.
+	blocker := s.path(m.ID, "env.sh", "busy")
+	if err := os.MkdirAll(blocker, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if closed, err := s.close(m.ID, false); !closed || err == nil {
+		t.Fatalf("close = %t, %v", closed, err)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"env", ".env.123.tmp", ".env.sh.123.tmp"} {
+		if err := os.WriteFile(s.path(m.ID, name), []byte("test value"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.sweep(time.Now(), 0, time.Hour, nil)
+	for _, name := range []string{"env", "env.sh", ".env.123.tmp", ".env.sh.123.tmp"} {
+		if _, err := os.Stat(s.path(m.ID, name)); !os.IsNotExist(err) {
+			t.Errorf("%s still exists: %v", name, err)
+		}
+	}
+	if m, err := s.load(m.ID); err != nil || m.Closed == nil {
+		t.Fatal("closed record lost", err)
 	}
 }

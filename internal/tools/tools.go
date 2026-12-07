@@ -283,12 +283,7 @@ func WatchSessions(ctx context.Context, cfg Config) {
 	// still be running.
 	stale := r.cfg.MaxTimeout + time.Hour
 	busy := func(id string) bool {
-		for _, j := range r.jobs.list() {
-			if j.AgentSession == id && r.jobs.state(ctx, j).Running {
-				return true
-			}
-		}
-		return false
+		return len(r.jobs.sessionJobsInUse(ctx, id)) != 0
 	}
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
@@ -445,6 +440,9 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 			session = sessionArg(req)
 			if err == nil {
 				ctx, err = r.useSession(ctx, session)
+				if err == nil {
+					defer ctx.Value(sessionKey{}).(sessionUse).release()
+				}
 			}
 		case t.Name == "session_start" && r.cfg.stateful():
 			if err == nil {
@@ -482,9 +480,6 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 			ran := time.Now()
 			out, err = fn(ctx, in)
 			elapsed = time.Since(ran)
-			if inSession {
-				r.sessions.touch(session) // a long call is use to its end
-			}
 			if h := (*bashHinted)(nil); bash && errors.As(err, &h) {
 				err = fmt.Errorf("%w; %s", err, h.hint)
 			}
