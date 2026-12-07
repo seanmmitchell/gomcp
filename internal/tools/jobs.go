@@ -44,6 +44,7 @@ import (
 //	                                the last read returned
 //	<id>.expired  the time limit, once the job was stopped for passing it
 //	<id>.<start>.launch  immutable durable startup decision (published metadata or aborted reservation)
+//	<id>.<start>.launch.read  durable output cursor (older records may use <id>.read)
 //	<id>.<start>.launch.pending  source for publication, revocable before removing an aborted job
 //	next       the next job id
 
@@ -69,6 +70,7 @@ type jobMeta struct {
 	Backend      string       `json:"backend"`                 // tmux or pipe
 	Durable      bool         `json:"durable,omitempty"`       // uses the independent tmux server in the data directory
 	PIDNamespace string       `json:"pid_namespace,omitempty"` // verified Linux worker namespace
+	OwnerMark    string       `json:"owner_mark,omitempty"`    // durable tmux ownership token chosen at allocation
 	Launcher     *launchOwner `json:"launcher,omitempty"`      // set only in the initial durable reservation
 	Session      string       `json:"session,omitempty"`
 	// Pane is the tmux pane the job's command runs in (e.g. %3). A person
@@ -279,6 +281,7 @@ func (m *jobManager) allocate(j *jobMeta) (int, error) {
 		var err error
 		if j.Durable {
 			j.ID, j.Backend, j.Session = id, "tmux", fmt.Sprintf("gomcp-%d-%d", id, j.Started.UnixNano())
+			j.OwnerMark = m.ownerMark(id)
 			// Older servers still reserve this ID, but their metadata reader
 			// sees no top-level ID and skips it during listing and pruning.
 			err = publishNew(m.path(id, ".json"), durableReservation{j})
@@ -585,7 +588,7 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta, argv []string) e
 	// whenever the session is. tmux skips the rest of the list when
 	// new-session fails, so a session of the same name that belongs to
 	// another gomcp ("duplicate session") is not marked.
-	args = append(args, ";", "set-option", "-t", tmuxPane(j.Session), tmuxOwner, m.ownerMark(j.ID))
+	args = append(args, ";", "set-option", "-t", tmuxPane(j.Session), tmuxOwner, m.expectedOwner(*j))
 	// Once the session exists, end it on any later failure: the job is not
 	// recorded, so nothing may be left running. That includes a timeout or a
 	// cancelled request, after which the server may still have created it.
@@ -726,19 +729,40 @@ func (m *jobManager) state(ctx context.Context, j jobMeta) jobState {
 			st.Text += "; stopped at its time limit of " + strings.TrimSpace(string(b))
 		}
 	}
+	// Reading the exit file, tmux query and time-limit annotation may span
+	// removal and reuse of the numeric ID. Validate after all those reads.
+	if err := m.checkGeneration(j); err != nil {
+		if errors.Is(err, errJobRemoved) {
+			return jobState{Removed: true, Text: "removed"}
+		}
+		return jobState{Unknown: true, Text: "unknown (" + err.Error() + ")"}
+	}
 	return st
+}
+
+var errJobRemoved = errors.New("job was removed")
+
+func (m *jobManager) checkGeneration(j jobMeta) error {
+	if !j.Durable {
+		return nil
+	}
+	current, err := readJobRecord(m.path(j.ID, ".json"))
+	if errors.Is(err, os.ErrNotExist) || (err == nil && (current.ID != j.ID || !current.Durable || !current.Started.Equal(j.Started))) {
+		return errJobRemoved
+	}
+	return err
 }
 
 // endState is the job's status from its exit file, or else from tmux or
 // the process table.
 func (m *jobManager) endState(ctx context.Context, j jobMeta) jobState {
-	if j.Durable {
+	if owner := j.Launcher; owner != nil {
 		// A long-running call may span publication, removal, or ID reuse.
 		// Observe the owner before loading the decision: a dead launcher
 		// cannot subsequently commit, but a live one can commit and exit.
 		var nsErr error
 		active := false
-		if owner := j.Launcher; owner != nil && !j.aborted {
+		if !j.aborted {
 			nsErr = m.checkJobNamespace(ctx, j)
 			active = nsErr == nil && owner.alive()
 		}
@@ -752,7 +776,7 @@ func (m *jobManager) endState(ctx context.Context, j jobMeta) jobState {
 		if !current.Durable || !current.Started.Equal(j.Started) {
 			return jobState{Removed: true, Text: "removed"}
 		}
-		if current.Launcher != nil && j.Launcher != nil {
+		if current.Launcher != nil {
 			if !current.aborted && nsErr != nil {
 				return jobState{Unknown: true, Text: "unknown (" + nsErr.Error() + ")"}
 			}
@@ -761,9 +785,7 @@ func (m *jobManager) endState(ctx context.Context, j jobMeta) jobState {
 			}
 			return jobState{Text: "interrupted during startup (task did not run)"}
 		}
-		if current.Launcher == nil {
-			j = current
-		}
+		j = current
 	}
 	if st, ok := m.exitState(j); ok {
 		return st
@@ -907,7 +929,7 @@ func (m *jobManager) pane(ctx context.Context, j jobMeta) (paneInfo, error) {
 		switch {
 		case err != nil && (ctx.Err() != nil || errors.Is(err, errTimedOut)):
 			return paneInfo{}, err
-		case err == nil && mark != m.ownerMark(j.ID):
+		case err == nil && mark != m.expectedOwner(j):
 			return paneInfo{}, nil
 		}
 	}
@@ -923,11 +945,20 @@ func (m *jobManager) sessionMark(ctx context.Context, j jobMeta) (string, error)
 	return strings.TrimRight(out, "\r\n"), err
 }
 
+// The durable launch token survives reopening the data directory through
+// another path to the same files. Older records used the path-based mark.
+func (m *jobManager) expectedOwner(j jobMeta) string {
+	if j.OwnerMark != "" {
+		return j.OwnerMark
+	}
+	return m.ownerMark(j.ID)
+}
+
 // ownSession reports whether the job's session exists and is marked as
 // this job's.
 func (m *jobManager) ownSession(ctx context.Context, j jobMeta) bool {
 	mark, err := m.sessionMark(ctx, j)
-	return err == nil && mark == m.ownerMark(j.ID)
+	return err == nil && mark == m.expectedOwner(j)
 }
 
 // ownPane checks that the job's pane still exists and is the job's.
@@ -968,12 +999,15 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 			return "", err
 		}
 		st := m.state(ctx, j)
+		if st.Removed {
+			return "", errJobRemoved
+		}
 		return fmt.Sprintf("[job %d: %s; visible screen]\n%s", j.ID, st.Text, strings.TrimRight(scr, "\n")), nil
 	}
 
 	logPath := m.path(j.ID, ".log")
 	m.marks.Lock()
-	mark, err := m.readMark(j.ID)
+	mark, err := m.readMark(j)
 	m.marks.Unlock()
 	start := mark
 	switch {
@@ -1005,7 +1039,7 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	for {
 		st = m.state(ctx, j) // before reading, so the final output is included
 		if st.Removed {
-			return "", fmt.Errorf("job %d was removed", j.ID)
+			return "", errJobRemoved
 		}
 		if !st.Running && j.Backend == "tmux" {
 			m.settleLog(ctx, j)
@@ -1034,7 +1068,9 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	m.advanceMark(j.ID, mark, size)
+	if err := m.advanceMark(j, mark, size); err != nil {
+		return "", err
+	}
 
 	text := cleanTerminal(data)
 	header := fmt.Sprintf("[job %d: %s; output bytes %d-%d", j.ID, st.Text, start, size)
@@ -1065,12 +1101,25 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 // space between emptying and writing it.
 var errBadMark = errors.New("holds no byte offset")
 
+// A durable reader that outlives its job may only write its own generation.
+func (m *jobManager) markPath(j jobMeta) string {
+	if j.Durable {
+		return m.launchPath(j) + ".read"
+	}
+	return m.path(j.ID, ".read")
+}
+
 // readMark returns the job's read mark, or 0 if it has none yet. A mark
 // that cannot be read is an error, never 0, which would return the whole
 // log again. The caller holds m.marks.
-func (m *jobManager) readMark(id int) (int64, error) {
+func (m *jobManager) readMark(j jobMeta) (int64, error) {
 	for try := 1; ; try++ {
-		b, err := os.ReadFile(m.path(id, ".read"))
+		b, err := os.ReadFile(m.markPath(j))
+		if errors.Is(err, os.ErrNotExist) && j.Durable && j.OwnerMark == "" {
+			// Resume from the old numeric cursor until this job's first
+			// generation-specific cursor is written.
+			b, err = os.ReadFile(m.path(j.ID, ".read"))
+		}
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, nil
 		}
@@ -1087,9 +1136,9 @@ func (m *jobManager) readMark(id int) (int64, error) {
 		switch {
 		case try < 5:
 		case err == errBadMark:
-			return 0, fmt.Errorf("job %d's read mark %w", id, err)
+			return 0, fmt.Errorf("job %d's read mark %w", j.ID, err)
 		default:
-			return 0, fmt.Errorf("reading job %d's read mark: %w", id, err)
+			return 0, fmt.Errorf("reading job %d's read mark: %w", j.ID, err)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -1101,18 +1150,30 @@ func (m *jobManager) readMark(id int) (int64, error) {
 // abandoned before its reply was delivered, or this one may be, and output
 // is better shown twice than never. A mark that holds no offset is
 // replaced, so reads without an offset work again.
-func (m *jobManager) advanceMark(id int, mark, size int64) {
+func (m *jobManager) advanceMark(j jobMeta, mark, size int64) error {
 	m.marks.Lock()
 	defer m.marks.Unlock()
-	cur, err := m.readMark(id)
+	cur, err := m.readMark(j)
+	// Validate after reading the log and cursor, before delivering either
+	// another job's bytes or an acknowledgement of consuming them.
+	if generationErr := m.checkGeneration(j); generationErr != nil {
+		return generationErr
+	}
 	if !errors.Is(err, errBadMark) && (err != nil || cur != mark || size <= cur) {
-		return
+		return nil
 	}
-	// Not for a job that another call has just removed.
-	if _, err := os.Stat(m.path(id, ".json")); err != nil {
-		return
+	if !j.Durable {
+		if _, err := os.Stat(m.path(j.ID, ".json")); err != nil {
+			return nil
+		}
 	}
-	_ = writeAtomic(m.path(id, ".read"), []byte(strconv.FormatInt(size, 10)))
+	path := m.markPath(j)
+	_ = writeAtomic(path, []byte(strconv.FormatInt(size, 10)))
+	if j.Durable && errors.Is(m.checkGeneration(j), errJobRemoved) {
+		_ = removeIfPresent(path)
+		return errJobRemoved
+	}
+	return nil
 }
 
 // writeAtomic replaces path with data through a temporary file and a
@@ -1443,7 +1504,24 @@ func (m *jobManager) removeJob(ctx context.Context, j jobMeta) error {
 			if err != nil && !tmuxNoSession(err) {
 				return fmt.Errorf("checking durable session %s: %w", j.Session, err)
 			}
-			owned = err == nil && strings.TrimSpace(out) == j.Session+" "+m.ownerMark(j.ID)
+			session, mark, _ := strings.Cut(strings.TrimRight(out, "\r\n"), " ")
+			if err == nil && session == j.Session {
+				owned = mark == m.expectedOwner(j)
+				if !owned && j.OwnerMark == "" {
+					// An older server may have computed its mark from a different
+					// path to this directory. Verify its recorded pane and PID.
+					if j.Pane != "" {
+						pane, err := m.pane(ctx, j)
+						if err != nil {
+							return err
+						}
+						owned = pane.owned
+					}
+					if !owned {
+						return fmt.Errorf("cannot verify the owner of durable session %s; retry using its original data directory path", j.Session)
+					}
+				}
+			}
 		} else {
 			owned = m.ownSession(ctx, j) || m.ownPane(ctx, j) == nil
 		}
@@ -1481,8 +1559,10 @@ func (m *jobManager) removeFiles(j jobMeta) error {
 		if current.ID != id || !current.Durable || !current.Started.Equal(j.Started) {
 			return fmt.Errorf("job ID %d now belongs to another job", id)
 		}
-		if err := removeIfPresent(m.launchPath(j) + ".pending"); err != nil {
-			return err
+		for _, path := range []string{m.launchPath(j) + ".pending", m.markPath(j)} {
+			if err := removeIfPresent(path); err != nil {
+				return err
+			}
 		}
 	}
 	for _, ext := range []string{".log", ".exit", ".read", ".expired"} {
@@ -1545,11 +1625,25 @@ func (m *jobManager) clearOrphanDecision(path string) error {
 	return removeIfPresent(path)
 }
 
+// A reader may die during a final cursor write while a peer removes its job.
+var durableCursorFile = regexp.MustCompile(`^([1-9][0-9]*)\.(-?[0-9]+)\.launch\.read(?:\.[0-9]+\.tmp)?$`)
+
 func (m *jobManager) reapOrphanDecisions() {
 	entries, _ := os.ReadDir(m.dir)
 	for _, e := range entries {
-		if e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".launch") {
-			m.clearOrphanDecision(filepath.Join(m.dir, e.Name()))
+		if !e.Type().IsRegular() {
+			continue
+		}
+		path := filepath.Join(m.dir, e.Name())
+		if strings.HasSuffix(e.Name(), ".launch") {
+			m.clearOrphanDecision(path)
+		} else if match := durableCursorFile.FindStringSubmatch(e.Name()); match != nil {
+			id, idErr := strconv.Atoi(match[1])
+			stamp, stampErr := strconv.ParseInt(match[2], 10, 64)
+			j := jobMeta{ID: id, Started: time.Unix(0, stamp), Durable: true}
+			if idErr == nil && stampErr == nil && errors.Is(m.checkGeneration(j), errJobRemoved) {
+				_ = removeIfPresent(path)
+			}
 		}
 	}
 }
@@ -1649,7 +1743,7 @@ func (m *jobManager) expire(ctx context.Context) []jobMeta {
 		if j.Deadline == nil || now.Before(*j.Deadline) {
 			continue
 		}
-		st := m.endState(ctx, j)
+		st := m.state(ctx, j)
 		if !st.Running || st.Unknown {
 			continue
 		}
@@ -1678,7 +1772,7 @@ func (m *jobManager) expire(ctx context.Context) []jobMeta {
 	// The group is checked as well as the job: a program that ignores TERM
 	// can outlive the job's shell, and a tmux pane then reads as ended.
 	alive := func(j jobMeta) bool {
-		if st := m.endState(ctx, j); st.Running && !st.Unknown {
+		if st := m.state(ctx, j); st.Running && !st.Unknown {
 			return true
 		}
 		return groupAlive(groups[j.ID])

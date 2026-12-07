@@ -875,6 +875,62 @@ func TestDurableMissingTmuxClient(t *testing.T) {
 	assertRemoved()
 }
 
+func TestDurableOutputDuringIDReuse(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	m := newJobManager(t.TempDir(), "unused", "pipe", nil)
+	old := jobMeta{ID: 1, Durable: true, Backend: "tmux", Started: time.Now()}
+	next := old
+	next.Started = old.Started.Add(time.Hour)
+	if err := m.save(old); err != nil {
+		t.Fatal(err)
+	}
+	m.afterExitRead = func() {
+		m.afterExitRead = nil
+		if err := m.removeFiles(old); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.save(next); err != nil {
+			t.Fatal(err)
+		}
+		for ext, value := range map[string]string{".exit": "77", ".log": "replacement output"} {
+			if err := os.WriteFile(m.path(next.ID, ext), []byte(value), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if out, err := m.output(t.Context(), old, outputOpts{Max: 1024}); !errors.Is(err, errJobRemoved) || out != "" {
+		t.Fatalf("stale job output returned %q, %v", out, err)
+	}
+	if err := m.advanceMark(old, 0, 19); !errors.Is(err, errJobRemoved) {
+		t.Fatalf("stale cursor update: %v", err)
+	}
+	if mark, err := m.readMark(next); mark != 0 || err != nil {
+		t.Fatalf("replacement cursor = %d, %v", mark, err)
+	}
+	if out, err := m.output(t.Context(), next, outputOpts{Max: 1024}); err != nil || !strings.Contains(out, "replacement output") {
+		t.Fatalf("replacement first read returned %q, %v", out, err)
+	}
+}
+
+func TestDurableLegacyCursor(t *testing.T) {
+	m := newJobManager(t.TempDir(), "unused", "pipe", nil)
+	j := jobMeta{ID: 1, Durable: true, Backend: "tmux", Started: time.Now()}
+	if err := m.save(j); err != nil {
+		t.Fatal(err)
+	}
+	for ext, value := range map[string]string{".read": "4", ".log": "old\nnew\n", ".exit": "0"} {
+		if err := os.WriteFile(m.path(j.ID, ext), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := m.output(t.Context(), j, outputOpts{Max: 1024}); err != nil || !strings.HasSuffix(out, "\nnew") {
+		t.Fatalf("first read after upgrade: %q, %v", out, err)
+	}
+	if b, err := os.ReadFile(m.markPath(j)); err != nil || string(b) != "8" {
+		t.Fatalf("generation cursor = %q, %v", b, err)
+	}
+}
+
 func TestDurableOrphanDecisionRecovery(t *testing.T) {
 	m := newJobManager(t.TempDir(), "unused", "pipe", nil)
 	current := jobMeta{ID: 2, Durable: true, Started: time.Now()}
@@ -892,6 +948,13 @@ func TestDurableOrphanDecisionRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, j := range []jobMeta{current, old, removed} {
+		for _, path := range []string{m.markPath(j), m.markPath(j) + ".123.tmp"} {
+			if err := os.WriteFile(path, []byte("8"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	m.reapOrphanDecisions()
 	m.reapOrphanDecisions()
 	for _, j := range []jobMeta{removed, old} {
@@ -902,6 +965,14 @@ func TestDurableOrphanDecisionRecovery(t *testing.T) {
 	for _, j := range []jobMeta{current, aborted} {
 		if _, err := os.Stat(m.launchPath(j)); err != nil {
 			t.Errorf("lost decision for job %d: %v", j.ID, err)
+		}
+	}
+	for _, j := range []jobMeta{current, old, removed} {
+		for _, path := range []string{m.markPath(j), m.markPath(j) + ".123.tmp"} {
+			_, err := os.Stat(path)
+			if j == current && err != nil || j != current && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("after cursor cleanup, stat %s: %v", path, err)
+			}
 		}
 	}
 	// Even a stale cleanup from the old launch must leave the newer

@@ -77,9 +77,10 @@ exec "$GOMCP_TMUX" "$@"
 
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
+	dataDir := dir
 	connect := func(t *testing.T, stage string) (*mcp.ClientSession, *exec.Cmd) {
 		t.Helper()
-		cmd := exec.Command(os.Args[0], "serve", "--data-dir", dir, "--durable-jobs-dir", dir, "--audit-db", "off", "--job-backend", "pipe")
+		cmd := exec.Command(os.Args[0], "serve", "--data-dir", dataDir, "--durable-jobs-dir", dir, "--audit-db", "off", "--job-backend", "pipe")
 		cmd.Env = append(os.Environ(), "GOMCP_TEST_MAIN=1", "SSH_AUTH_SOCK=/submitter-agent")
 		if stage != "" {
 			cmd.Env = append(cmd.Env, "PATH="+shimDir+":"+os.Getenv("PATH"), "GOMCP_TMUX="+realTmux,
@@ -298,6 +299,13 @@ exec "$GOMCP_TMUX" "$@"
 	}
 	waitFor(t, filepath.Join(dir, "jobs", strconv.Itoa(id)+".exit"))
 
+	// The final component stays a real directory. Reopen it through a
+	// parent symlink so the path spelling changes on the replacement MCP.
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(filepath.Dir(dir), alias); err != nil {
+		t.Fatal(err)
+	}
+	dataDir = filepath.Join(alias, filepath.Base(dir))
 	cs, _ = connect(t, "")
 	if out := call(t, cs, "wait_for", map[string]any{"job": id, "timeout": 5}, false); !strings.Contains(out, "exited 23") {
 		t.Fatal(out)
