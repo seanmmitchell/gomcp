@@ -678,7 +678,7 @@ func TestSessionJobRestoresBeforeClose(t *testing.T) {
 	id := startSession(t, cs, "job")
 	other := startSession(t, cs, "observer")
 	bash := sessionBash(t, cs, id)
-	contains(t, bash("export JOB_VALUE=kept && false | true"), "[exit code 1]")
+	contains(t, bash("export JOB_VALUE=kept && false | true", "timeout", 30), "[exit code 1]")
 	profile := filepath.Join(t.TempDir(), "profile")
 	if err := os.WriteFile(profile, []byte("sleep 2\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -820,10 +820,6 @@ func TestWorkspaceCleanupRetriesIncompleteJobList(t *testing.T) {
 	r = newRegistry(nil, cfg)
 	other := startSession(t, cs, "unrelated")
 	contains(t, ok(t, cs, "session_close", map[string]any{"session": other}), "is removed")
-	// Older servers left an empty metadata file without an owner.
-	if err := os.Remove(r.jobs.path(number, ".launch")); err != nil {
-		t.Fatal(err)
-	}
 	old := time.Now().Add(-time.Hour)
 	if err := os.Chtimes(r.jobs.path(number, ".json"), old, old); err != nil {
 		t.Fatal(err)
@@ -831,6 +827,13 @@ func TestWorkspaceCleanupRetriesIncompleteJobList(t *testing.T) {
 	// An old reservation with evidence of a launch is still ambiguous.
 	log := r.jobs.path(number, ".log")
 	if err := os.WriteFile(log, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.jobs.sessionJobsInUse(t.Context(), sessionMeta{ID: id, Created: time.Now()}); err == nil {
+		t.Fatal("ignored recorded ownership because of a timestamp")
+	}
+	// Older servers left an empty metadata file without an owner.
+	if err := os.Remove(r.jobs.path(number, ".launch")); err != nil {
 		t.Fatal(err)
 	}
 	legacyOwner := sessionMeta{ID: id, Created: old.Add(-time.Hour)}

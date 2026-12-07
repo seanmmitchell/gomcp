@@ -1298,17 +1298,20 @@ func (m *jobManager) incompleteJobMayBelong(id int, session sessionMeta) bool {
 	if err != nil {
 		return !errors.Is(err, os.ErrNotExist)
 	}
-	if owner, err := os.ReadFile(m.path(id, ".launch")); err == nil {
+	owner, err := os.ReadFile(m.path(id, ".launch"))
+	switch {
+	case err == nil:
 		if len(owner) == 0 || validSessionID(string(owner)) && string(owner) != session.ID {
 			return false
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	case errors.Is(err, os.ErrNotExist):
+		// A legacy reservation may predate the session. Allow for coarse
+		// filesystem timestamps. A known owner's record takes precedence.
+		if info.Size() == 0 && session.Created.Sub(info.ModTime()) > time.Minute {
+			return false
+		}
+	default:
 		return true
-	}
-	// A legacy reservation can predate the session altogether. Allow for
-	// filesystems whose modification times have coarse resolution.
-	if info.Size() == 0 && session.Created.Sub(info.ModTime()) > time.Minute {
-		return false
 	}
 	if _, ended := m.exitState(jobMeta{ID: id}); ended {
 		return false
