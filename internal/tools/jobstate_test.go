@@ -320,17 +320,24 @@ func TestTmuxDuplicateSession(t *testing.T) {
 	}
 }
 
-// A data directory and a cwd with non-ASCII characters, "#" (a tmux format)
-// and a trailing ";" (a tmux command separator), without a UTF-8 locale (in
-// which tmux prints each non-ASCII byte as "_"): the job runs where it was
-// asked to, its output is recorded, and its session is known as its own.
+// A data directory and a cwd with non-ASCII characters, "#" (a tmux format),
+// "%" (which strftime rewrites in a format) and a trailing ";" (a tmux
+// command separator), without a UTF-8 locale (in which tmux prints each
+// non-ASCII byte as "_"): the job runs where it was asked to, its output is
+// recorded, and its session is known as its own.
 func TestTmuxOddPaths(t *testing.T) {
-	m, tm := tmuxManager(t, "odd")
+	for name, dir := range map[string]string{"hash": "jösé #P #{pane_id};", "pct": "pct%d %%x;"} {
+		t.Run(name, func(t *testing.T) { testTmuxOddPath(t, name, dir) })
+	}
+}
+
+func testTmuxOddPath(t *testing.T, name, dir string) {
+	m, tm := tmuxManager(t, "odd-"+name)
 	t.Setenv("LC_ALL", "C")
 	t.Setenv("LC_CTYPE", "")
 	t.Setenv("LANG", "")
 	ctx := context.Background()
-	m.dir = filepath.Join(t.TempDir(), "jösé #P #{pane_id};", "jobs")
+	m.dir = filepath.Join(t.TempDir(), dir, "jobs")
 	cwd := filepath.Join(t.TempDir(), "C#Projects #S x;")
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		t.Fatal(err)

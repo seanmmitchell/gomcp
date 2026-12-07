@@ -138,3 +138,92 @@ func TestAuditCommand(t *testing.T) {
 		t.Errorf("serve --audit-db mongo: %d %q", code, errOut)
 	}
 }
+
+// A GOMCP_* boolean that is neither true nor false stops gomcp unless its
+// flag is given: GOMCP_AUDIT_REQUIRED=y must not leave the server failing
+// open, nor GOMCP_READ_ONLY=y leave bash on.
+func TestEnvBooleans(t *testing.T) {
+	parse := func(args ...string) (options, error) {
+		var o options
+		fs := flagSet("serve", &o, &bytes.Buffer{})
+		if err := fs.Parse(args); err != nil {
+			return o, err
+		}
+		return o, o.checkEnv(fs)
+	}
+	for v, want := range map[string]bool{"": false, " ": false, "1": true, "TRUE": true, " yes ": true, "on": true, "0": false, "Off": false, "no": false, "f": false} {
+		t.Setenv("GOMCP_AUDIT_REQUIRED", v)
+		if o, err := parse(); err != nil || o.auditRequired != want {
+			t.Errorf("GOMCP_AUDIT_REQUIRED=%q: %v (%v), want %v", v, o.auditRequired, err, want)
+		}
+	}
+	// A bad value of a variable that turns on a protection is an error.
+	for _, env := range []string{"GOMCP_AUDIT_REQUIRED", "GOMCP_READ_ONLY", "GOMCP_AUDIT_MIGRATE"} {
+		for _, v := range []string{"y", "enabled", "true # fail closed", "2"} {
+			t.Setenv(env, v)
+			if _, err := parse(); err == nil || !strings.Contains(err.Error(), env) {
+				t.Errorf("%s=%q: %v, want an error", env, v, err)
+			}
+		}
+		t.Setenv(env, "")
+	}
+	// One of a variable that grants more is read as false, with a warning,
+	// as before: a gomcp.env kept by an upgrade keeps working.
+	for _, c := range []struct {
+		env, flag string
+		get       func(options) bool
+	}{
+		{"GOMCP_SUDO", "--sudo", func(o options) bool { return o.sudo }},
+		{"GOMCP_AUDIT_LOG_ALL_HOSTS", "--audit-log-all-hosts", func(o options) bool { return o.auditAllHosts }},
+		{"GOMCP_AUDIT_LOG_DETAILS", "--audit-log-details", func(o options) bool { return o.auditLogDetails }},
+	} {
+		for _, v := range []string{"y", "true  # full view", "2"} {
+			t.Setenv(c.env, v)
+			var o options
+			fs := flagSet("serve", &o, &bytes.Buffer{})
+			if err := fs.Parse(nil); err != nil {
+				t.Fatal(err)
+			}
+			w := o.envWarnings(fs)
+			if err := o.checkEnv(fs); err != nil || c.get(o) || len(w) != 1 || !strings.Contains(w[0], c.env+"=") || !strings.Contains(w[0], "read as false") {
+				t.Errorf("%s=%q: %v (%v), warnings %q; want false and a warning", c.env, v, c.get(o), err, w)
+			}
+			// The flag replaces the variable, and its warning.
+			o = options{}
+			fs = flagSet("serve", &o, &bytes.Buffer{})
+			if err := fs.Parse([]string{c.flag}); err != nil {
+				t.Fatal(err)
+			}
+			if w := o.envWarnings(fs); len(w) != 0 || !c.get(o) {
+				t.Errorf("%s=%q with its flag: %v, warnings %q", c.env, v, c.get(o), w)
+			}
+		}
+		t.Setenv(c.env, "")
+	}
+	// (A serve that got past it would return at once, in a directory of
+	// the test.)
+	t.Setenv("GOMCP_DATA_DIR", privateDir(t))
+	t.Setenv("GOMCP_AUDIT_REQUIRED", "y")
+	if code, stderr := runCancelled("serve"); code != 1 || !strings.Contains(stderr, `GOMCP_AUDIT_REQUIRED="y"`) {
+		t.Errorf("serve with GOMCP_AUDIT_REQUIRED=y: exit %d, %s", code, stderr)
+	}
+	t.Setenv("GOMCP_AUDIT_REQUIRED", "")
+	t.Setenv("GOMCP_SUDO", "true  # full view")
+	// (It gets past the check, and stops on its cancelled context.)
+	if _, stderr := runCancelled("serve"); !strings.Contains(stderr, `level=WARN msg="GOMCP_SUDO=\"true  # full view\" is neither true nor false: read as false`) || strings.Contains(stderr, "gomcp: GOMCP_SUDO") {
+		t.Errorf("serve with a commented GOMCP_SUDO: %s", stderr)
+	}
+	if code, _, stderr := runArgs("tools"); code != 0 || !strings.Contains(stderr, "gomcp: warning: GOMCP_SUDO=") {
+		t.Errorf("tools with a commented GOMCP_SUDO: exit %d, %s", code, stderr)
+	}
+	t.Setenv("GOMCP_SUDO", "")
+	// The flag replaces the variable.
+	for _, c := range []struct {
+		arg  string
+		want bool
+	}{{"--audit-required", true}, {"--audit-required=false", false}} {
+		if o, err := parse(c.arg); err != nil || o.auditRequired != c.want {
+			t.Errorf("%s with GOMCP_AUDIT_REQUIRED=y: %v (%v)", c.arg, o.auditRequired, err)
+		}
+	}
+}

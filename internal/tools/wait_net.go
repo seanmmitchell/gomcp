@@ -18,14 +18,14 @@ import (
 )
 
 // netPolicy decides where wait_for port and url may connect: this host
-// (loopback and the addresses of its own interfaces) and what
+// (loopback and the addresses of its own interfaces that are up) and what
 // Config.WaitHosts allows. The check is made on each address actually
 // dialed, after name lookup and on every redirect, so a name that resolves
 // elsewhere (DNS rebinding) or a redirect cannot get around it.
 type netPolicy struct {
 	any   bool           // "*": any destination
 	nets  []netip.Prefix // IP addresses and CIDRs, IPv4 unmapped, without a zone
-	names []string       // host names, lower case, allowed whatever they resolve to
+	names []string       // host names, ASCII lower case, allowed whatever they resolve to
 	// local reports whether an address (unmapped, with its IPv6 zone if
 	// any) is this host's own, lookup resolves a name and connect dials an
 	// address with d. Tests replace them.
@@ -66,7 +66,10 @@ func newNetPolicy(hosts []string) (*netPolicy, error) {
 				ip = plainAddr(ip)
 				p.nets = append(p.nets, netip.PrefixFrom(ip, ip.BitLen()))
 			} else if hostName(h) {
-				p.names = append(p.names, normName(h))
+				if numericEnd(h) {
+					return nil, fmt.Errorf("--wait-hosts: %q looks like a mistyped IP address: a host name's last label cannot be all digits", h)
+				}
+				p.names = append(p.names, lowerASCII(h))
 			} else {
 				return nil, badWaitHost(h)
 			}
@@ -99,7 +102,27 @@ func hostName(s string) bool {
 	return true
 }
 
-func normName(s string) string { return strings.ToLower(strings.TrimSuffix(s, ".")) }
+// numericEnd reports whether the last label of host name s is all digits,
+// which a host name's cannot be (RFC 1123), as in an IPv4 address that
+// netip refuses: 192.168.1.300, 010.0.0.1 or 10.1.
+func numericEnd(s string) bool {
+	s = strings.TrimSuffix(s, ".")
+	return strings.Trim(s[strings.LastIndex(s, ".")+1:], "0123456789") == ""
+}
+
+// lowerASCII turns the ASCII capitals of s to lower case and leaves every
+// other byte as it is, as DNS compares names. Not strings.ToLower: it also
+// turns other letters into ASCII ones (U+0130 'İ' into 'i', the Kelvin
+// sign into 'k'), so another name would match.
+func lowerASCII(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
 
 // plainAddr drops an IPv6 zone and turns an IPv4-mapped IPv6 address
 // (::ffff:192.0.2.1) into the IPv4 address it reaches.
@@ -119,15 +142,15 @@ func isLocalAddr(ip netip.Addr) bool { return localAddr(ip, hostAddrs) }
 
 // localAddr reports whether ip is this host: a loopback address, an
 // unspecified one (0.0.0.0 reaches the host itself) or the address of one
-// of its interfaces. ip is unmapped and may have an IPv6 zone
+// of its interfaces that are up. ip is unmapped and may have an IPv6 zone
 // (fe80::1%eth0), which names the interface a dial goes out on. A
 // link-local address is only unique on its link: this host's fe80::1 on
 // one interface can be another machine's on the next. So a zoned address
-// is this host only if the interface its zone names has it. Without a
-// zone any interface counts: Linux does not dial a link-local address
-// without one, and Windows dials this host's own. own returns the
-// addresses of the interface a zone names, or with "" those of all
-// interfaces.
+// is this host only if the interface its zone names is up and has it.
+// Without a zone any interface that is up counts: Linux does not dial a
+// link-local address without one, and Windows dials this host's own. own
+// returns the addresses of the interface a zone names (none if it is
+// down), or with "" those of all interfaces that are up (see hostAddrs).
 func localAddr(ip netip.Addr, own func(zone string) ([]netip.Addr, error)) bool {
 	zone, ip := ip.Zone(), ip.WithZone("")
 	if zone == "" && (ip.IsLoopback() || ip.IsUnspecified()) {
@@ -137,27 +160,85 @@ func localAddr(ip netip.Addr, own func(zone string) ([]netip.Addr, error)) bool 
 	return err == nil && slices.Contains(addrs, ip)
 }
 
-// hostAddrs returns the plain addresses of this host's interfaces, or with
-// a zone those of the interface it names: by name, or else by index, as a
-// dial reads a zone. A zone that names no interface is an error.
+// hostAddrs returns the plain addresses of this host's interfaces that are
+// up, or with a zone those of the interface it names: by name, or else by
+// index, as a dial reads a zone. A zone that names no interface is an
+// error. An interface that is down has no addresses here: kube-proxy in
+// IPVS mode puts every Service's virtual IP on kube-ipvs0, which it leaves
+// down, and the kernel forwards connections to them to other machines.
 func hostAddrs(zone string) ([]netip.Addr, error) {
-	var as []net.Addr
-	var err error
-	if zone == "" {
-		as, err = net.InterfaceAddrs()
-	} else {
-		var ifi *net.Interface
-		ifi, err = net.InterfaceByName(zone)
-		if n, nerr := strconv.Atoi(zone); err != nil && nerr == nil {
-			ifi, err = net.InterfaceByIndex(n)
+	return upAddrs(zone, ifHooks{net.InterfaceAddrs, net.Interfaces, (*net.Interface).Addrs})
+}
+
+// ifHooks reads this host's interfaces: all the addresses, the interfaces
+// and one interface's addresses. Tests replace them.
+type ifHooks struct {
+	all   func() ([]net.Addr, error)
+	ifs   func() ([]net.Interface, error)
+	addrs func(*net.Interface) ([]net.Addr, error)
+}
+
+// upAddrs is hostAddrs reading the interfaces with h.
+func upAddrs(zone string, h ifHooks) ([]netip.Addr, error) {
+	if zone != "" {
+		list, err := h.ifs()
+		if err != nil {
+			return nil, err
 		}
-		if err == nil {
-			as, err = ifi.Addrs()
+		i := slices.IndexFunc(list, func(ifi net.Interface) bool { return ifi.Name == zone })
+		if n, err := strconv.Atoi(zone); i < 0 && err == nil {
+			i = slices.IndexFunc(list, func(ifi net.Interface) bool { return ifi.Index == n })
 		}
+		if i < 0 {
+			return nil, fmt.Errorf("no interface %q", zone)
+		}
+		if list[i].Flags&net.FlagUp == 0 {
+			return nil, nil
+		}
+		as, err := h.addrs(&list[i])
+		return ipsOf(as), err
 	}
+	// All the addresses, less those of the interfaces that are down
+	// (usually none), counted so that one also on an interface that is up
+	// stays. Reading each interface that is up on its own would read every
+	// address once per interface on Linux.
+	as, err := h.all()
 	if err != nil {
 		return nil, err
 	}
+	list, err := h.ifs()
+	if err != nil {
+		return nil, err
+	}
+	ips := ipsOf(as)
+	n := map[netip.Addr]int{}
+	for _, ip := range ips {
+		n[ip]++
+	}
+	for i := range list {
+		if list[i].Flags&net.FlagUp != 0 {
+			continue
+		}
+		down, err := h.addrs(&list[i])
+		if err != nil {
+			return nil, err
+		}
+		for _, ip := range ipsOf(down) {
+			n[ip]--
+		}
+	}
+	var out []netip.Addr
+	for _, ip := range ips {
+		if n[ip] > 0 {
+			out = append(out, ip)
+			n[ip] = 0 // once
+		}
+	}
+	return out, nil
+}
+
+// ipsOf returns the plain addresses of as.
+func ipsOf(as []net.Addr) []netip.Addr {
 	var out []netip.Addr
 	for _, a := range as {
 		if n, ok := a.(*net.IPNet); ok {
@@ -166,7 +247,7 @@ func hostAddrs(zone string) ([]netip.Addr, error) {
 			}
 		}
 	}
-	return out, nil
+	return out
 }
 
 func lookupAddrs(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -238,18 +319,23 @@ func (p *netPolicy) reach() string {
 
 // blockedError is a destination the policy does not allow.
 type blockedError struct {
-	name string     // the host name asked for, if any
-	ip   netip.Addr // else the address
+	name     string     // the host name asked for, if any
+	ip       netip.Addr // else the address
+	redirect bool       // a redirect's target, which the server chose: not named
 }
 
 func (e *blockedError) Error() string {
 	// A name's addresses are not shown: they would tell what internal
-	// names resolve to.
+	// names resolve to. Nor is an address's zone, which can be any text.
 	dest := e.name
 	if dest == "" {
-		dest = e.ip.String()
+		dest = e.ip.WithZone("").String()
 	}
-	return dest + " is not an allowed destination: wait_for port and url connect only to this host " +
+	msg := dest + " is not an allowed destination"
+	if e.redirect {
+		msg = "redirected to a destination that is not allowed"
+	}
+	return msg + ": wait_for port and url connect only to this host " +
 		"(loopback and its own addresses) and to what the operator allows with --wait-hosts"
 }
 
@@ -287,7 +373,11 @@ func (p *netPolicy) dial(ctx context.Context, network, addr string, timeout time
 			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
 		}
 	}
-	trusted := p.any || name != "" && slices.Contains(p.names, normName(name))
+	// A name is trusted only as a rule writes it, but for the case of ASCII
+	// letters: the name looked up is the name allowed. With a trailing dot
+	// it is another DNS name (looked up without the search domains), and a
+	// name with other than ASCII characters never matches.
+	trusted := p.any || name != "" && slices.Contains(p.names, lowerASCII(name))
 	var allowed []netip.Addr
 	for _, ip := range ips {
 		if trusted || p.allowedIP(ip) {

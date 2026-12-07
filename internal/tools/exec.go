@@ -198,15 +198,24 @@ func timeoutFor(sec int, def, max time.Duration) time.Duration {
 	return min(d, max)
 }
 
+// errTimedOut is in the error output returns for a command that ran out of
+// time.
+var errTimedOut = errors.New("timed out")
+
 // output runs a helper command and returns its output, or an error that
-// includes the output when the command fails.
+// includes the output when the command fails. A command that ctx stopped
+// fails too, even if it exited 0: its output may be cut short (a tmux
+// client exits 0 on SIGTERM and prints nothing).
 func output(ctx context.Context, o runOpts, name string, args ...string) (string, error) {
 	res, err := run(ctx, o, name, args...)
 	if err != nil {
 		return "", err
 	}
 	if res.TimedOut {
-		return "", fmt.Errorf("%s timed out after %s", name, o.Timeout)
+		return "", fmt.Errorf("%s %w after %s", name, errTimedOut, o.Timeout)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("%s was stopped: %w", name, err)
 	}
 	if res.ExitCode != 0 {
 		return "", fmt.Errorf("%s exited with status %d: %s", name, res.ExitCode, strings.TrimSpace(res.Output))

@@ -58,7 +58,7 @@ func Handler(s *mcp.Server, o HTTPOptions) (http.Handler, error) {
 		o.Logger = slog.New(slog.DiscardHandler)
 	}
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s },
-		&mcp.StreamableHTTPOptions{Stateless: true, Logger: o.Logger, PropagateRequestCancellation: true})
+		&mcp.StreamableHTTPOptions{Stateless: true, Logger: o.Logger})
 
 	mux := http.NewServeMux()
 	// The client address reaches the audit log through a header that only

@@ -1,9 +1,16 @@
 package tools
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -120,7 +127,7 @@ func TestPrivateState(t *testing.T) {
 			}
 		}
 		if cfg.ReadOnly {
-			contains(t, toolDescription(t, cs, "audit_log"), "do not open gomcp's data directory and audit database")
+			contains(t, toolDescription(t, cs, "audit_log"), "refuse paths in gomcp's data directory and audit database", "wait_for with job still tells")
 			continue
 		}
 		// --disable bash leaves the writers, which keep out of it too.
@@ -183,6 +190,271 @@ func TestPrivateStateHardLink(t *testing.T) {
 	fails(t, cs, "wait_for", map[string]any{"file": link, "pattern": "LEAK", "existing": true, "timeout": 5}, "private state")
 	fails(t, cs, "file_info", map[string]any{"path": link}, "private state")
 	fails(t, cs, "read_file", map[string]any{"path": link}, "private state")
+
+	// A walk finds a hard link to the database under its own name, but
+	// does not read it.
+	custom := filepath.Join(l.base, "sub", "custom")
+	if err := os.MkdirAll(filepath.Dir(custom), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(l.db+"-wal", custom); err != nil {
+		t.Fatal(err)
+	}
+	cs = connect(t, Config{DataDir: l.data, PrivatePaths: l.dbFiles(), ReadOnly: true})
+	got := ok(t, cs, "search_text", map[string]any{"path": l.base, "pattern": "LEAK-custom"})
+	contains(t, got, "0 matches")
+	fails(t, cs, "search_text", map[string]any{"path": custom, "pattern": "LEAK-custom"}, "private state")
+}
+
+// dirLink makes link lead to the directory target, in place of the link
+// that is there: a symlink or, on Windows, where that needs a privilege, a
+// junction.
+func dirLink(link, target string) error {
+	if runtime.GOOS == "windows" {
+		os.Remove(link) // the junction, not what it leads to
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+			return fmt.Errorf("mklink /J: %v: %s", err, out)
+		}
+		return nil
+	}
+	tmp := link + ".new"
+	os.Remove(tmp)
+	if err := os.Symlink(target, tmp); err != nil {
+		return err
+	}
+	return os.Rename(tmp, link)
+}
+
+// TestPrivateStateSwappedLink: a link along the path that someone points
+// into gomcp's state right after the check let the path through, before
+// the tool opens it, gets the tools no further: they check what they open.
+func TestPrivateStateSwappedLink(t *testing.T) {
+	l := newStateLayout(t)
+	// x leads to a directory like the data directory while it is checked.
+	benign := filepath.Join(l.base, "benign")
+	if err := os.MkdirAll(filepath.Join(benign, "jobs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(benign, "jobs", "1.log"), []byte("LEAK-free\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	x := filepath.Join(t.TempDir(), "x")
+	if err := dirLink(x, benign); err != nil {
+		t.Skip(err)
+	}
+	// The check of a path under x that is number swapAt is followed by
+	// pointing x at the data directory.
+	var n, swapAt atomic.Int32
+	old := checked
+	checked = func(path string) {
+		if strings.HasPrefix(path, x) && n.Add(1) == swapAt.Load() {
+			if err := dirLink(x, l.data); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	t.Cleanup(func() { checked = old })
+
+	cs := connect(t, Config{DataDir: l.data, PrivatePaths: l.dbFiles(), Disabled: []string{"bash"}})
+	jobs := filepath.Join(x, "jobs")
+	log := filepath.Join(jobs, "1.log")
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+		at   int32 // the checks before the open
+	}{
+		{"read_file", map[string]any{"path": log}, 1},
+		{"file_info", map[string]any{"path": log}, 1},
+		{"file_info", map[string]any{"path": jobs}, 1},
+		{"list_directory", map[string]any{"path": jobs}, 1},
+		{"find_files", map[string]any{"path": jobs}, 1},
+		{"search_text", map[string]any{"path": jobs, "pattern": "LEAK"}, 1},
+		{"search_text", map[string]any{"path": log, "pattern": "LEAK"}, 1},
+		{"wait_for", map[string]any{"file": log, "pattern": "LEAK", "existing": true, "timeout": 5}, 2},
+		{"edit_file", map[string]any{"path": log, "old_text": "LEAK", "new_text": "x", "dry_run": true}, 1},
+		{"write_file", map[string]any{"path": log, "content": "x"}, 1},
+		{"write_file", map[string]any{"path": log, "content": "x", "append": true}, 1},
+		{"write_file", map[string]any{"path": filepath.Join(jobs, "3.json"), "content": "{}"}, 1},
+		{"write_file", map[string]any{"path": filepath.Join(jobs, "4.json"), "content": "{}", "append": true}, 1},
+		{"write_file", map[string]any{"path": filepath.Join(jobs, "5", "new.txt"), "content": "x"}, 1},
+	} {
+		if err := dirLink(x, benign); err != nil {
+			t.Fatal(err)
+		}
+		n.Store(0)
+		swapAt.Store(c.at)
+		fails(t, cs, c.tool, c.args, "private state")
+	}
+	if got := readString(t, filepath.Join(l.jobs, "1.log")); got != "[sudo] password for admin: LEAK-typed\n" {
+		t.Errorf("the job log was changed: %q", got)
+	}
+	for _, made := range []string{"3.json", "4.json", "5"} {
+		if _, err := os.Lstat(filepath.Join(l.jobs, made)); err == nil {
+			t.Errorf("%s was made in the jobs directory", made)
+		}
+	}
+}
+
+// TestWalkSwappedDirectory: a directory that is replaced by a link after
+// the walk listed it is not followed, into gomcp's state or elsewhere.
+func TestWalkSwappedDirectory(t *testing.T) {
+	l := newStateLayout(t)
+	root := filepath.Join(l.base, "tree")
+	d := filepath.Join(root, "d")
+	if err := os.MkdirAll(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d, "own.txt"), []byte("own\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := newRegistry(nil, Config{DataDir: l.data, ReadOnly: true})
+	var seen []string
+	denied, err := walk(context.Background(), root, 0, r.private(), nil, func(path string, e fs.DirEntry, _ int) error {
+		seen = append(seen, path)
+		if path == d {
+			if err := os.Rename(d, d+".old"); err != nil {
+				return err
+			}
+			if err := dirLink(d, l.jobs); err != nil {
+				t.Skip(err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range seen {
+		if strings.Contains(p, "1.log") || strings.Contains(p, "1.json") {
+			t.Fatalf("the walk followed the link into the jobs directory: %q", seen)
+		}
+	}
+	if denied != 1 {
+		t.Errorf("denied = %d, want 1 (the link it did not follow): %q", denied, seen)
+	}
+}
+
+// TestWalkOpensFilesFromItsDirectory: a walk with private state opens a
+// file it found from the directory it read, so a directory that is
+// replaced by a link after that does not lead the file's open elsewhere.
+func TestWalkOpensFilesFromItsDirectory(t *testing.T) {
+	l := newStateLayout(t)
+	root := filepath.Join(l.base, "tree")
+	d, other := filepath.Join(root, "d"), filepath.Join(l.base, "other")
+	for path, body := range map[string]string{
+		filepath.Join(d, "a.txt"): "own", filepath.Join(d, "b.txt"): "own",
+		filepath.Join(other, "a.txt"): "ELSEWHERE", filepath.Join(other, "b.txt"): "ELSEWHERE",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := newRegistry(nil, Config{DataDir: l.data, ReadOnly: true})
+	var read []string
+	var swapped atomic.Int32
+	_, err := walk(context.Background(), root, 0, r.private(), nil, func(path string, e fs.DirEntry, _ int) error {
+		if !e.Type().IsRegular() {
+			return nil
+		}
+		if path == filepath.Join(d, "a.txt") {
+			swapped.Add(1)
+			// The walk has read d: d is now a link to other.
+			if err := os.Rename(d, d+".old"); err != nil {
+				t.Skipf("an open directory cannot be renamed here: %v", err)
+			}
+			if err := dirLink(d, other); err != nil {
+				t.Skip(err)
+			}
+		}
+		f, _, err := openEntry(path, e)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		b, err := io.ReadAll(f)
+		read = append(read, path+": "+string(b))
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(read) != 2 || strings.Contains(strings.Join(read, " "), "ELSEWHERE") {
+		t.Errorf("read %q, want both files of d as the walk found them", read)
+	}
+	if n := swapped.Load(); n != 1 {
+		t.Errorf("d was swapped %d times, want 1", n)
+	}
+}
+
+// renamedEntry is a directory entry under another name.
+type renamedEntry struct {
+	fs.DirEntry
+	name string
+}
+
+func (e renamedEntry) Name() string { return e.name }
+
+// TestSkipByIdentity: a walk or a listing leaves out the data directory
+// and its jobs directory whatever name it finds them by: a bind mount
+// (see TestPrivateStateBindMount, which needs root) shows them by another.
+func TestSkipByIdentity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no bind mounts on Windows: skip compares entries of the same name only")
+	}
+	l := newStateLayout(t)
+	p := newRegistry(nil, Config{DataDir: l.data, ReadOnly: true}).private()
+	entry := func(dir string) fs.DirEntry {
+		st, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return renamedEntry{fs.FileInfoToDirEntry(st), "elsewhere"}
+	}
+	for _, dir := range []string{l.data, l.jobs} {
+		if !p.skip(dir, entry(dir)) {
+			t.Errorf("skip(%s as elsewhere) = false, want true", dir)
+		}
+	}
+	if own := filepath.Dir(l.db); p.skip(own, entry(own)) {
+		t.Errorf("skip(%s as elsewhere) = true: not gomcp's state", own)
+	}
+}
+
+// TestOpenedPath: on Linux, macOS and Windows the system gives the path of
+// an open file, which checkOpen checks.
+func TestOpenedPath(t *testing.T) {
+	switch runtime.GOOS {
+	case "linux", "darwin", "windows":
+	default:
+		t.Skip("no path for an open file here")
+	}
+	if _, err := os.Stat("/proc/self/fd"); runtime.GOOS == "linux" && err != nil {
+		t.Skip("no /proc")
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "f.txt")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{file, dir} {
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := openedPath(f)
+		f.Close()
+		if !ok || !filepath.IsAbs(got) {
+			t.Fatalf("openedPath(%s) = %q, %v", path, got, ok)
+		}
+		a, err := os.Stat(got)
+		b, _ := os.Stat(path)
+		if err != nil || !os.SameFile(a, b) {
+			t.Errorf("openedPath(%s) = %q: not the same file (%v)", path, got, err)
+		}
+	}
 }
 
 func TestNumbered(t *testing.T) {

@@ -1,11 +1,13 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -44,16 +46,73 @@ func pseudoPath(path string) bool {
 
 // isPseudo reports whether the open file f is on a pseudo file system.
 func isPseudo(f *os.File) bool {
+	var s syscall.Statfs_t
+	return statfs("", f, &s) == nil && pseudoMagic[uint32(s.Type)]
+}
+
+// isFuse reports whether the open file f, or path if f is nil, is on a
+// FUSE file system.
+func isFuse(path string, f *os.File) bool {
+	var s syscall.Statfs_t
+	return statfs(path, f, &s) == nil && uint32(s.Type) == 0x65735546
+}
+
+// statfs is statfs(2) of the open file f, or of path if f is nil.
+func statfs(path string, f *os.File, s *syscall.Statfs_t) error {
+	if f == nil {
+		return syscall.Statfs(path, s)
+	}
 	c, err := f.SyscallConn()
 	if err != nil {
-		return false
+		return err
 	}
-	var s syscall.Statfs_t
 	err = errors.ErrUnsupported
-	if cerr := c.Control(func(fd uintptr) { err = syscall.Fstatfs(int(fd), &s) }); cerr != nil {
-		return false
+	if cerr := c.Control(func(fd uintptr) { err = syscall.Fstatfs(int(fd), s) }); cerr != nil {
+		return cerr
 	}
-	return err == nil && pseudoMagic[uint32(s.Type)]
+	return err
+}
+
+// mayTrunc reports whether truncWrite may write the file path leads to
+// with O_TRUNC: whether it is on FUSE (openTrunc checks the file again).
+func mayTrunc(path string, _ privateState) bool {
+	return onFuse(path, nil)
+}
+
+// openTrunc opens the file was that path leads to with O_WRONLY|O_TRUNC,
+// for truncWrite, if it is on FUSE, after giving it a requested mode
+// (truncMode). O_TRUNC acts as the file opens, so the file is checked
+// first through an O_PATH descriptor, which does not open it, and then
+// that descriptor is opened (/proc/self/fd/N), as openPseudo does: path
+// itself could lead elsewhere by then.
+func openTrunc(ctx context.Context, path string, was fs.FileInfo, opts writeOpts) (*os.File, error) {
+	o, err := os.OpenFile(path, oPath, 0)
+	if err != nil {
+		return nil, pathErr(err)
+	}
+	defer o.Close()
+	if !onFuse(path, o) {
+		return nil, errNoTrunc
+	}
+	st, err := o.Stat()
+	switch {
+	case err != nil:
+		return nil, pathErr(err)
+	case !os.SameFile(was, st):
+		return nil, movedErr(path)
+	}
+	if err := opts.private.checkOpen(o); err != nil {
+		return nil, err
+	}
+	name := "/proc/self/fd/" + strconv.Itoa(int(o.Fd()))
+	if err := truncMode(path, name, st, opts); err != nil {
+		return nil, err
+	}
+	f, _, err := openRegularCtx(ctx, name, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("write %s: %w", path, err)
+	}
+	return f, nil
 }
 
 // mayFollow refuses to follow the symlink p (st) where the kernel's

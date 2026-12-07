@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,7 +26,7 @@ func TestTimeoutFor(t *testing.T) {
 		{30, time.Minute, time.Hour, 30 * time.Second, "asked for"},
 		{7200, time.Minute, time.Hour, time.Hour, "capped"},
 		{0, time.Minute, 10 * time.Second, 10 * time.Second, "default capped by max"},
-		{10_000_000_000, time.Minute, time.Hour, time.Hour, "huge: no overflow"},
+		{min(10_000_000_000, math.MaxInt), time.Minute, time.Hour, time.Hour, "huge: no overflow"},
 		{int(^uint(0) >> 1), time.Minute, time.Hour, time.Hour, "max int"},
 	} {
 		if got := timeoutFor(c.sec, c.def, c.max); got != c.want {
@@ -44,7 +45,7 @@ func TestWaitForTimeouts(t *testing.T) {
 	// The 60s default is capped by WaitMaxTimeout; a huge timeout does not wrap.
 	start := time.Now()
 	fails(t, cs, "wait_for", map[string]any{"port": ln.Addr().String(), "closed": true}, "timed out after 1s")
-	fails(t, cs, "wait_for", map[string]any{"port": ln.Addr().String(), "closed": true, "timeout": 10_000_000_000}, "timed out after 1s")
+	fails(t, cs, "wait_for", map[string]any{"port": ln.Addr().String(), "closed": true, "timeout": min(10_000_000_000, math.MaxInt)}, "timed out after 1s")
 	if d := time.Since(start); d > 10*time.Second {
 		t.Errorf("two capped waits took %s", d)
 	}

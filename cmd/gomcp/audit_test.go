@@ -20,17 +20,43 @@ import (
 func TestAuditMigrateCommand(t *testing.T) {
 	dir := privateDir(t)
 	t.Setenv("GOMCP_DATA_DIR", dir)
-	t.Setenv("GOMCP_AUDIT_MIGRATE", "false") // the migrate command migrates anyway
+	t.Setenv("GOMCP_AUDIT_MIGRATE", "false")
 
 	// Without migrations a new database is refused.
 	os.WriteFile(filepath.Join(dir, "audit.db"), nil, 0o600)
 	if code, _, errOut := runArgs("audit"); code != 1 || !strings.Contains(errOut, "gomcp audit migrate") {
 		t.Errorf("audit on a database that is not set up: %d %q", code, errOut)
 	}
-	if code, out, errOut := runArgs("audit", "migrate"); code != 0 || !strings.Contains(out, "applied 2 migration(s); the audit schema is at version 2") {
+	// The migrate command always migrates: told not to, it stops.
+	for _, c := range []struct {
+		env  string
+		args []string
+		says string
+	}{
+		{"false", []string{"audit", "migrate"}, "GOMCP_AUDIT_MIGRATE=false says"},
+		{" Off", []string{"audit", "migrate"}, "GOMCP_AUDIT_MIGRATE=Off says"},
+		{"false", []string{"audit", "migrate", "--audit-migrate=false"}, "--audit-migrate=false says"},
+	} {
+		t.Setenv("GOMCP_AUDIT_MIGRATE", c.env)
+		code, out, errOut := runArgs(c.args...)
+		if code != 1 || out != "" || !strings.Contains(errOut, "always migrates, and "+c.says) || !strings.Contains(errOut, "gomcp audit --audit-migrate=false") {
+			t.Errorf("%v: %d %q %q", c.args, code, out, errOut)
+		}
+	}
+	if code, _, _ := runArgs("audit"); code != 1 {
+		t.Errorf("audit after audit migrate was told not to migrate: exit %d, want 1", code)
+	}
+	// Its help says so too, not that false only checks the schema.
+	if _, _, errOut := runArgs("audit", "migrate", "-h"); strings.Contains(errOut, "false only checks") || !strings.Contains(errOut, "must stay true") {
+		t.Errorf("audit migrate -h: %q", errOut)
+	}
+	if _, _, errOut := runArgs("audit", "-h"); !strings.Contains(errOut, "false only checks") {
+		t.Errorf("audit -h: %q", errOut)
+	}
+	if code, out, errOut := runArgs("audit", "migrate", "--audit-migrate=true"); code != 0 || !strings.Contains(out, "applied 2 migration(s); the audit schema is at version 2") {
 		t.Errorf("audit migrate: %d %q %q", code, out, errOut)
 	}
-	if code, out, errOut := runArgs("audit", "migrate"); code != 0 || !strings.Contains(out, "up to date (version 2)") {
+	if code, out, errOut := runArgs("audit", "migrate", "--audit-migrate"); code != 0 || !strings.Contains(out, "up to date (version 2)") {
 		t.Errorf("audit migrate again: %d %q %q", code, out, errOut)
 	}
 	if code, out, errOut := runArgs("audit"); code != 0 || !strings.Contains(out, "no tool calls") {
@@ -69,11 +95,24 @@ func TestAuditFlags(t *testing.T) {
 	if cfg := o.toolsConfig(nil); !cfg.AuditRequired || !cfg.AuditAllHosts || !cfg.AuditLogDetails || o.auditMigrate {
 		t.Errorf("from the environment: required %v, all hosts %v, details %v, migrate %v", cfg.AuditRequired, cfg.AuditAllHosts, cfg.AuditLogDetails, o.auditMigrate)
 	}
-	// An empty or unknown value keeps a default of true.
-	for v, want := range map[string]bool{"": true, " ": true, "ture": true, "0": false, "off": false, "No": false, "on": true} {
+	// An empty value keeps a default of true; one that is neither true nor
+	// false is an error, unless the flag is given.
+	for v, want := range map[string]bool{"": true, " ": true, "0": false, "off": false, "No": false, "on": true} {
 		t.Setenv("GOMCP_AUDIT_MIGRATE", v)
-		if o := parse(); o.auditMigrate != want {
-			t.Errorf("GOMCP_AUDIT_MIGRATE=%q: migrate %v, want %v", v, o.auditMigrate, want)
+		var o options
+		fs := flagSet("serve", &o, &bytes.Buffer{})
+		if err := fs.Parse(nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := o.checkEnv(fs); err != nil || o.auditMigrate != want {
+			t.Errorf("GOMCP_AUDIT_MIGRATE=%q: migrate %v (%v), want %v", v, o.auditMigrate, err, want)
+		}
+	}
+	t.Setenv("GOMCP_DATA_DIR", privateDir(t))
+	t.Setenv("GOMCP_AUDIT_MIGRATE", "ture")
+	for _, args := range [][]string{{"audit"}, {"audit", "migrate"}, {"tools"}} {
+		if code, _, errOut := runArgs(args...); code != 1 || !strings.Contains(errOut, `GOMCP_AUDIT_MIGRATE="ture"`) {
+			t.Errorf("%v with GOMCP_AUDIT_MIGRATE=ture: %d %q", args, code, errOut)
 		}
 	}
 	t.Setenv("GOMCP_AUDIT_MIGRATE", "false")
@@ -81,7 +120,6 @@ func TestAuditFlags(t *testing.T) {
 		t.Errorf("flags beat the environment: migrate %v, required %v", o.auditMigrate, o.auditRequired)
 	}
 
-	t.Setenv("GOMCP_DATA_DIR", privateDir(t))
 	if code, _, errOut := runArgs("serve", "--audit-db", "off", "--audit-required"); code != 1 || !strings.Contains(errOut, "--audit-required needs the audit log") {
 		t.Errorf("--audit-required without an audit log: %d %q", code, errOut)
 	}

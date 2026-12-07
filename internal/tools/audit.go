@@ -117,9 +117,10 @@ func (r *registry) addAudit() {
 		desc += " It shows the arguments and output of every client's calls."
 	} else {
 		desc += " This server does not run bash, so audit_log withholds the output and errors of every call " +
-			"and the arguments of " + strings.Join(Mutating, ", ") + " (commands, typed text, file contents), " +
-			"and contains is not available. For the same reason the file tools and wait_for do not open " +
-			"gomcp's data directory and audit database here, which hold them and the output of background jobs."
+			"and the arguments of " + strings.Join(withheldArgs, ", ") + " (commands, typed text, file contents, " +
+			"URLs and searches), and contains is not available. For the same reason the file tools and wait_for " +
+			"refuse paths in gomcp's data directory and audit database here, which hold them and the output of " +
+			"background jobs; wait_for with job still tells whether a job recorded there has ended, and how."
 	}
 	if r.cfg.AuditAllHosts {
 		desc += " host shows the calls of another host sharing the audit database."
@@ -168,9 +169,15 @@ func (r *registry) sharedAudit() bool {
 	return !ok || s.Shared()
 }
 
+// withheldArgs lists the tools whose arguments audit_log withholds without
+// auditDetails: those that change the host (commands, typed text, file
+// contents), wait_for (a url may carry a password or token) and audit_log
+// (the text other clients searched for).
+var withheldArgs = append(slices.Clone(Mutating), "wait_for", "audit_log")
+
 // withhold blanks what audit_log does not show without auditDetails.
 func withhold(c CallRecord) CallRecord {
-	if c.Args != "" && slices.Contains(Mutating, c.Tool) {
+	if c.Args != "" && slices.Contains(withheldArgs, c.Tool) {
 		c.Args = withheld
 	}
 	if c.Error != "" {
@@ -513,7 +520,7 @@ func (a *auditCall) finish(elapsed time.Duration, out string, callErr error) {
 		return audit.Record(ctx, c)
 	})
 	if err != nil {
-		a.r.cfg.Logger.Warn("audit: recording the call failed", "tool", c.Tool, "args", clip(c.Args, 512),
+		a.r.cfg.Logger.Error("audit: recording the call failed", "tool", c.Tool, "args", clip(c.Args, 512),
 			"ok", c.OK, "client", c.Client, "remote", c.Remote, "record", a.id, "error", err)
 	}
 }

@@ -63,7 +63,8 @@ type Config struct {
 	// is no default, since a shared one such as /tmp/gomcp could be created
 	// first by another user. Keep it private to the user (see
 	// internal/privfs). On a server without bash the file tools and
-	// wait_for keep out of it (see PrivatePaths).
+	// wait_for refuse paths in it (see PrivatePaths), but wait_for job
+	// still reads the job records there.
 	DataDir string
 	// PrivatePaths are files or directories of gomcp's own state outside
 	// DataDir, such as a SQLite audit database kept elsewhere with its
@@ -85,7 +86,8 @@ type Config struct {
 	// nothing and leaves audit_log out.
 	Audit Audit
 	// AuditRequired refuses a call whose start cannot be recorded in the
-	// audit log, instead of running it unrecorded.
+	// audit log, instead of running it unrecorded: every call but
+	// audit_log, which only reads the log and is recorded when it ends.
 	AuditRequired bool
 	// AuditAllHosts lets audit_log show the calls of other hosts sharing
 	// the audit database; by default it shows only this host's.
@@ -266,11 +268,26 @@ func (r *registry) enabled(name string, mutating bool) bool {
 	return !slices.Contains(r.cfg.Disabled, name)
 }
 
+// bashHinted is a refusal that the bash tool is not subject to: add ends
+// its message with hint (such as "use the bash tool") on a server where
+// the bash tool is enabled, and only there.
+type bashHinted struct {
+	err  error
+	hint string
+}
+
+func bashHint(err error, hint string) error { return &bashHinted{err, hint} }
+
+func (e *bashHinted) Error() string { return e.err.Error() }
+func (e *bashHinted) Unwrap() error { return e.err }
+
 // add registers one tool whose handler returns text. A returned error
-// becomes a tool error result (isError) carrying the message. Every call
-// is logged and, with an Audit store, recorded.
+// becomes a tool error result (isError) carrying the message (with its
+// bashHint where bash is enabled). Every call is logged and, with an Audit
+// store, recorded.
 func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Context, In) (string, error)) {
 	on := r.enabled(t.Name, mutating)
+	bash := r.enabled("bash", true)
 	r.infos = append(r.infos, Info{Name: t.Name, Title: t.Title, Mutating: mutating, Enabled: on})
 	if r.server == nil || !on {
 		return
@@ -302,19 +319,33 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 		if err == nil && rec != nil {
 			err = rec.err
 		}
-		var out string
+		if err == nil {
+			// Cancelled while its start was being recorded: too late to
+			// start it now.
+			if why := r.cancelled(ctx); why != nil {
+				err = fmt.Errorf("not run: %w", why)
+			}
+		}
+		var (
+			out     string
+			elapsed time.Duration // the time the tool ran: 0 if it did not run
+		)
 		if err == nil { // else refused, not run
+			ran := time.Now()
 			out, err = fn(ctx, in)
+			elapsed = time.Since(ran)
+			if h := (*bashHinted)(nil); bash && errors.As(err, &h) {
+				err = fmt.Errorf("%w; %s", err, h.hint)
+			}
 			if err != nil && stoppedByShutdown(ctx) {
 				// The tool may have failed because of the shutdown or on its
 				// own; say only that it happened during it.
 				err = fmt.Errorf("while gomcp was shutting down: %w", err)
-			} else if err != nil && errors.Is(context.Cause(ctx), errClientGone) {
+			} else if err != nil && ctx.Err() != nil && clientGone(ctx) {
 				// Stopped because its HTTP request ended (see linkRequest).
 				err = fmt.Errorf("%w: %w", errClientGone, err)
 			}
 		}
-		elapsed := time.Since(start)
 		// A failed call may return the output it had so far (bash when it
 		// is stopped): it is recorded as output, under --audit-output.
 		out = clip(out, max)
@@ -331,6 +362,32 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 		}
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: out}}}, nil, nil
 	})
+}
+
+// clientGone reports whether the HTTP request a call came in on has ended
+// (see linkRequest): the client aborted it or went away. It asks the
+// request itself, as the call's context may have ended with another cause
+// first.
+func clientGone(ctx context.Context) bool {
+	req, ok := ctx.Value(requestKey{}).(context.Context)
+	return ok && req.Err() != nil
+}
+
+// cancelled tells why a call must not start any more, or returns nil:
+// gomcp is shutting down, the client went away, or the call's context
+// ended otherwise. The shutdown and the end of the request reach the
+// call's context from goroutines of their own, a moment later, so they
+// are asked first.
+func (r *registry) cancelled(ctx context.Context) error {
+	switch {
+	case r.cfg.Calls != nil && r.cfg.Calls.ctx.Err() != nil:
+		return errShutdown
+	case clientGone(ctx):
+		return errClientGone
+	case ctx.Err() != nil:
+		return context.Cause(ctx)
+	}
+	return nil
 }
 
 // RemoteHeader carries the HTTP client's address from the transport to the
@@ -383,7 +440,7 @@ func (r *registry) record(req *mcp.CallToolRequest, tool, args string, start tim
 	a.hung = hung
 	if err != nil {
 		a.id = 0
-		r.cfg.Logger.Warn("audit: recording the start of the call failed", "tool", tool, "args", clip(args, 512),
+		r.cfg.Logger.Error("audit: recording the start of the call failed", "tool", tool, "args", clip(args, 512),
 			"client", c.Client, "remote", c.Remote, "error", err)
 		if r.cfg.AuditRequired {
 			a.err = fmt.Errorf("not run: this server records every call in its audit log before running it, and recording this one failed: %w", err)
