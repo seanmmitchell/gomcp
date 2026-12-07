@@ -874,11 +874,6 @@ func (m *jobManager) settleLog(ctx context.Context, j jobMeta) {
 	const quiet = 300 * time.Millisecond
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) && ctx.Err() == nil {
-		if j.EndMark != "" {
-			if tail, _, _, err := readFrom(m.path(j.ID, ".log"), 0, 64<<10); err == nil && bytes.Contains(tail, []byte(j.EndMark)) {
-				return
-			}
-		}
 		settled := true
 		for _, ext := range []string{".exit", ".log"} {
 			if st, err := os.Stat(m.path(j.ID, ext)); err == nil && time.Since(st.ModTime()) < quiet {
@@ -887,6 +882,11 @@ func (m *jobManager) settleLog(ctx context.Context, j jobMeta) {
 		}
 		if settled {
 			return
+		}
+		if j.EndMark != "" {
+			if tail, _, _, err := readFrom(m.path(j.ID, ".log"), 0, 64<<10); err == nil && bytes.Contains(tail, []byte(j.EndMark)) {
+				return
+			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
