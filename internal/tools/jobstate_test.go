@@ -620,6 +620,22 @@ func TestTmuxSameNameOtherGomcp(t *testing.T) {
 		}
 	}
 	checkListing()
+	// The replacement job can also receive the same OS PID. Its owner
+	// mark still distinguishes it from the old job on this socket.
+	if _, err := tm("set-option", "-t", tmuxPane(old.Session), tmuxOwner, "another-gomcp"); err != nil {
+		t.Fatal(err)
+	}
+	old.PID = theirs
+	if err := m.save(old); err != nil {
+		t.Fatal(err)
+	}
+	if st := m.state(ctx, old); st.Running || st.Unknown {
+		t.Fatalf("reused pane and PID with a different owner: %+v", st)
+	}
+	if err := m.input(ctx, old, "hello", true, nil); err == nil {
+		t.Fatal("input reached another owner's pane after PID reuse")
+	}
+	checkListing()
 	if err := os.WriteFile(m.path(old.ID, ".exit"), []byte("0"), 0600); err != nil {
 		t.Fatal(err)
 	}

@@ -679,19 +679,24 @@ type paneInfo struct {
 func (m *jobManager) pane(ctx context.Context, j jobMeta) (paneInfo, error) {
 	// Space-separated, as in startTmux: no field holds a space (a session
 	// name that did would not be the job's anyway). The signal has a
-	// prefix, as tmux leaves it (and formats it does not know) empty.
-	out, err := m.tmuxCmd(ctx, j, "display-message", "-p", "-t", j.paneTarget(), "#{session_name} #{pane_dead} #{pane_pid} g#{pane_dead_signal}")
+	// prefix, as does the owner mark, since tmux leaves unset fields empty.
+	format := "#{session_name} #{pane_dead} #{pane_pid} g#{pane_dead_signal} m#{" + tmuxOwner + "}"
+	out, err := m.tmuxCmd(ctx, j, "display-message", "-p", "-t", j.paneTarget(), format)
 	if err != nil {
 		return paneInfo{}, err
 	}
 	f := strings.Fields(out)
-	if len(f) != 4 || f[0] != j.Session {
+	if len(f) != 5 || f[0] != j.Session {
 		return paneInfo{}, nil
 	}
 	p := paneInfo{dead: f[1] == "1", signal: strings.TrimPrefix(f[3], "g")}
 	p.pid, _ = strconv.Atoi(f[2])
 	if j.Pane != "" {
-		if p.pid != j.PID {
+		// Session names, pane IDs and PIDs can all be reused. Jobs with a
+		// recorded socket were always marked. Older unmarked jobs can
+		// match by PID, but a different owner's mark overrides that match.
+		mark := strings.TrimPrefix(f[4], "m")
+		if p.pid != j.PID || (mark != "" || j.TmuxSocket != "") && mark != m.ownerMark(j.ID) {
 			return paneInfo{}, nil
 		}
 	} else {
