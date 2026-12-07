@@ -422,10 +422,12 @@ func TestSessionShellGuards(t *testing.T) {
 			}
 
 			// Globbing works, the positional parameters are empty, and line
-			// numbers are the command's own.
-			out, _, _ = fresh("touch a.txt b.txt; echo *.txt; echo \"args=$#\"\nnosuchcommand_x")
+			// numbers are the command's own (bash 4 and later: bash 3.2,
+			// macOS's bash and sh, numbers the lines of an eval from 1).
+			out, _, _ = fresh("touch a.txt b.txt; echo *.txt; echo \"args=$# bash=${BASH_VERSINFO-0}\"\nnosuchcommand_x")
 			contains(t, out, "a.txt b.txt", "args=0")
-			if !strings.Contains(out, "line 2") && !strings.Contains(out, ": 2:") { // bash, dash
+			old := regexp.MustCompile(`bash=[1-3]\b`).MatchString(out)
+			if !old && !strings.Contains(out, "line 2") && !strings.Contains(out, ": 2:") { // bash, dash
 				t.Errorf("the error is not on line 2:\n%s", out)
 			}
 

@@ -669,7 +669,7 @@ func (d envDelta) apply(changes envDelta) envDelta {
 // the session's own GOMCP_ variables) and bash's own, most of them readonly
 // or reset by bash, whose export in env.sh would fail or end the shell.
 var unsaved = []string{
-	"PWD", "SHLVL", "_", "IFS", "GOMCP_SESSION", "GOMCP_WORKSPACE",
+	"SHLVL", "_", "IFS", "GOMCP_SESSION", "GOMCP_WORKSPACE", "PWD",
 	"UID", "EUID", "PPID", "SHELLOPTS", "BASHOPTS", "BASHPID", "BASH_ARGC", "BASH_ARGV", "BASH_ARGV0",
 	"BASH_COMMAND", "BASH_EXECUTION_STRING", "BASH_LINENO", "BASH_REMATCH", "BASH_SOURCE", "BASH_SUBSHELL",
 	"BASH_TRAPSIG", "BASH_VERSINFO", "BASH_VERSION", "BASH_MONOSECONDS", "LINENO", "RANDOM", "SRANDOM",

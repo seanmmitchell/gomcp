@@ -63,8 +63,9 @@ import (
 // script ends by returning the command's status from a function, not with
 // exit, which would run ~/.bash_logout in a login shell.
 // It is one line, so bash numbers the lines of the command as it would
-// for `bash -c command`. $(pwd -W) gives the Windows path under MSYS (Git
-// Bash) and fails elsewhere.
+// for `bash -c command` (bash 4 and later; bash 3.2, macOS's /bin/bash,
+// numbers the lines of an eval from 1). $(pwd -W) gives the Windows path
+// under MSYS (Git Bash) and fails elsewhere.
 //
 // What is not saved: a call whose shell is killed (SIGKILL, every
 // timeout on Windows), replaced (exec) or ends through an EXIT trap of the
@@ -100,11 +101,11 @@ __gomcp_dump() ( set +euxvaC -f; unset IFS; __gomcp_ok=; __gomcp_s=; __gomcp_a='
 		done;
 	fi;
 	[ -n "$__gomcp_ok" ] && command printf '__GOMCP_END=\000' );
-__gomcp_pwd() { command pwd -W 2>/dev/null || command pwd; };
+__gomcp_cwd() { command pwd -W 2>/dev/null || command pwd; };
 __gomcp_save() { [ -z "$__gomcp_saved" ] || return 0; __gomcp_saved=1;
-	( set +euC; command umask 077; __gomcp_pwd >"$__gomcp_d/cwd"; __gomcp_dump >"$__gomcp_d/final"; : >"$__gomcp_d/done" ) || :; };
+	( set +euC; command umask 077; __gomcp_cwd >"$__gomcp_d/cwd"; __gomcp_dump >"$__gomcp_d/final"; : >"$__gomcp_d/done" ) || :; };
 __gomcp_ret() { return "$__gomcp_rc"; };
-{ __gomcp_pwd >"$__gomcp_d/cwd0"; __gomcp_dump >"$__gomcp_d/start"; } 2>/dev/null;
+{ __gomcp_cwd >"$__gomcp_d/cwd0"; __gomcp_dump >"$__gomcp_d/start"; } 2>/dev/null;
 trap '{ __gomcp_save; } 2>/dev/null' EXIT;
 trap '{ __gomcp_save; } 2>/dev/null; trap - TERM; command kill -TERM "$$"' TERM;
 set --; eval "$__gomcp_c"; { __gomcp_rc=$?; [ -z "$__gomcp_t" ] || trap - ERR DEBUG RETURN; __gomcp_save; __gomcp_ret; } 2>/dev/null
