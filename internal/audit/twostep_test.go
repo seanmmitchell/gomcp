@@ -140,15 +140,30 @@ func TestMigrateFromVersion1(t *testing.T) {
 	}
 }
 
-// A new database is not set up without migrations.
+// A new database is not set up without migrations, and is left as it was:
+// no goose_db_version, which a host role would then own.
 func TestNoMigrateNewDatabase(t *testing.T) {
-	st, err := Open(context.Background(), Options{Driver: "sqlite", DSN: filepath.Join(privateDir(t), "audit.db"), NoMigrate: true})
+	path := filepath.Join(privateDir(t), "audit.db")
+	st, err := Open(context.Background(), Options{Driver: "sqlite", DSN: path, NoMigrate: true})
 	if err == nil {
 		st.Close()
 		t.Fatal("a new database was used without migrating it")
 	}
-	if !strings.Contains(err.Error(), "gomcp audit migrate") {
+	if !strings.Contains(err.Error(), "gomcp audit migrate") || !strings.Contains(err.Error(), "version 0") {
 		t.Errorf("error = %v", err)
+	}
+	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, _ := db.DB()
+	defer sqlDB.Close()
+	var tables []string
+	if err := db.Raw(`SELECT name FROM sqlite_master WHERE type = 'table'`).Scan(&tables).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(tables) != 0 {
+		t.Errorf("checking the schema created tables %v", tables)
 	}
 }
 

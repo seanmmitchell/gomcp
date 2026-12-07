@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"math"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -72,8 +73,8 @@ func TestBashHugeTimeout(t *testing.T) {
 		t.Skip("needs bash")
 	}
 	cs := connect(t, Config{MaxTimeout: 2 * time.Second})
-	got := ok(t, cs, "bash", map[string]any{"command": "sleep 5", "timeout": 10_000_000_000})
-	contains(t, got, "[killed after 2s timeout]")
+	got := ok(t, cs, "bash", map[string]any{"command": "sleep 5", "timeout": min(10_000_000_000, math.MaxInt)})
+	contains(t, got, "[stopped after 2s timeout")
 }
 
 func TestPipeJobInputDoesNotBlock(t *testing.T) {

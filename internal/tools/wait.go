@@ -264,6 +264,7 @@ func waitURL(in waitIn, pol *netPolicy) (waitCheck, string, error) {
 	if in.Insecure {
 		t.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // asked for
 	}
+	redirected := false // by the request in progress (checks run one at a time)
 	client := &http.Client{
 		Transport: t,
 		Timeout:   10 * time.Second,
@@ -277,6 +278,7 @@ func waitURL(in waitIn, pol *netPolicy) (waitCheck, string, error) {
 			case req.URL.Scheme != "http" && req.URL.Scheme != "https":
 				return errRedirectScheme
 			}
+			redirected = true
 			return nil
 		},
 	}
@@ -292,9 +294,14 @@ func waitURL(in waitIn, pol *netPolicy) (waitCheck, string, error) {
 		if err != nil {
 			return false, "", err
 		}
+		redirected = false
 		res, err := client.Do(req)
 		if err != nil {
 			if b := asBlocked(err); b != nil {
+				if redirected {
+					// The server chose the destination: not named.
+					return false, "", &blockedError{redirect: true}
+				}
 				return false, "", b
 			}
 			if ctx.Err() != nil {
@@ -321,8 +328,10 @@ func waitURL(in waitIn, pol *netPolicy) (waitCheck, string, error) {
 	}, what, nil
 }
 
-// waitFile waits for in.File. It keeps out of private, checked again
-// before each look: a symlink along the path may change during the wait.
+// waitFile waits for in.File. It keeps out of private and, on Windows, off
+// network and device paths, checked again before each look: a symlink or
+// junction along the path may change during the wait. A file it reads is
+// checked once open too (see privateState.checkOpen).
 func waitFile(in waitIn, pattern *regexp.Regexp, private privateState) (waitCheck, string, error) {
 	path, err := filePath(in.File) // no network or device paths on Windows
 	if err != nil {
@@ -333,6 +342,9 @@ func waitFile(in waitIn, pattern *regexp.Regexp, private privateState) (waitChec
 	}
 	if pattern == nil {
 		return func(context.Context) (bool, string, error) {
+			if err := checkLocalPath(path); err != nil {
+				return false, "", err
+			}
 			if err := private.check(path); err != nil {
 				return false, "", err
 			}
@@ -352,7 +364,15 @@ func waitFile(in waitIn, pattern *regexp.Regexp, private privateState) (waitChec
 	if st, err := os.Stat(path); err == nil && !in.Existing {
 		t.offset = st.Size()
 		t.id = st
-		t.mark = t.markAt(t.offset)
+		f, st, err := t.open()
+		if err != nil {
+			return nil, "", err
+		}
+		if f != nil {
+			t.offset, t.id = st.Size(), st
+			t.mark = markAt(f, t.offset)
+			f.Close()
+		}
 	}
 	return t.check, fmt.Sprintf("a line matching %q in %s", in.Pattern, path), nil
 }
@@ -374,17 +394,38 @@ type fileTail struct {
 // oldest part is skipped.
 const tailRead = 8 << 20
 
-// markAt returns the (up to) 64 bytes before off.
-func (t *fileTail) markAt(off int64) []byte {
+// open opens the file for a look, once it is seen to be a regular file
+// (opening a named pipe blocks until a writer comes), and refuses it if it
+// is gomcp's private state. It returns no file and no error while there is
+// none to read; the stat is of the open file.
+func (t *fileTail) open() (*os.File, os.FileInfo, error) {
+	st, err := os.Stat(t.path)
+	if err != nil {
+		return nil, nil, nil
+	}
+	if !st.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s is now a %s, not a regular file", t.path, fileType(st.Mode()))
+	}
+	f, st, err := openRegular(t.path, os.O_RDONLY, 0)
+	switch {
+	case err != nil && st != nil:
+		return nil, nil, err // it is no longer a regular file
+	case err != nil:
+		return nil, nil, nil
+	}
+	if err := t.private.checkOpen(f); err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, st, nil
+}
+
+// markAt returns the (up to) 64 bytes of f before off.
+func markAt(f *os.File, off int64) []byte {
 	n := min(off, 64)
 	if n == 0 {
 		return nil
 	}
-	f, err := os.Open(t.path)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
 	b := make([]byte, n)
 	if k, err := f.ReadAt(b, off-n); err != nil || int64(k) != n {
 		return nil
@@ -398,16 +439,17 @@ func (t *fileTail) restart(st os.FileInfo) {
 }
 
 func (t *fileTail) check(context.Context) (bool, string, error) {
+	if err := checkLocalPath(t.path); err != nil {
+		return false, "", err
+	}
 	if err := t.private.check(t.path); err != nil {
 		return false, "", err
 	}
-	st, err := os.Stat(t.path)
-	if err != nil {
-		return false, "", nil
+	f, st, err := t.open()
+	if f == nil {
+		return false, "", err
 	}
-	if !st.Mode().IsRegular() {
-		return false, "", fmt.Errorf("%s is now a %s, not a regular file", t.path, fileType(st.Mode()))
-	}
+	defer f.Close()
 	switch {
 	case t.id != nil && !os.SameFile(t.id, st): // rotated: a new file
 		t.restart(st)
@@ -415,14 +457,14 @@ func (t *fileTail) check(context.Context) (bool, string, error) {
 	case st.Size() < t.offset: // truncated
 		t.restart(st)
 		return false, t.path + " was truncated", nil
-	case t.mark != nil && !bytes.Equal(t.markAt(t.offset), t.mark):
+	case t.mark != nil && !bytes.Equal(markAt(f, t.offset), t.mark):
 		// Truncated and written again past the old offset before this check.
 		t.restart(st)
 		return false, t.path + " was rewritten", nil
 	}
 	t.id = st
 
-	data, _, skipped, err := readFrom(t.path, t.offset, tailRead)
+	data, _, skipped, err := readOpen(f, t.offset, tailRead)
 	if err != nil {
 		return false, "", nil
 	}
@@ -436,7 +478,7 @@ func (t *fileTail) check(context.Context) (bool, string, error) {
 		i := bytes.IndexByte(data, '\n')
 		if i < 0 {
 			t.offset, t.partial = base+int64(len(data)), ""
-			t.mark = t.markAt(t.offset)
+			t.mark = markAt(f, t.offset)
 			return false, "", nil
 		}
 		data, base, t.midLine = data[i+1:], base+int64(i)+1, false
@@ -452,7 +494,7 @@ func (t *fileTail) check(context.Context) (bool, string, error) {
 		}
 	}
 	t.offset = base + int64(end) + 1
-	t.mark = t.markAt(t.offset)
+	t.mark = markAt(f, t.offset)
 
 	// An unterminated last line may still grow, so it is read again next
 	// time. It is matched once it has stayed the same for a whole interval

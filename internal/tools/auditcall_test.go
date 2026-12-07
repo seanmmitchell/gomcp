@@ -22,9 +22,10 @@ import (
 type startAudit struct {
 	mu        sync.Mutex
 	recs      []CallRecord
-	beginErr  error // Begin fails with it
-	beginHang bool  // Begin waits until its context ends
-	finishErr error // Finish fails with it
+	beginErr  error  // Begin fails with it
+	beginHang bool   // Begin waits until its context ends
+	beginHook func() // Begin runs it first
+	finishErr error  // Finish fails with it
 	begun     int
 	local     bool            // no other host records into it (SharedAudit)
 	deadlines []time.Duration // the time Record had left, call by call
@@ -50,6 +51,9 @@ func (m *startAudit) Record(ctx context.Context, c CallRecord) error {
 }
 
 func (m *startAudit) Begin(ctx context.Context, c CallRecord) (int64, error) {
+	if m.beginHook != nil {
+		m.beginHook()
+	}
 	m.mu.Lock()
 	m.begun++
 	if m.beginHang {
@@ -230,7 +234,8 @@ func TestAuditRecordsCallStart(t *testing.T) {
 
 // With AuditRequired a call whose start cannot be recorded is refused;
 // without, it runs and is recorded whole when it ends. A failure to
-// complete a record is logged with the tool and its arguments.
+// record is logged as an error, with the tool and its arguments, so a log
+// that shows only errors keeps it.
 func TestAuditRequired(t *testing.T) {
 	dir := t.TempDir()
 	write := func(cfg Config, name string) (string, bool) {
@@ -247,7 +252,7 @@ func TestAuditRequired(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "required")); err == nil {
 		t.Error("the refused call ran")
 	}
-	if !strings.Contains(logs.String(), "recording the start of the call failed") || !strings.Contains(logs.String(), "required") {
+	if !strings.Contains(logs.String(), `level=ERROR msg="audit: recording the start of the call failed"`) || !strings.Contains(logs.String(), "required") {
 		t.Errorf("log:\n%s", logs.String())
 	}
 
@@ -266,9 +271,81 @@ func TestAuditRequired(t *testing.T) {
 	logs.Reset()
 	write(Config{Audit: a, Logger: slog.New(slog.NewTextHandler(&logs, nil))}, "unfinished")
 	l := logs.String()
-	if !strings.Contains(l, "level=WARN msg=\"audit: recording the call failed\" tool=write_file") ||
+	if !strings.Contains(l, `level=ERROR msg="audit: recording the call failed" tool=write_file`) ||
 		!strings.Contains(l, "unfinished") || !strings.Contains(l, "connection reset") {
 		t.Errorf("log after a failure to complete the record:\n%s", l)
+	}
+}
+
+// The recorded duration is the time the tool ran, not the time the store
+// took to record its start; the call's time is when it came in.
+func TestAuditDurationLeavesOutTheStore(t *testing.T) {
+	const slow = 700 * time.Millisecond
+	a := &startAudit{beginHook: func() { time.Sleep(slow) }}
+	cs := connect(t, Config{Audit: a})
+	before := time.Now()
+	ok(t, cs, "list_directory", map[string]any{"path": t.TempDir()})
+	recs := a.all()
+	if len(recs) != 1 || recs[0].State != "" || recs[0].Duration >= slow || recs[0].Started.Before(before.Add(-time.Second)) || !recs[0].Started.Before(before.Add(slow)) {
+		t.Errorf("records %+v, want a call that started before its start was recorded and took less than %s (from %s)", recs, slow, before)
+	}
+}
+
+// A call cancelled while its start is being recorded (gomcp is shutting
+// down, or the client went away) does not run: write_file appends even
+// with its context cancelled. It is recorded as not run.
+func TestAuditCancelledWhileStarting(t *testing.T) {
+	calls := NewCalls()
+	recording, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	a := &startAudit{beginHook: func() {
+		once.Do(func() { close(recording) })
+		<-release
+	}}
+	cs := connect(t, Config{Audit: a, Calls: calls})
+	path := filepath.Join(t.TempDir(), "log.txt")
+	type result struct {
+		text  string
+		isErr bool
+		err   error
+	}
+	resc := make(chan result, 1)
+	go func() {
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "write_file",
+			Arguments: map[string]any{"path": path, "content": "late", "append": true}})
+		if err != nil {
+			resc <- result{err: err}
+			return
+		}
+		var b strings.Builder
+		for _, c := range res.Content {
+			if tc, ok := c.(*mcp.TextContent); ok {
+				b.WriteString(tc.Text)
+			}
+		}
+		resc <- result{text: b.String(), isErr: res.IsError}
+	}()
+	select {
+	case <-recording:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call's start was not recorded")
+	}
+	calls.Cancel()
+	close(release)
+	var r result
+	select {
+	case r = <-resc:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the client got no reply")
+	}
+	if r.err != nil || !r.isErr || !strings.Contains(r.text, "not run: gomcp is shutting down") {
+		t.Errorf("write_file cancelled while its start was recorded = %+v", r)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Error("write_file ran after shutdown began")
+	}
+	if recs := a.all(); len(recs) != 1 || recs[0].State != "" || recs[0].OK || recs[0].Duration != 0 || !strings.Contains(recs[0].Error, "not run") {
+		t.Errorf("records %+v, want one call recorded as not run", recs)
 	}
 }
 
@@ -359,9 +436,11 @@ func toolDescription(t *testing.T, cs *mcp.ClientSession, name string) string {
 }
 
 // A server without bash (--read-only) withholds the output and errors of
-// every call and the arguments of the mutating tools: a full-access client
-// on the same host records there too, and its calls hold what this
-// server's clients may not read. contains would tell them match by match.
+// every call and the arguments of the mutating tools, wait_for and
+// audit_log: a full-access client on the same host records there too, and
+// its calls hold what this server's clients may not read (a password in a
+// url, the text it searched the log for). contains would tell them match
+// by match.
 func TestAuditLogWithheld(t *testing.T) {
 	host, _ := os.Hostname()
 	ctx := context.Background()
@@ -370,12 +449,14 @@ func TestAuditLogWithheld(t *testing.T) {
 	a.Record(ctx, CallRecord{Started: now, Host: host, Tool: "bash", Args: `{"command":"sudo cat /root/key"}`, OK: true, Output: "root-only-output"})
 	a.Record(ctx, CallRecord{Started: now, Host: host, Tool: "job_input", Args: `{"id":"1","text":"hunter2"}`, Error: "job 1: typed-secret"})
 	a.Record(ctx, CallRecord{Started: now, Host: host, Tool: "read_file", Args: `{"path":"/etc/hosts"}`, OK: true, Output: "127.0.0.1 localhost"})
-	secrets := []string{"sudo cat", "root-only-output", "hunter2", "typed-secret", "127.0.0.1 localhost"}
+	a.Record(ctx, CallRecord{Started: now, Host: host, Tool: "wait_for", Args: `{"url":"http://elastic:S3cretPw@127.0.0.1:9200/"}`, OK: true})
+	a.Record(ctx, CallRecord{Started: now, Host: host, Tool: "audit_log", Args: `{"contains":"pa55word"}`, OK: true})
+	secrets := []string{"sudo cat", "root-only-output", "hunter2", "typed-secret", "127.0.0.1 localhost", "S3cretPw", "pa55word"}
 
 	for _, cfg := range []Config{{Audit: a, ReadOnly: true}, {Audit: a, Disabled: []string{"bash"}}} {
 		cs := connect(t, cfg)
 		views := []string{ok(t, cs, "audit_log", nil)}
-		for id := 1; id <= 3; id++ {
+		for id := 1; id <= 5; id++ {
 			views = append(views, ok(t, cs, "audit_log", map[string]any{"id": id}))
 		}
 		for _, v := range views {
@@ -385,17 +466,17 @@ func TestAuditLogWithheld(t *testing.T) {
 				}
 			}
 		}
-		contains(t, views[0], "bash", "job_input", `{"path":"/etc/hosts"}`, withheld)
+		contains(t, views[0], "bash", "job_input", "wait_for", `{"path":"/etc/hosts"}`, withheld)
 		contains(t, views[1], "arguments: "+withheld, "output:\n  "+withheld)
 		contains(t, views[2], "error:     "+withheld)
 		fails(t, cs, "audit_log", map[string]any{"contains": "hunter"}, "not available")
-		contains(t, toolDescription(t, cs, "audit_log"), "withholds")
+		contains(t, toolDescription(t, cs, "audit_log"), "withholds", "edit_file, wait_for, audit_log (")
 	}
 
 	// With bash, or when the operator allows it, audit_log shows it all.
 	for _, cfg := range []Config{{Audit: a}, {Audit: a, ReadOnly: true, AuditLogDetails: true}} {
 		cs := connect(t, cfg)
-		contains(t, ok(t, cs, "audit_log", nil), "sudo cat", "hunter2")
+		contains(t, ok(t, cs, "audit_log", nil), "sudo cat", "hunter2", "S3cretPw", "pa55word")
 		contains(t, ok(t, cs, "audit_log", map[string]any{"id": 1}), "root-only-output")
 		contains(t, ok(t, cs, "audit_log", map[string]any{"contains": "hunter"}), "job_input")
 		contains(t, toolDescription(t, cs, "audit_log"), "arguments and output of every client")

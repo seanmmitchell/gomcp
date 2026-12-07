@@ -72,7 +72,10 @@ func (r *registry) addFiles() {
 			"quota, size limit) leaves the old content, or says if it could not put it back; a failed append " +
 			"says how much of the text it added, which stays. A crash or kill during the write can leave a " +
 			"mix of old and new, and readers can see a partly written file. " +
-			"Files in /proc, /sys and similar are opened with O_TRUNC and written at once. A symlink is " +
+			"Files in /proc, /sys and similar are opened with O_TRUNC and written at once, and so is a file " +
+			"on a FUSE mount that refuses in-place writes (mountpoint-s3, rclone mount without a VFS cache), " +
+			"which a failed write there can leave short (on macOS and FreeBSD only while bash is enabled). " +
+			"A symlink is " +
 			"written through: its target changes, the link stays. Only regular files can be written. For a " +
 			"small change to an existing file use edit_file instead.",
 	}, true, r.writeFile)
@@ -119,6 +122,9 @@ func (r *registry) readFile(ctx context.Context, in readIn) (string, error) {
 		return "", err
 	}
 	defer f.Close()
+	if err := r.private().checkOpen(f); err != nil {
+		return "", err
+	}
 
 	br := bufio.NewReaderSize(ctxReader{ctx, f}, 64<<10)
 	if head, _ := br.Peek(8000); bytes.IndexByte(head, 0) >= 0 {
@@ -282,8 +288,9 @@ func (r *registry) writeFile(ctx context.Context, in writeIn) (string, error) {
 		}
 		perm = octalMode(m)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return "", pathErr(err)
+	private := r.private()
+	if err := private.mkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
 	}
 	target, err := r.writeTarget(path)
 	if err != nil {
@@ -294,11 +301,12 @@ func (r *registry) writeFile(ctx context.Context, in writeIn) (string, error) {
 		return "", err
 	}
 	defer unlock()
-	o := writeOpts{perm: perm, setMode: in.Mode != ""}
+	ctx = leaseCall(ctx)
+	o := writeOpts{perm: perm, setMode: in.Mode != "", private: private}
 	verb, note := "wrote", ""
 	if in.Append {
 		verb = "appended"
-		err = appendFile(path, []byte(in.Content), o)
+		err = appendFile(ctx, path, target, []byte(in.Content), o)
 	} else {
 		note, err = saveFile(ctx, path, target, []byte(in.Content), o)
 	}
@@ -337,9 +345,11 @@ func (r *registry) editFile(ctx context.Context, in editIn) (string, error) {
 		return "", err
 	}
 	defer unlock()
+	ctx = leaseCall(ctx) // one wait for a lease holder, for the read and the write
 	// Read by path, as the write opens it: the kernel follows a symlink
 	// there, or refuses to.
-	data, st, err := readRegular(path, 0, maxEditSize)
+	private := r.private()
+	data, st, err := readRegular(ctx, path, 0, maxEditSize, private)
 	if errors.Is(err, errTooLarge) {
 		size := humanSize(st.Size())
 		if st.Size() <= maxEditSize {
@@ -390,7 +400,7 @@ func (r *registry) editFile(ctx context.Context, in editIn) (string, error) {
 	verb, note := "replaced", ""
 	if in.DryRun {
 		verb = "dry run, nothing written: would replace"
-	} else if note, err = saveFile(ctx, path, target, []byte(edited), writeOpts{expect: st, orig: data}); err != nil {
+	} else if note, err = saveFile(ctx, path, target, []byte(edited), writeOpts{expect: st, orig: data, private: private}); err != nil {
 		return "", err
 	}
 	summary := fmt.Sprintf("%s 1 occurrence in %s (line %d)", verb, path, line)
@@ -425,12 +435,21 @@ func (r *registry) listDirectory(ctx context.Context, in listIn) (string, error)
 	if err := private.check(path); err != nil {
 		return "", err
 	}
-	entries, err := os.ReadDir(path)
+	d, err := os.Open(path)
 	if err != nil {
 		return "", pathErr(err)
 	}
+	defer d.Close()
+	if err := private.checkOpen(d); err != nil {
+		return "", err
+	}
+	entries, err := d.ReadDir(-1)
+	if err != nil {
+		return "", pathErr(err)
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 	entries = slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
-		return private.skip(filepath.Join(path, e.Name()), e.Name())
+		return private.skip(filepath.Join(path, e.Name()), e)
 	})
 	limit := in.Limit
 	if limit <= 0 {
@@ -485,6 +504,7 @@ func (r *registry) fileInfo(ctx context.Context, in infoIn) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	private := r.private()
 	st, err := os.Lstat(path)
 	if err != nil {
 		return "", pathErr(err)
@@ -495,7 +515,7 @@ func (r *registry) fileInfo(ctx context.Context, in infoIn) (string, error) {
 	// open file is shown: on Windows, Stat calls a named pipe a file, and
 	// elsewhere a pipe can take the place of a file after the Stat.
 	var f *os.File
-	var openErr error
+	var openErr, refused error
 	open := func() {
 		if !st.Mode().IsRegular() {
 			return
@@ -503,6 +523,12 @@ func (r *registry) fileInfo(ctx context.Context, in infoIn) (string, error) {
 		var ost fs.FileInfo
 		if f, ost, openErr = openRegular(path, os.O_RDONLY, 0); ost != nil {
 			st = ost
+		}
+		if f != nil {
+			if refused = private.checkOpen(f); refused != nil {
+				f.Close()
+				f = nil
+			}
 		}
 	}
 	field("path", path)
@@ -524,6 +550,9 @@ func (r *registry) fileInfo(ctx context.Context, in infoIn) (string, error) {
 			field("resolves", "broken link: "+err.Error())
 		}
 	}
+	if refused != nil {
+		return "", refused
+	}
 	if f != nil {
 		defer f.Close()
 	}
@@ -536,7 +565,15 @@ func (r *registry) fileInfo(ctx context.Context, in infoIn) (string, error) {
 
 	switch {
 	case st.IsDir():
-		if entries, err := os.ReadDir(path); err == nil {
+		d, err := os.Open(path)
+		if err != nil {
+			break
+		}
+		defer d.Close()
+		if err := private.checkOpen(d); err != nil {
+			return "", err
+		}
+		if entries, err := d.ReadDir(-1); err == nil {
 			field("entries", strconv.Itoa(len(entries)))
 		}
 	case openErr != nil:

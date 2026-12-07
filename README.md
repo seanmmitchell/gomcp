@@ -23,14 +23,14 @@ Issues and pull requests are welcome; see [Development](#development).
 | Tool | What it does | Changes the host |
 | --- | --- | --- |
 | `guest_health` | One-call health check: OS, kernel, uptime, load, memory, swap, disk, failed units, NTP sync, sudo access. Includes warnings | no |
-| `bash` | Run a command with `bash -lc`. Returns combined output and the exit code. On timeout (default 15 min, max 24 h) its process group gets SIGTERM, then SIGKILL 2 s later. Root processes get neither, except that `sudo` passes the SIGTERM on to its command, so wrap long root commands as `sudo timeout -k 5 <secs> cmd`. With `background: true` it starts a [background job](#background-jobs) instead | **yes** |
+| `bash` | Run a command with `bash -lc`. Returns combined output and the exit code. On timeout (default 15 min, max 24 h) its process group gets SIGTERM, then SIGKILL 2 s later. When gomcp does not itself run as root, root processes get neither, except that `sudo` passes the SIGTERM on to its command, so wrap long root commands as `sudo timeout -k 5 <secs> cmd`. With `background: true` it starts a [background job](#background-jobs) instead | **yes** |
 | `job_output` | New output of a background job since the last read, or from an offset. Can wait for a regex, or show the visible screen | no |
 | `job_input` | Type a line, or send keys such as `C-c`, `Up` or `Enter`, to a running job, then return what it printed | **yes** |
 | `job_kill` | Signal a job's process group (TERM by default) and optionally remove the job | **yes** |
 | `job_list` | Background jobs with state, exit code, age, time limit, command and (stateful mode) session | no |
 | `wait_for` | Wait, with a timeout, until a service is active, a port opens or closes, a URL returns 200 (or a given status or text), a line appears in a file or the journal, or a job ends | no |
 | `read_file` | Read a text file by line range. Refuses binary files | no |
-| `write_file` | Write or append to a file and create parent directories. Writes in place: the file keeps its owner, mode, ACLs and links, and programs that have it open see the new content (a narrower `mode` does not shut them out). A failed write (disk full, quota, size limit) leaves the old content, or says if it could not put it back; a failed append says how much of the text it added, which stays. A crash or kill during the write can leave a mix of old and new, and readers can see a partly written file. Files in `/proc`, `/sys` and similar kernel file systems are opened with `O_TRUNC` and written at once | **yes** |
+| `write_file` | Write or append to a file and create parent directories. Writes in place: the file keeps its owner, mode, ACLs and links, and programs that have it open see the new content (a narrower `mode` does not shut them out). A failed write (disk full, quota, size limit) leaves the old content, or says if it could not put it back; a failed append says how much of the text it added, which stays. A crash or kill during the write can leave a mix of old and new, and readers can see a partly written file. Files in `/proc`, `/sys` and similar kernel file systems are opened with `O_TRUNC` and written at once. So is a file on a FUSE mount that refuses in-place writes (mountpoint-s3, rclone mount without a VFS cache), so a failed write there can leave it short; on macOS and FreeBSD only while bash is enabled (without it such a write fails). A file that a lease holder (an NFS or SMB client) has open is written once it lets go, waited for up to 15 seconds past `fs.lease-break-time` in all, per call | **yes** |
 | `edit_file` | Replace exact text, unique unless `replace_all`. Handles CRLF files. Returns a unified diff of the change; `dry_run` shows the diff without writing. Writes in place like `write_file`, and fails instead of overwriting a change made since the read | **yes** |
 | `list_directory` | Entries with mode, size, mtime and symlink targets | no |
 | `file_info` | Type, size, mode, owner, mtime, link target, text/binary, line count | no |
@@ -56,6 +56,9 @@ Paths may use `~`. Relative paths resolve against the service user's home direct
 The tools run with that user's rights. For root-only files, the model uses `sudo` through `bash`.
 On Windows the file tools open only local paths: they refuse UNC shares (`\\server\share`), drive
 letters mapped to shares and device paths (`\\.\`, `\\?\`, named pipes), which `bash` can still reach.
+They also refuse a path through a symlink or junction that leads anywhere but a local drive or volume
+(any user can make a junction to the named pipes) or that they cannot read, and `wait_for` checks the
+path again before each look. A link that changes between that check and the open is not caught.
 
 ### Stateful mode: sessions
 
@@ -160,18 +163,29 @@ background job):
 
 On timeout it fails with the last thing it saw, for example `last seen: status 503 Service Unavailable`.
 A failed connection or request is reported by its kind (`connection refused`, `timed out`,
-`not a valid HTTP response`, ...), never with text the other side sent.
+`not a valid HTTP response`, ...), never with text the other side sent: a redirect to a
+destination that is not allowed does not name it.
 
-`port` and `url` connect only to this host by default: loopback and the addresses of its own
-interfaces. Any other destination fails at once. `wait_for` is read-only, stays on with
-`--read-only` and may be run by clients without asking, so on its own it must not reach cloud
-metadata, other machines' internal services or outside hosts. Services on this host itself stay
-reachable, also with `--read-only`. `--wait-hosts` allows more destinations: IP addresses, CIDRs,
-host names (allowed whatever they resolve to) or `*` for any. For example:
+`port` and `url` connect only to this host by default: loopback and the addresses of its
+interfaces that are up. Any other destination fails at once. `wait_for` is read-only, stays on
+with `--read-only` and may be run by clients without asking, so on its own it must not reach
+cloud metadata, other machines' internal services or outside hosts. Services on this host itself
+stay reachable, also with `--read-only`. A virtual IP bound to an interface of this host that is
+up (a load balancer's, or a Kubernetes Service's under a proxy that brings its interface up)
+counts as this host, even when the kernel forwards it elsewhere. kube-proxy's IPVS mode keeps its
+Service addresses on `kube-ipvs0`, which is down, so those do not count. `--wait-hosts` allows
+more destinations: IP addresses, CIDRs, host names (allowed whatever they resolve to) or `*` for
+any. For example:
 
 ```sh
 gomcp serve --wait-hosts 192.0.2.0/24,db.example.com
 ```
+
+A host name allows only a name written the same, apart from the case of ASCII letters:
+`db.example.com` does not allow `db.example.com.`, which DNS looks up as another name (without
+the search domains), and a name with other than ASCII characters never matches (a `url` looks
+such a name up by its ASCII IDNA form, and that form must match). An entry whose last label is
+all digits, such as `192.168.1.300` or `10.1`, is refused at startup as a mistyped IP address.
 
 The check is made on the address actually connected to, after the DNS lookup and on every
 redirect, so a name that resolves elsewhere or a redirect does not get around it. No proxy from
@@ -181,11 +195,11 @@ name itself can carry data out. When `--wait-hosts` allows more than this host, 
 marked `openWorldHint`.
 
 An IPv6 address with a zone, such as `[fe80::1%eth0]:22`, is this host only if the interface the
-zone names (`eth0`, or an index such as `2`) has that address: the same link-local address can be
-this host on one interface and another machine on the next. An address or CIDR in `--wait-hosts`
-matches a destination whatever its zone, so `fe80::1` allows `fe80::1` on every interface. An
-entry cannot have a zone itself: `fe80::1%eth0` is refused at startup rather than allowed on every
-interface.
+zone names (`eth0`, or an index such as `2`) is up and has that address: the same link-local
+address can be this host on one interface and another machine on the next. An address or CIDR
+in `--wait-hosts` matches a destination whatever its zone, so `fe80::1` allows `fe80::1` on every
+interface. An entry cannot have a zone itself: `fe80::1%eth0` is refused at startup rather than
+allowed on every interface.
 
 ### Audit log
 
@@ -205,20 +219,26 @@ and for a process the system does not show in full: another user's process on Wi
 Failed-call searches include all three.
 
 The recorded arguments are the ones the tool ran with: the client's JSON decoded and encoded again,
-so spacing, key order and `\u` escapes cannot hide a command from the record or a search. A call
-whose arguments give a key twice is refused. Arguments over 256 kB keep their start and their end.
+so the spacing, key order and `\u` escapes the client sent cannot hide a command from the record or a
+search. A call whose arguments give a key twice is refused. Arguments over 256 kB keep only their
+first and last 128 kB, and the log line only 256 bytes of each end: padding inside a value (spaces,
+or control characters, which take 6 bytes each once encoded) can push a command into the part that
+is not kept.
 `audit_log` and `gomcp audit` print control characters (escape sequences, carriage returns, tabs,
 bidi overrides) as escapes such as `\x1b`, so a stored value cannot fake rows or fields, or write to
 your terminal.
 
-Recording fails open: if the database cannot be written, the call still runs, and the log gets a
-warning with the tool and its arguments. With `--audit-required`, a call whose start cannot be
-recorded is refused instead. A result that cannot be stored when its call ends (the database is
-down or locked) is kept in memory, up to 1000 of them, and tried again in the background and once
-more when gomcp stops (for up to 3 seconds). Until it is stored, the gomcp process that ran the call
+Recording fails open: if the database cannot be written, the call still runs, and the log gets an
+error with the tool and its arguments (errors show at every `--log-level`). With `--audit-required`,
+every call but `audit_log` whose start cannot be recorded is refused instead; `audit_log`, which only
+reads the log, is recorded when it ends and runs even when that fails. A call cancelled while its
+start is being recorded (gomcp is stopping, or the client went away) does not run either, and is
+recorded as not run. A result that cannot be stored when its call ends (the database is down or
+locked) is kept in memory, up to 1000 of them, and tried again in the background and once more when
+gomcp stops (for up to 3 seconds). Until it is stored, the gomcp process that ran the call
 shows its result, and other gomcp processes show the call without one (`RUNNING`, or `UNFINISHED`
 where that cannot be told). A result that is never stored (too many wait, or the database is still
-down when gomcp stops) gets a warning in the log, and its call stays without a result, as if gomcp
+down when gomcp stops) gets an error in the log, and its call stays without a result, as if gomcp
 had stopped during it: `RUNNING` or `UNFINISHED` while that gomcp process runs, and `INTERRUPTED`
 once it has stopped.
 
@@ -230,16 +250,31 @@ host's calls, and `--host` picks one.
 `audit_log` shows the arguments and output of every client's calls on the host, not only its own
 client's: gomcp servers that share a data directory (an HTTP service and the SSH sessions of the same
 user) see each other's calls. A server without `bash` (`--read-only`) withholds the output and errors
-of every call, and the arguments of `bash`, `job_input`, `job_kill`, `write_file` and `edit_file`,
-which may hold sudo output, text typed into a job or file contents. Its `audit_log` cannot search for
+of every call, which may hold sudo output, and the arguments of `bash`, `job_input`, `job_kill`,
+`write_file`, `edit_file`, `wait_for` and `audit_log`, which may hold commands, text typed into a job,
+file contents, a password in a `wait_for` URL or the text another client searched the log for. The
+arguments of the other tools (paths, patterns, unit names) show. Its `audit_log` cannot search for
 text either. gomcp's own state holds the same, so its file tools keep out of it: `read_file`,
 `file_info`, `list_directory`, `find_files`, `search_text` and `wait_for` (and `write_file` and
 `edit_file` with `--disable bash`) refuse paths in its data directory, where background jobs keep
 their commands and terminal output, and its SQLite audit database with the `-wal`, `-shm` and
-`-journal` files, also through a symlink or a hard link to the database. They also refuse the paths
-that open a file by its number, which name no file to compare: `/dev/fd/N`, `/proc/<pid>/fd/N` and
-macOS's `/.vol`. Searches and listings of the directories above leave them out. `--audit-log-details`
-shows all of it, and lets the file tools in.
+`-journal` files, also by another name: through a symlink, a Windows junction or a bind mount, or a
+hard link to the database. A symlink can change between the check of a path and the open, so on
+Linux, macOS and Windows they check each file and directory they open as well, before they read or
+write it, and `write_file` makes a missing directory only in one it checked (elsewhere, and on Linux
+without a readable `/proc`, they check only whether it is the data directory, its `jobs` directory or a
+database file itself). They also refuse the paths that open a file by its number, which name no file
+to compare: `/dev/fd/N`, `/proc/<pid>/fd/N` and macOS's `/.vol`. Searches and listings of the directories above leave them
+out: the data directory and its `jobs` directory also under another name (a bind mount), the database
+files under their own names only, though `search_text` does not read a hard link to one either.
+`find_files` and `search_text` open each directory and file from the directory above it, which they
+checked, and follow no link out of the directory they search. On Windows, a directory or file that a
+file system filter shows from elsewhere (the parts of AppData that a packaged app sees in its own
+folder) cannot be opened that way: they and `write_file` open it by its path instead, after the link
+check, so a link that takes its place in between is followed there (and what it leads to is checked
+once open). `wait_for` with `job`
+still reads the job records there: it tells whether a job of the data directory has ended, its exit
+code and whether it hit its time limit. `--audit-log-details` shows all of it, and lets the file tools in.
 
 This keeps the withheld text from the clients only while gomcp's state is private to the servers
 with `bash`. A server without `bash` knows only its own data directory and audit database: those of
@@ -255,9 +290,9 @@ line, as `ps` does, that of a running `bash` call or background job (`bash -lc <
 the tmux server that runs the jobs keeps the command of the job that started it in its own;
 `service_status` shows those of a unit's processes. A server without `bash` run as a user of its own
 sees only that user's processes in `list_processes` when `/proc` hides the others from it
-(`ProtectProc=invisible` in its systemd unit, or `/proc` mounted with `hidepid=invisible`) and it
-runs without `--sudo`. That does not cover `service_status`, which gets a unit's processes from
-systemd: to keep both out, run that server with `--disable list_processes,service_status`.
+(`ProtectProc=invisible` in its systemd unit, or `/proc` mounted with `hidepid=invisible`). That
+does not cover `service_status`, which gets a unit's processes from systemd: to keep both out, run
+that server with `--disable list_processes,service_status`.
 
 SQLite is the default and needs no setup: the database is `<data-dir>/audit.db`, mode 0600.
 The data directory defaults to `~/.local/state/gomcp` for the user gomcp runs as. To keep records
@@ -302,6 +337,10 @@ Create the schema with the owner's DSN, and again after each gomcp upgrade:
 ```sh
 gomcp audit migrate --audit-db postgres --audit-dsn-file owner-dsn
 ```
+
+`gomcp audit migrate` always migrates, and refuses `--audit-migrate=false` (or a false
+`GOMCP_AUDIT_MIGRATE`); `gomcp audit --audit-migrate=false` checks the schema without changing it,
+as the hosts below do.
 
 Then, for each host, again as a superuser in the gomcp database:
 
@@ -387,9 +426,20 @@ sudo cat /etc/gomcp/token
 ```
 
 Running it again upgrades the binary and unit. It keeps the token, `/etc/gomcp/gomcp.env` (unless
-`--force`) and the firewall. A firewall written by the installer moves to the port `gomcp.env`
+`--force`) and the firewall. It warns when a group or others could read the kept token, or its
+group is not root, as earlier installs on systemd before 247 let the service user's group read it:
+whoever read it can still use it, so remove `/etc/gomcp/token`, run the installer again and give
+the clients the new token. A firewall written by the installer moves to the port `gomcp.env`
 listens on; a hand-written `/etc/gomcp/gomcp.nft` is kept as is. `--allow` replaces the allow-list
 and `--no-firewall` removes the firewall.
+
+When you upgrade, check the kept `gomcp.env`: `GOMCP_READ_ONLY`, `GOMCP_AUDIT_REQUIRED` and
+`GOMCP_AUDIT_MIGRATE` must be `true` or `false` (or `1`/`0`, `yes`/`no`, `on`/`off`) with no
+comment after the value on the same line (systemd keeps it as part of the value). Older versions
+quietly read another value as the variable's default; gomcp now refuses to start, and the installer
+stops with "gomcp did not start" and the error. Fix the line and run `systemctl restart gomcp`.
+The other booleans (`GOMCP_SUDO`, `GOMCP_AUDIT_LOG_*`) still read another value as false, now with
+a warning in the log.
 
 To do it by hand or try it out:
 
@@ -413,6 +463,11 @@ owner and mode again. With a firewall, the installer also adds a drop-in to
 ## Configuration
 
 Every flag has a matching `GOMCP_*` environment variable. A flag beats its variable.
+A boolean variable takes `true` or `false` (or `1`/`0`, `yes`/`no`, `on`/`off`). Another value
+(a comment after it too) is an error at startup for the variables that turn on a protection
+(`GOMCP_READ_ONLY`, `GOMCP_AUDIT_REQUIRED`, `GOMCP_AUDIT_MIGRATE`), like a bad duration; for the
+others, which grant more, gomcp reads it as false and logs a warning. A flag given on the command
+line replaces its variable, and the error or warning with it.
 `gomcp serve -h` prints the full list. For the token and the audit DSN, a value
 (`GOMCP_TOKEN`) beats a file (`GOMCP_TOKEN_FILE`) when both come from the environment;
 with neither, gomcp reads the `token` and `audit-dsn` credentials systemd passes in
@@ -449,10 +504,10 @@ as that file (keep it 0600 root:root).
 | `--audit-dsn-file` / `--audit-dsn` | `GOMCP_AUDIT_DSN_FILE` / `GOMCP_AUDIT_DSN` | `<data-dir>/audit.db` | SQLite file or PostgreSQL URL |
 | `--audit-retention` | `GOMCP_AUDIT_RETENTION` | keep all | delete records older than this, e.g. `90d` (in a shared PostgreSQL database, only this host's) |
 | `--audit-output` | `GOMCP_AUDIT_OUTPUT` | 65536 | bytes of each call's output to store; 0 stores none |
-| `--audit-required` | `GOMCP_AUDIT_REQUIRED` | false | refuse a tool call whose start cannot be recorded, instead of running it unrecorded |
+| `--audit-required` | `GOMCP_AUDIT_REQUIRED` | false | refuse every tool call but `audit_log` whose start cannot be recorded, instead of running it unrecorded |
 | `--audit-log-all-hosts` | `GOMCP_AUDIT_LOG_ALL_HOSTS` | false | let `audit_log` show every host's calls in a shared database, not only this host's |
-| `--audit-log-details` | `GOMCP_AUDIT_LOG_DETAILS` | false | let `audit_log` show output, errors and commands on a server without `bash` (`--read-only`), which withholds them, and its file tools open the data directory (with the variables sessions exported) and audit database; in stateful mode `session_list` then shows sessions' directories and variable names |
-| `--audit-migrate` | `GOMCP_AUDIT_MIGRATE` | true | create and upgrade the audit schema on start; `false` only checks it (a role without DDL rights) |
+| `--audit-log-details` | `GOMCP_AUDIT_LOG_DETAILS` | false | let `audit_log` show output, errors and arguments on a server without `bash` (`--read-only`), which withholds them, and its file tools open the data directory (with the variables sessions exported) and audit database; in stateful mode `session_list` then shows sessions' directories and variable names |
+| `--audit-migrate` | `GOMCP_AUDIT_MIGRATE` | true | create and upgrade the audit schema on start; `false` only checks it, and creates no table (a role without DDL rights) |
 
 `--read-only`, or disabling `bash`, also turns off the job tools.
 
@@ -461,7 +516,11 @@ the SQLite audit database or the job tools use them, and refuses to start if eit
 symlink, belongs to another user or can be written by group or others, or if `audit.db` is a
 symlink, another user's or open to group or others. The directories above it, up to your home
 directory, must belong to you or root and not be writable by others, unless they have the
-sticky bit like `/tmp` (group-writable is fine with your own group). These owner and mode
+sticky bit like `/tmp` (group-writable is fine only when the group is your own private group,
+which gomcp cannot check, and on Linux only without an ACL). Symlinks on the way, in the path or
+in what they point to, must belong to you or root, and the directories that hold them, or that a
+`..` in what they point to goes back up from, must pass the same checks, as must the directories
+above them. These owner and mode
 checks are Unix-only; the error says what to fix. `serve` needs a data directory even with
 both off, since `wait_for` reads job records there: with no home directory (no
 `$XDG_STATE_HOME`, `$HOME` or entry in the user database), or with an empty `--data-dir`,

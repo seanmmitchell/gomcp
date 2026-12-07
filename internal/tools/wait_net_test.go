@@ -19,13 +19,25 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// testNames stands in for DNS in the policy tests.
+// testNames stands in for DNS in the policy tests, which looks names up
+// as they are, but for the case of ASCII letters.
 var testNames = map[string]string{
 	"app.example.com":      "127.0.0.1",
+	"app.example.com.":     "127.0.0.1",
 	"other.example.com":    "127.0.0.1",
 	"metadata.example.com": "169.254.169.254",
 	"mixed.example.com":    "169.254.169.254,127.0.0.1",
 	"dual.example.com":     "192.0.2.10,127.0.0.1",
+	"wiki.example.com":     "127.0.0.1",
+	"wiki_1.example.com":   "127.0.0.1",
+	// Names that only Unicode case mapping makes allowed ones (U+0130 'İ'
+	// into 'i', the Kelvin sign into 'k'), and the IDNA form net/http
+	// looks one up as. Each is another name, whoever owns it.
+	"w\u0130ki.example.com":    "127.0.0.1",
+	"wi\u212Ai.example.com":    "127.0.0.1",
+	"w\u0130ki_1.example.com":  "127.0.0.1",
+	"wi\u212Ai_1.example.com":  "127.0.0.1",
+	"xn--wiki-rwc.example.com": "127.0.0.1",
 }
 
 // blackhole stands for addresses that do not answer in the policy tests.
@@ -47,7 +59,7 @@ func testPolicy(t *testing.T, hosts []string, remote bool) *netPolicy {
 		p.local = func(netip.Addr) bool { return false }
 	}
 	p.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
-		a, ok := testNames[normName(host)]
+		a, ok := testNames[lowerASCII(host)]
 		if !ok {
 			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
 		}
@@ -75,14 +87,13 @@ func testPolicy(t *testing.T, hosts []string, remote bool) *netPolicy {
 	return p
 }
 
-// ownAddr returns a non-loopback IPv4 address of this host, if it has one.
+// ownAddr returns a non-loopback IPv4 address of an interface of this host
+// that is up, if it has one.
 func ownAddr(t *testing.T) netip.Addr {
-	addrs, _ := net.InterfaceAddrs()
-	for _, a := range addrs {
-		if n, ok := a.(*net.IPNet); ok {
-			if ip, ok := netip.AddrFromSlice(n.IP); ok && ip.Unmap().Is4() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
-				return ip.Unmap()
-			}
+	addrs, _ := hostAddrs("")
+	for _, ip := range addrs {
+		if ip.Is4() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+			return ip
 		}
 	}
 	t.Skip("no non-loopback IPv4 address")
@@ -91,7 +102,7 @@ func ownAddr(t *testing.T) netip.Addr {
 
 func TestWaitHostsParse(t *testing.T) {
 	for _, h := range []string{"192.0.2.10", "192.0.2.0/24", "2001:db8::/32", "[2001:db8::1]", "::ffff:198.51.100.0/120",
-		"db.example.com", "DB.Example.com.", "*", " web_1.example.com ", "localhost", ""} {
+		"db.example.com", "DB.Example.com.", "*", " web_1.example.com ", "localhost", "10.example.com", "web1", "node-01.example1", ""} {
 		if err := CheckWaitHosts([]string{h}); err != nil {
 			t.Errorf("%q: %v", h, err)
 		}
@@ -106,6 +117,13 @@ func TestWaitHostsParse(t *testing.T) {
 	for _, h := range []string{"fe80::1%eth0", "[fe80::1%2]", "::ffff:192.0.2.1%eth0"} {
 		if err := CheckWaitHosts([]string{h}); err == nil || !strings.Contains(err.Error(), "--wait-hosts") || !strings.Contains(err.Error(), "zone") {
 			t.Errorf("%q: %v, want refused for its zone", h, err)
+		}
+	}
+	// A host name's last label cannot be all digits, so these are IPv4
+	// addresses netip refuses, not names to trust whatever they resolve to.
+	for _, h := range []string{"192.168.1.300", "010.0.0.1", "10.0.0.010", "10.1", "10.1.", "2130706433", "0x7f.1"} {
+		if err := CheckWaitHosts([]string{h}); err == nil || !strings.Contains(err.Error(), "--wait-hosts") || !strings.Contains(err.Error(), "mistyped IP address") {
+			t.Errorf("%q: %v, want refused as a mistyped IP address", h, err)
 		}
 	}
 }
@@ -236,13 +254,14 @@ func TestWaitForBlocksOtherHosts(t *testing.T) {
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("blocked waits took %s, want an error at once", d)
 	}
-	// A redirect to a destination that is not allowed fails the same way.
+	// A redirect to a destination that is not allowed fails the same way,
+	// without naming it.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "http://192.0.2.10/latest/meta-data/", http.StatusFound)
 	}))
 	defer srv.Close()
 	start = time.Now()
-	fails(t, cs, "wait_for", map[string]any{"url": srv.URL, "timeout": 5}, "192.0.2.10 is not an allowed destination")
+	fails(t, cs, "wait_for", map[string]any{"url": srv.URL, "timeout": 5}, "redirected to a destination that is not allowed")
 	if d := time.Since(start); d > 3*time.Second {
 		t.Errorf("blocked redirect took %s, want an error at once", d)
 	}
@@ -403,6 +422,8 @@ func TestNetPolicyZone(t *testing.T) {
 			switch dest := in.Port + in.URL; {
 			case !c.ok && (asBlocked(err) == nil || len(dialed) > 0):
 				t.Errorf("%v %s: %q, %v, dialed %v; want refused without a dial", c.hosts, dest, seen, err, dialed)
+			case !c.ok && strings.Contains(err.Error(), "%"):
+				t.Errorf("%v %s: %v; want the address without its zone", c.hosts, dest, err)
 			case c.ok && (err != nil || len(dialed) == 0 || slices.ContainsFunc(dialed, func(a string) bool { return a != want })):
 				t.Errorf("%v %s: %q, %v, dialed %v; want %s dialed", c.hosts, dest, seen, err, dialed, want)
 			}
@@ -421,6 +442,81 @@ func TestNetPolicyZone(t *testing.T) {
 		p.local = func(ip netip.Addr) bool { return localAddr(ip, zoneHost) }
 		if got := p.openWorld(); got != c.open {
 			t.Errorf("%v: openWorld = %v, want %v", c.hosts, got, c.open)
+		}
+	}
+}
+
+// TestHostAddrsDown: an interface that is down has no addresses of this
+// host. kube-proxy in IPVS mode puts the Service addresses it forwards to
+// other machines on kube-ipvs0, which it leaves down.
+func TestHostAddrsDown(t *testing.T) {
+	list := []net.Interface{
+		{Index: 1, Name: "lo", Flags: net.FlagUp | net.FlagLoopback},
+		{Index: 2, Name: "eth0", Flags: net.FlagUp},
+		{Index: 9, Name: "kube-ipvs0"},
+	}
+	addrsOf := func(name string) []net.Addr {
+		var out []net.Addr
+		for _, s := range strings.Split(map[string]string{
+			"lo":   "127.0.0.1/8,::1/128",
+			"eth0": "192.0.2.5/24,fe80::2/64",
+			// 192.0.2.5 as well, as for a Service on the node's address.
+			"kube-ipvs0": "198.51.100.10/32,fe80::9/64,192.0.2.5/32",
+		}[name], ",") {
+			ip, n, err := net.ParseCIDR(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n.IP = ip
+			out = append(out, n)
+		}
+		return out
+	}
+	var upReads atomic.Int32 // interfaces that are up read on their own
+	h := ifHooks{
+		all: func() ([]net.Addr, error) {
+			var out []net.Addr
+			for _, ifi := range list {
+				out = append(out, addrsOf(ifi.Name)...)
+			}
+			return out, nil
+		},
+		ifs: func() ([]net.Interface, error) { return list, nil },
+		addrs: func(ifi *net.Interface) ([]net.Addr, error) {
+			if ifi.Flags&net.FlagUp != 0 {
+				upReads.Add(1)
+			}
+			return addrsOf(ifi.Name), nil
+		},
+	}
+	own := func(zone string) ([]netip.Addr, error) { return upAddrs(zone, h) }
+	for addr, want := range map[string]bool{
+		"192.0.2.5":          true, // also on eth0
+		"fe80::2":            true,
+		"fe80::2%eth0":       true,
+		"fe80::2%2":          true,
+		"198.51.100.10":      false,
+		"fe80::9":            false,
+		"fe80::9%kube-ipvs0": false,
+		"fe80::9%9":          false,
+		"fe80::2%kube-ipvs0": false,
+	} {
+		if got := localAddr(netip.MustParseAddr(addr), own); got != want {
+			t.Errorf("localAddr(%s) = %v, want %v", addr, got, want)
+		}
+	}
+	// Without a zone, only the interfaces that are down are read on their
+	// own: one read each would read every address once per interface.
+	upReads.Store(0)
+	if _, err := own(""); err != nil || upReads.Load() != 0 {
+		t.Errorf(`own(""): %v, read %d interfaces that are up on their own, want none`, err, upReads.Load())
+	}
+	// So port and url refuse it by default, without a connection attempt.
+	p := testPolicy(t, nil, false)
+	p.local = func(ip netip.Addr) bool { return localAddr(ip, own) }
+	for _, in := range []waitIn{{Port: "198.51.100.10:80"}, {URL: "http://198.51.100.10/"}, {Port: "[fe80::9%kube-ipvs0]:80"}} {
+		if _, seen, err := portOrURL(t, in, p)(context.Background()); asBlocked(err) == nil {
+			t.Errorf("%+v: %q, %v; want refused", in, seen, err)
 		}
 	}
 }
@@ -445,11 +541,14 @@ func TestWaitForOwnZonedAddress(t *testing.T) {
 		}
 		return out
 	}
-	// An IPv6 address of an interface, link-local if there is one, and an
-	// interface without it.
+	// An IPv6 address of an interface that is up, link-local if there is
+	// one, and an interface without it.
 	var own netip.Addr
 	var on, other *net.Interface
 	for i := range ifs {
+		if ifs[i].Flags&net.FlagUp == 0 {
+			continue
+		}
 		for _, a := range addrsOf(ifs[i]) {
 			if !own.IsValid() || a.IsLinkLocalUnicast() && !own.IsLinkLocalUnicast() {
 				own, on = a, &ifs[i]
@@ -564,26 +663,40 @@ func TestNetPolicyRules(t *testing.T) {
 	u, _ := url.Parse(srv.URL)
 	port := u.Port()
 	for _, c := range []struct {
-		hosts []string
-		host  string
-		want  bool
+		hosts     []string
+		host      string
+		port, url bool // allowed in port and in url mode
 	}{
-		{nil, "127.0.0.1", false},
-		{[]string{"127.0.0.1"}, "127.0.0.1", true},
-		{[]string{"127.0.0.0/8"}, "127.0.0.1", true},
-		{[]string{"::ffff:127.0.0.0/104"}, "127.0.0.1", true},
-		{[]string{"192.0.2.0/24"}, "127.0.0.1", false},
-		{[]string{"*"}, "127.0.0.1", true},
-		{[]string{"*"}, "app.example.com", true},
-		{[]string{"app.example.com"}, "app.example.com", true},
-		{[]string{"App.Example.COM"}, "app.example.com.", true},
-		{[]string{"app.example.com"}, "127.0.0.1", false},
+		{nil, "127.0.0.1", false, false},
+		{[]string{"127.0.0.1"}, "127.0.0.1", true, true},
+		{[]string{"127.0.0.0/8"}, "127.0.0.1", true, true},
+		{[]string{"::ffff:127.0.0.0/104"}, "127.0.0.1", true, true},
+		{[]string{"192.0.2.0/24"}, "127.0.0.1", false, false},
+		{[]string{"*"}, "127.0.0.1", true, true},
+		{[]string{"*"}, "app.example.com", true, true},
+		{[]string{"app.example.com"}, "app.example.com", true, true},
+		{[]string{"App.Example.COM"}, "app.EXAMPLE.com", true, true},
+		{[]string{"app.example.com"}, "127.0.0.1", false, false},
+		// A rule allows a name only as written: with a trailing dot it is
+		// another DNS name, looked up without the search domains.
+		{[]string{"app.example.com"}, "app.example.com.", false, false},
+		{[]string{"App.Example.COM."}, "app.example.com.", true, true},
+		{[]string{"app.example.com."}, "app.example.com", false, false},
+		// Only ASCII letters match whatever their case: Unicode case
+		// mapping would make these the allowed name, but each is another
+		// one. In url mode net/http looks up a name's IDNA form, which
+		// maps the Kelvin sign to 'k' (the allowed name itself), or, if it
+		// cannot ('_' in the name), the name as it is.
+		{[]string{"wiki.example.com"}, "w\u0130ki.example.com", false, false},
+		{[]string{"wiki.example.com"}, "wi\u212Ai.example.com", false, true},
+		{[]string{"wiki_1.example.com"}, "w\u0130ki_1.example.com", false, false},
+		{[]string{"wiki_1.example.com"}, "wi\u212Ai_1.example.com", false, false},
 		// A name that is not allowed must resolve to an allowed address.
-		{[]string{"app.example.com"}, "other.example.com", false},
-		{[]string{"127.0.0.1"}, "other.example.com", true},
-		{[]string{"127.0.0.1"}, "metadata.example.com", false},
+		{[]string{"app.example.com"}, "other.example.com", false, false},
+		{[]string{"127.0.0.1"}, "other.example.com", true, true},
+		{[]string{"127.0.0.1"}, "metadata.example.com", false, false},
 		// Of a name's addresses only the allowed ones are dialed.
-		{[]string{"127.0.0.1"}, "mixed.example.com", true},
+		{[]string{"127.0.0.1"}, "mixed.example.com", true, true},
 	} {
 		pol := testPolicy(t, c.hosts, true)
 		addr := net.JoinHostPort(c.host, port)
@@ -596,20 +709,25 @@ func TestNetPolicyRules(t *testing.T) {
 			t.Fatal(err)
 		}
 		for mode, check := range map[string]waitCheck{"port": portCheck, "url": urlCheck} {
+			want := c.port
+			if mode == "url" {
+				want = c.url
+			}
 			got, seen, err := check(context.Background())
 			switch {
-			case c.want && (!got || err != nil):
+			case want && (!got || err != nil):
 				t.Errorf("%v %s %s: %v, %q, %v; want allowed", c.hosts, mode, c.host, got, seen, err)
-			case !c.want && asBlocked(err) == nil:
+			case !want && asBlocked(err) == nil:
 				t.Errorf("%v %s %s: %v, %q, %v; want blocked", c.hosts, mode, c.host, got, seen, err)
-			case !c.want && strings.Contains(err.Error(), "169.254"):
+			case !want && strings.Contains(err.Error(), "169.254"):
 				t.Errorf("%v %s %s: %v tells what the name resolves to", c.hosts, mode, c.host, err)
 			}
 		}
 	}
 }
 
-// TestWaitURLRedirectPolicy: every redirect hop is checked.
+// TestWaitURLRedirectPolicy: every redirect hop is checked. A refused one
+// is not named, as the server chose it.
 func TestWaitURLRedirectPolicy(t *testing.T) {
 	var target atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -635,24 +753,30 @@ func TestWaitURLRedirectPolicy(t *testing.T) {
 	}
 	for _, c := range []struct {
 		target  string
-		blocked string // the error, or "" for allowed
+		blocked bool
 	}{
-		{"http://metadata.example.com/latest/meta-data/", "metadata.example.com is not an allowed destination"},
-		{"http://169.254.169.254/", "169.254.169.254 is not an allowed destination"},
-		{"http://[::ffff:169.254.169.254]/", "is not an allowed destination"},
-		{"http://app.example.com:" + port + "/landed", ""}, // resolves to loopback
+		{"http://metadata.example.com/latest/meta-data/", true},
+		{"http://169.254.169.254/", true},
+		{"http://[::ffff:169.254.169.254]/", true},
+		{"http://[fe80::1%25SECRET%20zone]/", true},           // a zone can be any text
+		{"http://app.example.com:" + port + "/landed", false}, // resolves to loopback
 	} {
 		target.Store(c.target)
 		got, seen, err := run(srv.URL + "/go")
-		if c.blocked == "" {
+		if !c.blocked {
 			if !got || err != nil {
 				t.Errorf("redirect to %s: %v, %q, %v; want followed", c.target, got, seen, err)
 			}
 			continue
 		}
-		if asBlocked(err) == nil || !strings.Contains(err.Error(), c.blocked) {
-			t.Errorf("redirect to %s: %v, %q, %v; want %q", c.target, got, seen, err, c.blocked)
+		if asBlocked(err) == nil || !strings.Contains(err.Error(), "redirected to a destination that is not allowed") ||
+			strings.Contains(err.Error(), "metadata") || strings.Contains(err.Error(), "169.254") || strings.Contains(err.Error(), "SECRET") {
+			t.Errorf("redirect to %s: %v, %q, %v; want refused without naming it", c.target, got, seen, err)
 		}
+	}
+	// Asked for, a destination is named.
+	if _, _, err := run("http://metadata.example.com/"); asBlocked(err) == nil || !strings.Contains(err.Error(), "metadata.example.com is not an allowed destination") {
+		t.Errorf("metadata.example.com: %v, want refused naming it", err)
 	}
 	target.Store("ftp://127.0.0.1/")
 	if _, seen, err := run(srv.URL + "/go"); err != nil || seen != "request: "+errRedirectScheme.Error() {
@@ -660,6 +784,47 @@ func TestWaitURLRedirectPolicy(t *testing.T) {
 	}
 	if _, seen, err := run(srv.URL + "/loop"); err != nil || seen != "request: "+errTooManyRedirects.Error() {
 		t.Errorf("redirect loop: %q, %v", seen, err)
+	}
+}
+
+// TestWaitURLRedirectFlagReset: a redirect one check followed does not
+// make a later check's refusal of the URL asked for unnamed. The checks of
+// one wait share a client, so each must forget the last one's redirect.
+func TestWaitURLRedirectFlagReset(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/go" {
+			_, port, _ := net.SplitHostPort(r.Host)
+			http.Redirect(w, r, "http://app.example.com:"+port+"/landed", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable) // not ready: the wait goes on
+	}))
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	pol := testPolicy(t, nil, false) // this host only
+	var moved atomic.Bool            // flip.example.com's answer changes, as DNS can
+	lookup := pol.lookup
+	pol.lookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		if lowerASCII(host) != "flip.example.com" {
+			return lookup(ctx, host)
+		}
+		if moved.Load() {
+			return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+		}
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	check, _, err := waitURL(waitIn{URL: "http://flip.example.com:" + port + "/go"}, pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, seen, err := check(context.Background()); got || err != nil || !strings.Contains(seen, "503") {
+		t.Fatalf("check 1: %v, %q, %v; want redirect followed to a 503", got, seen, err)
+	}
+	moved.Store(true)
+	got, seen, err := check(context.Background())
+	if asBlocked(err) == nil || !strings.Contains(err.Error(), "flip.example.com is not an allowed destination") ||
+		strings.Contains(err.Error(), "redirected to") {
+		t.Errorf("check 2: %v, %q, %v; want the URL asked for refused naming it", got, seen, err)
 	}
 }
 

@@ -17,8 +17,8 @@ func TestLinkRequest(t *testing.T) {
 	cancel()
 
 	// Over HTTP the call ends with its request, also when the handler's
-	// context is not cancelled with it (as the SDK's is not, for most
-	// protocol versions).
+	// context is not cancelled with it (as the SDK's is not: gomcp leaves
+	// PropagateRequestCancellation off).
 	req, endReq := context.WithCancel(context.Background())
 	ctx, cancel = linkRequest(context.WithoutCancel(WithRequest(req)))
 	defer cancel()
