@@ -757,11 +757,13 @@ func TestWaitForRemovedDurableReservation(t *testing.T) {
 	}
 	// An unreadable record is still uncertain. Only absence ends this wait.
 	path := m.path(j.ID, ".json")
-	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if done, _, err := check(t.Context()); done || err != nil {
-		t.Fatalf("unreadable reservation: done=%t err=%v", done, err)
+	for _, invalid := range []string{"{", "{}", `{"id":99}`, fmt.Sprintf(`{"id":%d}`, j.ID)} {
+		if err := os.WriteFile(path, []byte(invalid), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if done, _, err := check(t.Context()); done || err != nil {
+			t.Fatalf("unreadable reservation %q: done=%t err=%v", invalid, done, err)
+		}
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)

@@ -365,13 +365,21 @@ func readJobRecord(path string) (jobMeta, error) {
 
 var errNoJob = errors.New("no job")
 
-func (m *jobManager) load(id int) (jobMeta, error) {
+func (m *jobManager) reservation(id int) (jobMeta, error) {
 	j, err := readJobRecord(m.path(id, ".json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return j, fmt.Errorf("%w %d (job_list shows the jobs)", errNoJob, id)
 	}
 	if err != nil || j.ID != id {
 		return j, fmt.Errorf("job %d: unreadable metadata", id)
+	}
+	return j, nil
+}
+
+func (m *jobManager) load(id int) (jobMeta, error) {
+	j, err := m.reservation(id)
+	if err != nil {
+		return j, err
 	}
 	if j.Launcher != nil {
 		decision, err := readJobRecord(m.launchPath(j))
@@ -746,11 +754,20 @@ func (m *jobManager) checkGeneration(j jobMeta) error {
 	if !j.Durable {
 		return nil
 	}
-	current, err := readJobRecord(m.path(j.ID, ".json"))
-	if errors.Is(err, os.ErrNotExist) || (err == nil && (current.ID != j.ID || !current.Durable || !current.Started.Equal(j.Started))) {
+	current, err := m.reservation(j.ID)
+	if errors.Is(err, errNoJob) {
 		return errJobRemoved
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if current.Started.IsZero() {
+		return fmt.Errorf("job %d: unreadable start time", j.ID)
+	}
+	if !current.Durable || !current.Started.Equal(j.Started) {
+		return errJobRemoved
+	}
+	return nil
 }
 
 // endState is the job's status from its exit file, or else from tmux or
