@@ -62,6 +62,20 @@ type jobMeta struct {
 	// Deadline is when the job is stopped if it is still running; nil for
 	// no limit (and in jobs started by versions without time limits).
 	Deadline *time.Time `json:"deadline,omitempty"`
+	// AgentSession is the gomcp session (stateful mode) that started the job.
+	AgentSession string `json:"agent_session,omitempty"`
+
+	// argv, when set, runs the job instead of the shell with Command: a
+	// session's shell (see sessionArgv). Not saved.
+	argv []string
+}
+
+// commandLine is what the job runs: the shell with its command, or argv.
+func (j jobMeta) commandLine(shell []string) []string {
+	if len(j.argv) > 0 {
+		return j.argv
+	}
+	return append(append([]string{}, shell...), j.Command)
 }
 
 // limit is the job's time limit, or 0 for none.
@@ -295,6 +309,12 @@ func (m *jobManager) tmuxCmd(ctx context.Context, args ...string) (string, error
 // start launches command in the background. A positive limit is the time
 // it may run before expire stops it; 0 is no limit.
 func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.Duration) (jobMeta, error) {
+	return m.startIn(ctx, command, cwd, limit, "", nil)
+}
+
+// startIn is start for a job of a gomcp session, which runs argv (the
+// session wrapper in a POSIX shell, see sessionArgv) when it is set.
+func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit time.Duration, session string, argv []string) (jobMeta, error) {
 	// Absolute, so a tmux job (which changes to it from its pane's own
 	// start directory) and a pipe job resolve it the same way.
 	if abs, err := filepath.Abs(cwd); err == nil {
@@ -307,7 +327,7 @@ func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.
 	if err != nil {
 		return jobMeta{}, fmt.Errorf("allocating a job: %w", err)
 	}
-	j := jobMeta{ID: id, Command: command, Cwd: cwd, Started: time.Now().UTC()}
+	j := jobMeta{ID: id, Command: command, Cwd: cwd, Started: time.Now().UTC(), AgentSession: session, argv: argv}
 	if limit > 0 {
 		d := j.Started.Add(limit)
 		j.Deadline = &d
@@ -354,7 +374,7 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 		"new-session", "-d", "-s", j.Session, "-x", "200", "-y", "50",
 	}
 	cmd := []string{"sh", "-c", script, "sh", channel, m.path(j.ID, ".exit"), j.Cwd}
-	cmd = append(append(cmd, m.shell...), j.Command)
+	cmd = append(cmd, j.commandLine(m.shell)...)
 	for _, a := range cmd {
 		args = append(args, tmuxArg(a))
 	}
@@ -424,7 +444,11 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(m.shell[0], append(append([]string{}, m.shell[1:]...), j.Command)...)
+	argv := j.commandLine(m.shell)
+	cmd := exec.Command(argv[0], argv[1:]...)
+	if len(j.argv) > 0 {
+		quoteArgs(cmd) // the session wrapper, in an MSYS shell on Windows (see quoteArgs)
+	}
 	cmd.Dir = j.Cwd
 	cmd.Stdout, cmd.Stderr = logf, logf
 	setProcessGroup(cmd)

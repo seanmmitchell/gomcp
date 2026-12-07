@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -69,7 +71,7 @@ func (r *registry) addJobs() {
 	add(r, &mcp.Tool{
 		Name:  "job_list",
 		Title: "List background jobs",
-		Description: "List background jobs (from this and earlier sessions) with id, state, exit code, age, " +
+		Description: "List background jobs (from this and earlier connections) with id, state, exit code, age, " +
 			"time limit, working directory and command, plus the tmux command a person can use to watch each one.",
 	}, false, r.jobList)
 }
@@ -162,12 +164,23 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	if len(jobs) == 0 {
 		return "no background jobs (start one with bash and background: true)", nil
 	}
+	// The SESSION column, once a gomcp in stateful mode has started a job.
+	// Every session sees, and may stop, every job.
+	sessions := slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.AgentSession != "" })
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tSTATE\tAGE\tLIMIT\tCWD\tCOMMAND")
+	if sessions {
+		fmt.Fprintln(tw, "ID\tSTATE\tAGE\tLIMIT\tSESSION\tCWD\tCOMMAND")
+	} else {
+		fmt.Fprintln(tw, "ID\tSTATE\tAGE\tLIMIT\tCWD\tCOMMAND")
+	}
 	for _, j := range jobs {
 		st := r.jobs.state(ctx, j)
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st), j.Cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
+		cwd := j.Cwd
+		if sessions {
+			cwd = orDash(j.AgentSession) + "\t" + cwd
+		}
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st), cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
 	}
 	tw.Flush()
 	backend := "tmux: watch a job with `tmux -L " + r.jobs.socket + " attach -t '=gomcp-<id>'` as " + currentUser()
@@ -226,7 +239,27 @@ func (r *registry) jobLimit(sec int) (limit time.Duration, note string) {
 // startBackground is bash with background set.
 func (r *registry) startBackground(ctx context.Context, in bashIn) (string, error) {
 	limit, note := r.jobLimit(in.Timeout)
-	j, err := r.jobs.start(ctx, in.Command, expandPath(in.Cwd), limit)
+	var (
+		j      jobMeta
+		err    error
+		before string // where the job started, if not where the session is
+	)
+	if m, ok := sessionFrom(ctx); ok {
+		// In the session's directory, with its variables; the job does not
+		// change the session.
+		var dir string
+		dir, before = r.sessionStartDir(m, in.Cwd)
+		if abs, aerr := filepath.Abs(dir); aerr == nil {
+			dir = abs // the job and the session's shell get the same directory
+		}
+		var argv []string // a shell that cannot run sessionScript: as without sessions
+		if posixShell(r.cfg.Shell) {
+			argv = r.sessionArgv(m, in.Command, dir, "")
+		}
+		j, err = r.jobs.startIn(ctx, in.Command, dir, limit, m.ID, argv)
+	} else {
+		j, err = r.jobs.start(ctx, in.Command, expandPath(in.Cwd), limit)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -247,5 +280,5 @@ func (r *registry) startBackground(ctx context.Context, in bashIn) (string, erro
 	} else {
 		msg += " It has no time limit: stop it with job_kill once it is no longer needed."
 	}
-	return msg + "\n" + first, nil
+	return before + msg + "\n" + first, nil
 }

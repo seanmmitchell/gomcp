@@ -27,10 +27,10 @@ func TestAuditMigrateCommand(t *testing.T) {
 	if code, _, errOut := runArgs("audit"); code != 1 || !strings.Contains(errOut, "gomcp audit migrate") {
 		t.Errorf("audit on a database that is not set up: %d %q", code, errOut)
 	}
-	if code, out, errOut := runArgs("audit", "migrate"); code != 0 || !strings.Contains(out, "applied 2 migration(s); the audit schema is at version 2") {
+	if code, out, errOut := runArgs("audit", "migrate"); code != 0 || !strings.Contains(out, "applied 3 migration(s); the audit schema is at version 3") {
 		t.Errorf("audit migrate: %d %q %q", code, out, errOut)
 	}
-	if code, out, errOut := runArgs("audit", "migrate"); code != 0 || !strings.Contains(out, "up to date (version 2)") {
+	if code, out, errOut := runArgs("audit", "migrate"); code != 0 || !strings.Contains(out, "up to date (version 3)") {
 		t.Errorf("audit migrate again: %d %q %q", code, out, errOut)
 	}
 	if code, out, errOut := runArgs("audit"); code != 0 || !strings.Contains(out, "no tool calls") {

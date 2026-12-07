@@ -124,8 +124,8 @@ func TestMigrateFromVersion1(t *testing.T) {
 	}
 
 	st := open(t, Options{Driver: "sqlite", DSN: path, Host: "kali"})
-	if applied, version, err := st.Migrated(ctx); err != nil || len(applied) != 1 || applied[0] != 2 || version != 2 {
-		t.Errorf("migrating: applied %v, version %d (%v); want [2], 2", applied, version, err)
+	if applied, version, err := st.Migrated(ctx); err != nil || len(applied) != 2 || applied[0] != 2 || applied[1] != 3 || version != 3 {
+		t.Errorf("migrating: applied %v, version %d (%v); want [2 3], 3", applied, version, err)
 	}
 	recs, err := st.Query(ctx, tools.AuditQuery{})
 	if err != nil || len(recs) != 1 || recs[0].State != "" || !recs[0].OK || recs[0].Args != `{"command":"ls"}` {

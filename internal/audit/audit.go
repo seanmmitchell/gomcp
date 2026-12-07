@@ -145,6 +145,9 @@ type toolCall struct {
 	SessionID   string    `gorm:"column:session_id"`
 	RemoteAddr  string    `gorm:"column:remote_addr"`
 	Transport   string    `gorm:"column:transport"`
+	// AgentSession is the gomcp session (stateful mode) the call was made
+	// in (00003).
+	AgentSession string `gorm:"column:agent_session"`
 }
 
 func (toolCall) TableName() string { return "tool_calls" }
@@ -458,6 +461,8 @@ func (s *Store) row(c tools.CallRecord) toolCall {
 		SessionID:   text(c.Session),
 		RemoteAddr:  text(c.Remote),
 		Transport:   text(c.Transport),
+
+		AgentSession: text(c.AgentSession),
 	}
 }
 
@@ -702,7 +707,7 @@ func (s *Store) Query(ctx context.Context, q tools.AuditQuery) ([]tools.CallReco
 	tx := s.read.WithContext(ctx).Model(&toolCall{})
 	// Filters go through text() like the stored values, so a search for a
 	// NUL byte matches its stored \x00 form (and PostgreSQL accepts it).
-	q.Tool, q.Host, q.Contains = text(q.Tool), text(q.Host), text(q.Contains)
+	q.Tool, q.Host, q.Contains, q.AgentSession = text(q.Tool), text(q.Host), text(q.Contains), text(q.AgentSession)
 	if q.ID != 0 {
 		tx = tx.Where("id = ?", q.ID)
 	}
@@ -711,6 +716,9 @@ func (s *Store) Query(ctx context.Context, q tools.AuditQuery) ([]tools.CallReco
 	}
 	if q.Host != "" {
 		tx = tx.Where("host = ?", q.Host)
+	}
+	if q.AgentSession != "" {
+		tx = tx.Where("agent_session = ?", q.AgentSession)
 	}
 	if !q.Since.IsZero() {
 		tx = tx.Where("started_at >= ?", q.Since.UTC())
@@ -772,6 +780,8 @@ func (s *Store) Query(ctx context.Context, q tools.AuditQuery) ([]tools.CallReco
 			Remote:    r.RemoteAddr,
 			Transport: r.Transport,
 			PID:       int(r.PID),
+
+			AgentSession: r.AgentSession,
 		}
 		if !r.Finished {
 			if res, ok := s.keptFor(r.ID); ok {

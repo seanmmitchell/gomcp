@@ -97,6 +97,7 @@ func (r *registry) waitFor(ctx context.Context, in waitIn) (string, error) {
 	case in.URL != "":
 		check, what, err = waitURL(in, pol)
 	case in.File != "":
+		in.File = expandPathIn(r.dir(ctx), in.File) // relative to the session's directory
 		check, what, err = waitFile(in, pattern, r.private())
 	case in.Journal != "":
 		check, what, err = r.waitJournal(in, pattern)

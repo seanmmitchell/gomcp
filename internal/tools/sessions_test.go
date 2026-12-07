@@ -1,0 +1,595 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// statefulConfig is a stateful server's config with its own data and
+// workspace directories.
+func statefulConfig(t *testing.T) Config {
+	t.Helper()
+	dir := t.TempDir()
+	return Config{Mode: ModeStateful, DataDir: filepath.Join(dir, "data"), WorkspaceDir: filepath.Join(dir, "ws")}
+}
+
+var sessionIDRe = regexp.MustCompile(`session (s[0-9a-f]{12}) started`)
+
+// startSession opens a session and returns its id.
+func startSession(t *testing.T, cs *mcp.ClientSession, topic string) string {
+	t.Helper()
+	out := ok(t, cs, "session_start", map[string]any{"topic": topic})
+	m := sessionIDRe.FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("session_start: no id in %q", out)
+	}
+	return m[1]
+}
+
+// needShell skips a test that needs the session shell to keep state.
+func needShell(t *testing.T) {
+	t.Helper()
+	if !posixShell(defaultShell()) {
+		t.Skip("no POSIX shell: sessions keep no shell state here")
+	}
+}
+
+// sessionBash returns a function that runs a command in session id and
+// returns its output; extra are more arguments, as name, value pairs.
+func sessionBash(t *testing.T, cs *mcp.ClientSession, id string) func(cmd string, extra ...any) string {
+	return func(cmd string, extra ...any) string {
+		t.Helper()
+		args := map[string]any{"session": id, "command": cmd}
+		for i := 0; i+1 < len(extra); i += 2 {
+			args[extra[i].(string)] = extra[i+1]
+		}
+		out, _ := call(t, cs, "bash", args)
+		return out
+	}
+}
+
+func TestSessionToolsPerMode(t *testing.T) {
+	stateless := connect(t, Config{})
+	res, err := stateless.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range res.Tools {
+		if strings.HasPrefix(tool.Name, "session_") {
+			t.Errorf("stateless mode serves %s", tool.Name)
+		}
+		if strings.Contains(string(mustJSON(t, tool.InputSchema)), `"session"`) {
+			t.Errorf("stateless %s takes a session", tool.Name)
+		}
+	}
+	// A session argument is refused in stateless mode, as any unknown one.
+	if _, isErr := call(t, stateless, "list_directory", map[string]any{"session": "s0a1b2c3d4e5f"}); !isErr {
+		t.Error("stateless list_directory took a session argument")
+	}
+
+	cs := connect(t, statefulConfig(t))
+	res, err = cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, tool := range res.Tools {
+		names = append(names, tool.Name)
+		schema := string(mustJSON(t, tool.InputSchema))
+		needs := !slices.Contains(sessionFree, tool.Name)
+		if got := strings.Contains(schema, `"required":["session"`); got != needs {
+			t.Errorf("%s requires a session: %v, want %v (%s)", tool.Name, got, needs, schema)
+		}
+		if !strings.Contains(schema, `"session"`) {
+			t.Errorf("%s takes no session argument", tool.Name)
+		}
+		if strings.Contains(schema, "the home directory") {
+			t.Errorf("%s: a path is described as relative to the home directory: %s", tool.Name, schema)
+		}
+		if tool.Annotations == nil || tool.Annotations.ReadOnlyHint == slices.Contains(Mutating, tool.Name) {
+			t.Errorf("%s: wrong readOnlyHint", tool.Name)
+		}
+	}
+	if len(names) != len(Names)-1 { // all but audit_log, without an audit store
+		t.Errorf("stateful mode serves %v, want all of %v but audit_log", names, Names)
+	}
+
+	// Read-only: no session_close (sessions end by idle expiry).
+	ro := statefulConfig(t)
+	ro.ReadOnly = true
+	res, err = connect(t, ro).ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names = nil
+	for _, tool := range res.Tools {
+		names = append(names, tool.Name)
+	}
+	if !slices.Contains(names, "session_start") || !slices.Contains(names, "session_list") || slices.Contains(names, "session_close") {
+		t.Errorf("read-only stateful tools: %v", names)
+	}
+
+	if _, err := Register(mcp.NewServer(&mcp.Implementation{Name: "t"}, nil), Config{Mode: ModeStateful, DataDir: t.TempDir(), Disabled: []string{"session_start"}}); err == nil {
+		t.Error("session_start was turned off in stateful mode")
+	}
+	if _, err := Register(nil, Config{Mode: "sticky"}); err == nil {
+		t.Error("an unknown mode was accepted")
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestSessionRequired(t *testing.T) {
+	cfg := statefulConfig(t)
+	cs := connect(t, cfg)
+	// Without a session the call is refused, by the schema.
+	if _, isErr := call(t, cs, "guest_health", nil); !isErr {
+		t.Error("a call without a session ran")
+	}
+	fails(t, cs, "list_directory", map[string]any{"session": "s0a1b2c3d4e5f"}, "no session s0a1b2c3d4e5f")
+	fails(t, cs, "list_directory", map[string]any{"session": "../x"}, `"../x" is not a session id`)
+	fails(t, cs, "list_directory", map[string]any{"session": "main"}, `"main" is not a session id`)
+	fails(t, cs, "list_directory", map[string]any{"session": ""}, "Call session_start")
+	fails(t, cs, "session_start", map[string]any{"topic": " "}, "topic is required")
+	if _, isErr := call(t, cs, "session_start", nil); !isErr {
+		t.Error("session_start ran without a topic")
+	}
+	if entries, _ := os.ReadDir(filepath.Join(cfg.DataDir, "sessions")); len(entries) != 0 {
+		t.Errorf("a refused session_start left %d entries", len(entries))
+	}
+
+	id := startSession(t, cs, "test\nwith a newline")
+	ws := filepath.Join(cfg.WorkspaceDir, id)
+	if !isDir(ws) {
+		t.Fatalf("no workspace %s", ws)
+	}
+	// Relative paths, and the default directory, are the session's.
+	if err := os.WriteFile(filepath.Join(ws, "notes.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, ok(t, cs, "read_file", map[string]any{"session": id, "path": "notes.txt"}), "hello")
+	contains(t, ok(t, cs, "list_directory", map[string]any{"session": id}), "notes.txt")
+	contains(t, ok(t, cs, "find_files", map[string]any{"session": id, "name": "notes*"}), "notes.txt")
+	ok(t, cs, "write_file", map[string]any{"session": id, "path": "sub/new.txt", "content": "x"})
+	if _, err := os.Stat(filepath.Join(ws, "sub", "new.txt")); err != nil {
+		t.Errorf("write_file with a relative path: %v", err)
+	}
+
+	// The free tools take a session too, so passing it everywhere works.
+	ok(t, cs, "session_start", map[string]any{"session": id, "topic": "another"})
+	contains(t, ok(t, cs, "session_list", nil), id, "open", "test with a newline")
+	contains(t, ok(t, cs, "session_list", map[string]any{"id": id}), "workspace:", ws)
+	fails(t, cs, "session_list", map[string]any{"id": "../x"}, "not a session id")
+	// session is ignored there, as on session_start: it lists every session.
+	contains(t, ok(t, cs, "session_list", map[string]any{"session": id}), "ID", id)
+
+	contains(t, ok(t, cs, "session_close", map[string]any{"session": id}), "closed", "is kept")
+	fails(t, cs, "list_directory", map[string]any{"session": id}, "was closed")
+	fails(t, cs, "session_close", map[string]any{"session": id}, "was closed")
+	if out := ok(t, cs, "session_list", nil); strings.Contains(out, id) {
+		t.Errorf("a closed session is listed as open: %s", out)
+	}
+	contains(t, ok(t, cs, "session_list", map[string]any{"all": true}), id, "closed")
+	if !isDir(ws) {
+		t.Error("closing removed a workspace with files")
+	}
+
+	// An empty workspace goes with its session.
+	id2 := startSession(t, cs, "empty")
+	contains(t, ok(t, cs, "session_close", map[string]any{"session": id2}), "was empty and is removed")
+	if isDir(filepath.Join(cfg.WorkspaceDir, id2)) {
+		t.Error("an empty workspace was kept")
+	}
+}
+
+// TestSessionWithoutBash: a server without bash keeps no workspaces, and
+// may not close a session that a server with bash started.
+func TestSessionWithoutBash(t *testing.T) {
+	cfg := statefulConfig(t)
+	full := connect(t, cfg)
+	id := startSession(t, full, "full")
+	ok(t, full, "write_file", map[string]any{"session": id, "path": "f.txt", "content": "x"})
+
+	nobash := cfg
+	nobash.Disabled = []string{"bash"}
+	cs := connect(t, nobash)
+	id2 := startSession(t, cs, "no shell")
+	if isDir(filepath.Join(cfg.WorkspaceDir, id2)) {
+		t.Error("a server without bash made a workspace")
+	}
+	fails(t, cs, "session_close", map[string]any{"session": id}, "cannot close")
+	out := ok(t, cs, "session_list", nil)
+	contains(t, out, id, id2, "full")
+	if strings.Contains(out, "CWD") || strings.Contains(out, cfg.WorkspaceDir) {
+		t.Errorf("session_list shows directories on a server without bash:\n%s", out)
+	}
+	contains(t, ok(t, cs, "session_list", map[string]any{"id": id}), withheld)
+	// Its relative paths do not follow the other server's session either.
+	if out := ok(t, cs, "list_directory", map[string]any{"session": id}); strings.Contains(out, id) {
+		t.Errorf("a server without bash resolved a path in the session's directory:\n%s", out)
+	}
+	ok(t, cs, "session_close", map[string]any{"session": id2})
+	ok(t, full, "session_close", map[string]any{"session": id})
+}
+
+func TestSessionShellState(t *testing.T) {
+	needShell(t)
+	cfg := statefulConfig(t)
+	cs := connect(t, cfg)
+	id := startSession(t, cs, "shell")
+	bash := sessionBash(t, cs, id)
+	ws := filepath.Join(cfg.WorkspaceDir, id)
+
+	// The first call starts in the workspace, with the session's id.
+	contains(t, bash(`echo "id=$GOMCP_SESSION ws=$GOMCP_WORKSPACE"`), "id="+id)
+	if out := bash("pwd"); !sameDirOutput(firstLine(out), ws) {
+		t.Errorf("first call ran in %q, want %s", out, ws)
+	}
+
+	// cd and export carry over; so do unset and a value with quotes and
+	// newlines. The result says where the session is now.
+	out := bash("mkdir -p sub/deeper && cd sub && export GREETING='it'\"'\"'s\nfine' COUNT=1")
+	contains(t, out, "[session cwd: ", "sub]")
+	if out := bash("pwd"); !sameDirOutput(firstLine(out), filepath.Join(ws, "sub")) {
+		t.Errorf("cd was lost: %q", out)
+	} else if strings.Contains(out, "session cwd") {
+		t.Errorf("a call that did not move the session says it did: %q", out)
+	}
+	contains(t, bash(`printf '[%s]' "$GREETING"`), "[it's\nfine]")
+	bash("export COUNT=$((COUNT+1))")
+	contains(t, bash(`echo "count=$COUNT"`), "count=2")
+	bash("unset COUNT")
+	contains(t, bash(`echo "count=${COUNT-unset}"`), "count=unset")
+
+	// Unexported variables last one call.
+	bash("LOCAL=1")
+	contains(t, bash(`echo "local=${LOCAL-unset}"`), "local=unset")
+
+	// exit and a failing command still save; cd - works across calls.
+	contains(t, bash("cd deeper && export AFTER=1 && exit 3"), "[exit code 3]")
+	contains(t, bash(`basename "$PWD"; echo "after=$AFTER"`), "deeper", "after=1")
+	contains(t, bash(`cd - >/dev/null && basename "$PWD"`), "sub")
+
+	// cwd runs one call elsewhere: the session stays where it was.
+	other := t.TempDir()
+	out = bash("pwd && export FROM_CWD=1 && cd ..", "cwd", other)
+	if !sameDirOutput(firstLine(out), other) {
+		t.Errorf("cwd: %q", out)
+	}
+	contains(t, out, "cwd was given")
+	contains(t, bash(`basename "$PWD"; echo "from=$FROM_CWD"`), "sub", "from=1")
+
+	// The session's state is in its own files, values out of session.json.
+	b, err := os.ReadFile(filepath.Join(cfg.DataDir, "sessions", id, "session.json"))
+	if err != nil || strings.Contains(string(b), "fine") {
+		t.Errorf("session.json: %s (%v)", b, err)
+	}
+	contains(t, ok(t, cs, "session_list", map[string]any{"id": id}), "GREETING")
+
+	// Another session starts fresh.
+	contains(t, sessionBash(t, cs, startSession(t, cs, "other"))(`echo "g=${GREETING-unset}"`), "g=unset")
+
+	// A removed directory sends the next call to the workspace.
+	bash("mkdir -p doomed && cd doomed")
+	if err := os.RemoveAll(filepath.Join(ws, "sub", "doomed")); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, bash("pwd"), "is gone")
+	// That call moved the session to where it ended.
+	if out := bash("pwd"); strings.Contains(out, "is gone") || !sameDirOutput(firstLine(out), ws) {
+		t.Errorf("the call after the fallback: %q", out)
+	}
+
+	// Closed during a call (from another server): nothing is saved, the
+	// variables stay deleted.
+	calls := filepath.Join(cfg.DataDir, "sessions", id, "calls")
+	result := make(chan string, 1)
+	go func() {
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "bash",
+			Arguments: map[string]any{"session": id, "command": "sleep 3; export LATE=secret"}})
+		if err != nil {
+			result <- err.Error()
+			return
+		}
+		var b strings.Builder
+		for _, c := range res.Content {
+			if tc, ok := c.(*mcp.TextContent); ok {
+				b.WriteString(tc.Text)
+			}
+		}
+		result <- b.String()
+	}()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if e, _ := os.ReadDir(calls); len(e) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the call did not start")
+		}
+	}
+	ok(t, connect(t, cfg), "session_close", map[string]any{"session": id})
+	contains(t, <-result, "closed during this call")
+	for _, f := range []string{"env", "env.sh"} {
+		if _, err := os.Stat(filepath.Join(cfg.DataDir, "sessions", id, f)); err == nil {
+			t.Errorf("%s kept after a close during a call", f)
+		}
+	}
+}
+
+// TestSessionShellGuards runs the commands that could trip the session
+// shell's save, in every POSIX shell here.
+func TestSessionShellGuards(t *testing.T) {
+	needShell(t)
+	shells := [][]string{defaultShell()}
+	for _, sh := range []string{"sh", "dash"} {
+		if have(sh) {
+			shells = append(shells, []string{sh, "-c"})
+		}
+	}
+	for _, shell := range shells {
+		t.Run(shell[0], func(t *testing.T) {
+			cfg := statefulConfig(t)
+			cfg.Shell = shell
+			cs := connect(t, cfg)
+			// fresh runs cmd in a new session and returns the session's
+			// variables (names) and directory afterwards, with the output.
+			fresh := func(cmd string) (out, exports, after string) {
+				t.Helper()
+				id := startSession(t, cs, "guard")
+				bash := sessionBash(t, cs, id)
+				out = bash(cmd)
+				exports = ok(t, cs, "session_list", map[string]any{"id": id})
+				after = bash(`echo "dir=$(basename "$PWD")"`)
+				return out, exports, after
+			}
+			exportsOnly := func(detail string, want ...string) {
+				t.Helper()
+				var line string
+				for _, l := range strings.Split(detail, "\n") {
+					if strings.HasPrefix(l, "exports:") {
+						line = strings.TrimSpace(strings.TrimPrefix(l, "exports:"))
+					}
+				}
+				if got := strings.Fields(line); !slices.Equal(got, want) {
+					t.Errorf("session keeps %v, want %v\n%s", got, want, detail)
+				}
+			}
+			for _, c := range []struct{ name, cmd string }{
+				{"IFS", "IFS=:; export C=1"},
+				{"empty IFS", "IFS=; export C=1"},
+				{"set -a", "set -a; C=1"},
+				{"set -C", "set -C; export C=1"},
+				{"set -eu", "set -eu; export C=1; false"},
+				{"umask", "umask 777; export C=1"},
+				{"user functions", "dump() { echo DUMP; }; save() { echo SAVE; }; export C=1"},
+				{"broken PATH", "export C=1; PATH=/nonexistent"},
+				{"user EXIT trap", "trap 'echo cleanup' EXIT; export C=1"},
+			} {
+				out, exports, _ := fresh(c.cmd)
+				want := []string{"C"}
+				if c.name == "broken PATH" {
+					want = []string{"C", "PATH"}
+				}
+				if strings.Contains(out, "DUMP") || strings.Contains(out, "SAVE") || strings.Contains(out, "not saved") {
+					t.Errorf("%s: %s", c.name, out)
+				}
+				exportsOnly(exports, want...)
+			}
+
+			// set -x traces the command, not the save (which would print
+			// every variable's value).
+			out, _, _ := fresh("export SECRETISH=1; set -x; true")
+			if strings.Contains(out, "printf") || strings.Contains(out, "PATH=") || strings.Contains(out, "__gomcp") {
+				t.Errorf("set -x traced the save:\n%s", out)
+			}
+
+			// Names the wrapper uses are the command's own.
+			_, exports, _ := fresh("export n=5 v=7 rc=1")
+			exportsOnly(exports, "n", "rc", "v")
+
+			// The command's traps and settings stay its own: its EXIT trap
+			// runs with its umask, and its ERR trap (bash) fires once.
+			out, _, _ = fresh(`umask 022; trap 'echo "exit umask=$(umask)"' EXIT; true`)
+			contains(t, out, "exit umask=0022")
+			if strings.HasPrefix(filepath.Base(shell[0]), "bash") {
+				out, _, _ = fresh(`trap 'echo "err: $BASH_COMMAND"' ERR; false`)
+				if n := strings.Count(out, "err:"); n != 1 || strings.Contains(out, "gomcp") {
+					t.Errorf("the ERR trap fired %d times:\n%s", n, out)
+				}
+				// An exported array reaches no program: it is not kept.
+				_, exports, _ = fresh("declare -ax ARR=(one two); export C=1")
+				exportsOnly(exports, "C")
+			}
+
+			// Globbing works, the positional parameters are empty, and line
+			// numbers are the command's own.
+			out, _, _ = fresh("touch a.txt b.txt; echo *.txt; echo \"args=$#\"\nnosuchcommand_x")
+			contains(t, out, "a.txt b.txt", "args=0")
+			if !strings.Contains(out, "line 2") && !strings.Contains(out, ": 2:") { // bash, dash
+				t.Errorf("the error is not on line 2:\n%s", out)
+			}
+
+			// exit saves, with its status; a cd is kept.
+			out, exports, after := fresh("mkdir d && cd d && export C=1 && exit 3")
+			contains(t, out, "[exit code 3]")
+			contains(t, exports, " C")
+			if runtime.GOOS != "windows" || shell[0] != "dash" { // MSYS dash has no pwd -W: it cannot name the directory
+				contains(t, after, "dir=d")
+			}
+		})
+	}
+}
+
+// TestSessionLogin: a login profile that changes directory does not move
+// the session, and ~/.bash_logout runs only when the command exits.
+func TestSessionLogin(t *testing.T) {
+	needShell(t)
+	if filepath.Base(defaultShell()[0]) != "bash" && filepath.Base(defaultShell()[0]) != "bash.exe" {
+		t.Skip("not bash -l")
+	}
+	home := t.TempDir()
+	marker := filepath.Join(home, "logout-ran")
+	profile := "cd /\n"
+	logout := "echo x >> '" + filepath.ToSlash(marker) + "'\n"
+	if err := os.WriteFile(filepath.Join(home, ".bash_profile"), []byte(profile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".bash_logout"), []byte(logout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	cfg := statefulConfig(t)
+	cs := connect(t, cfg)
+	id := startSession(t, cs, "login")
+	bash := sessionBash(t, cs, id)
+	if out := bash("pwd"); !sameDirOutput(firstLine(out), filepath.Join(cfg.WorkspaceDir, id)) || strings.Contains(out, "session cwd") {
+		t.Errorf("the profile's cd moved the call: %q", out)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error(".bash_logout ran for a command that did not exit")
+	}
+	bash("exit 0")
+	if _, err := os.Stat(marker); err != nil {
+		t.Error(".bash_logout did not run for exit")
+	}
+}
+
+func TestSessionTimeoutSaves(t *testing.T) {
+	needShell(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no SIGTERM: a timed-out call is killed at once")
+	}
+	cs := connect(t, statefulConfig(t))
+	id := startSession(t, cs, "timeout")
+	out := ok(t, cs, "bash", map[string]any{"session": id, "command": "cd / && export SLOW=1 && sleep 30", "timeout": 1})
+	contains(t, out, "killed after")
+	contains(t, ok(t, cs, "bash", map[string]any{"session": id, "command": `echo "$PWD slow=$SLOW"`}), "/ slow=1")
+}
+
+func TestSessionNotSaved(t *testing.T) {
+	needShell(t)
+	cs := connect(t, statefulConfig(t))
+	id := startSession(t, cs, "exec")
+	bash := sessionBash(t, cs, id)
+	contains(t, bash("export LOST=1; exec true"), "not saved")
+	contains(t, bash(`echo "lost=${LOST-unset}"`), "lost=unset")
+}
+
+func TestSessionJob(t *testing.T) {
+	needShell(t)
+	backends := []string{"pipe"}
+	if runtime.GOOS != "windows" && have("tmux") {
+		backends = append(backends, "tmux")
+	}
+	for _, backend := range backends {
+		t.Run(backend, func(t *testing.T) {
+			cfg := statefulConfig(t)
+			cfg.JobBackend = backend
+			cfg.TmuxSocket = fmt.Sprintf("gomcp-test-%d", time.Now().UnixNano())
+			if backend == "tmux" {
+				t.Cleanup(func() { _ = exec.Command("tmux", "-L", cfg.TmuxSocket, "kill-server").Run() })
+			}
+			cs := connect(t, cfg)
+			id := startSession(t, cs, "jobs")
+			job := func(command string) int {
+				out := ok(t, cs, "bash", map[string]any{"session": id, "command": command, "background": true})
+				m := regexp.MustCompile(`background job (\d+)`).FindStringSubmatch(out)
+				if m == nil {
+					t.Fatalf("no job id: %s", out)
+				}
+				return atoi(t, m[1])
+			}
+			ok(t, cs, "bash", map[string]any{"session": id, "command": "mkdir -p jobdir && cd jobdir && export JOBVAR=seen"})
+			j := job(`echo "var=$JOBVAR id=$GOMCP_SESSION"; basename "$PWD"`)
+			out := ok(t, cs, "job_output", map[string]any{"session": id, "id": j, "offset": 0, "wait": 10, "wait_for": "jobdir"})
+			contains(t, out, "var=seen", "id="+id, "jobdir")
+			// Every session sees every job.
+			id2 := startSession(t, cs, "other")
+			contains(t, ok(t, cs, "job_list", map[string]any{"session": id2}), "SESSION", id)
+			if runtime.GOOS == "windows" {
+				return // no signals there
+			}
+			// The command is the job's process, as without sessions: a
+			// signal it handles does not end the job.
+			j = job(`trap 'echo got-usr1' USR1; echo ready; while :; do sleep 0.1; done`)
+			ok(t, cs, "job_output", map[string]any{"session": id, "id": j, "offset": 0, "wait": 10, "wait_for": "ready"})
+			contains(t, ok(t, cs, "job_kill", map[string]any{"session": id, "id": j, "signal": "USR1"}), "now running")
+			ok(t, cs, "job_output", map[string]any{"session": id, "id": j, "wait": 10, "wait_for": "got-usr1"})
+			ok(t, cs, "job_kill", map[string]any{"session": id, "id": j, "signal": "KILL"})
+		})
+	}
+}
+
+func TestSessionAudit(t *testing.T) {
+	a := &memAudit{}
+	cfg := statefulConfig(t)
+	cfg.Audit = a
+	cs := connect(t, cfg)
+	id := startSession(t, cs, "audit")
+	ok(t, cs, "list_directory", map[string]any{"session": id})
+	fails(t, cs, "list_directory", map[string]any{"session": "s0a1b2c3d4e5f"}, "no session")
+	recs, _ := a.Query(context.Background(), AuditQuery{})
+	seen := map[string]bool{}
+	for _, r := range recs {
+		switch {
+		case r.Tool == "session_start" && r.AgentSession == id:
+			seen["start"] = true
+		case r.Tool == "list_directory" && r.AgentSession == id && r.OK:
+			seen["call"] = true
+			if strings.Contains(r.Args, "session") {
+				t.Errorf("record args hold the session: %+v", r)
+			}
+		case r.Tool == "list_directory" && r.AgentSession == "s0a1b2c3d4e5f" && !r.OK:
+			seen["refused"] = true
+		}
+	}
+	if len(seen) != 3 {
+		t.Fatalf("records %v of %+v", seen, recs)
+	}
+	contains(t, ok(t, cs, "audit_log", map[string]any{"session": id, "in_session": id}), "SESSION", id, "list_directory", "session_start")
+}
+
+func sameDirOutput(out, dir string) bool {
+	got := strings.TrimSpace(out)
+	if runtime.GOOS == "windows" {
+		// MSYS prints /c/...: compare the last element.
+		return strings.EqualFold(filepath.Base(filepath.FromSlash(got)), filepath.Base(dir))
+	}
+	a, _ := filepath.EvalSymlinks(got)
+	b, _ := filepath.EvalSymlinks(dir)
+	return a == b
+}
+
+func firstLine(s string) string {
+	l, _, _ := strings.Cut(s, "\n")
+	return l
+}
+
+func atoi(t *testing.T, s string) int {
+	t.Helper()
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}

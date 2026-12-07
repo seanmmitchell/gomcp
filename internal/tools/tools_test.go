@@ -100,7 +100,8 @@ func TestToolList(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	want := slices.Clone(Names)
+	// The session tools are for stateful mode (see TestSessionToolsPerMode).
+	want := slices.DeleteFunc(slices.Clone(Names), func(n string) bool { return strings.HasPrefix(n, "session_") })
 	slices.Sort(want)
 	if !slices.Equal(names, want) || len(names) != 20 {
 		t.Fatalf("tools = %v, want the 20 %v", names, want)
