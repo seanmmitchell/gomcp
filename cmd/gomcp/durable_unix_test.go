@@ -310,4 +310,10 @@ exec "$GOMCP_TMUX" "$@"
 	}
 	call(t, cs, "job_kill", map[string]any{"id": id, "remove": true}, false)
 	call(t, cs, "job_output", args, true)
+	// The independent worker remains up after the records are removed.
+	// Its retained panes must be gone as well.
+	sessions, err := exec.CommandContext(ctx, realTmux, "-N", "-S", socket, "list-sessions", "-F", "#{session_name}").CombinedOutput()
+	if err != nil || strings.TrimSpace(string(sessions)) != "" {
+		t.Fatalf("sessions remaining on the worker: %q, %v", sessions, err)
+	}
 }

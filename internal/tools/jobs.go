@@ -485,7 +485,9 @@ func (m *jobManager) launch(ctx context.Context, j jobMeta, argv []string, limit
 				return jobMeta{}, err
 			}
 		}
-		m.removeFiles(j)
+		if cleanupErr := m.removeFiles(j); cleanupErr != nil {
+			return jobMeta{}, errors.Join(err, fmt.Errorf("cleaning up job %d: %w", j.ID, cleanupErr))
+		}
 		return jobMeta{}, err
 	}
 	if !j.Durable {
@@ -709,6 +711,7 @@ type jobState struct {
 	// take it for ended. job_kill with remove deletes a pipe job's files
 	// (touching no process) and refuses a tmux job.
 	Unknown bool
+	Removed bool   // a previously observed durable job has been removed
 	Exit    *int   // set when the exit code is known
 	PID     int    // the process group to signal while Running
 	Text    string // e.g. "running", "exited 0", "killed"
@@ -718,7 +721,7 @@ type jobState struct {
 // time limit.
 func (m *jobManager) state(ctx context.Context, j jobMeta) jobState {
 	st := m.endState(ctx, j)
-	if !st.Running && !st.Unknown {
+	if !st.Running && !st.Unknown && !st.Removed {
 		if b, err := os.ReadFile(m.path(j.ID, ".expired")); err == nil {
 			st.Text += "; stopped at its time limit of " + strings.TrimSpace(string(b))
 		}
@@ -729,27 +732,27 @@ func (m *jobManager) state(ctx context.Context, j jobMeta) jobState {
 // endState is the job's status from its exit file, or else from tmux or
 // the process table.
 func (m *jobManager) endState(ctx context.Context, j jobMeta) jobState {
-	if owner := j.Launcher; owner != nil {
-		// A wait may have loaded the reservation before the launch decision.
-		// Observe the owner first, then the decision: it can commit and die
-		// between the two, but a dead launcher can never commit afterwards.
+	if j.Durable {
+		// A long-running call may span publication, removal, or ID reuse.
+		// Observe the owner before loading the decision: a dead launcher
+		// cannot subsequently commit, but a live one can commit and exit.
 		var nsErr error
 		active := false
-		if !j.aborted {
+		if owner := j.Launcher; owner != nil && !j.aborted {
 			nsErr = m.checkJobNamespace(ctx, j)
 			active = nsErr == nil && owner.alive()
 		}
 		current, err := m.load(j.ID)
 		if errors.Is(err, errNoJob) {
-			return jobState{Text: "removed"}
+			return jobState{Removed: true, Text: "removed"}
 		}
 		if err != nil {
 			return jobState{Unknown: true, Text: "unknown (" + err.Error() + ")"}
 		}
-		if !current.Started.Equal(j.Started) {
-			return jobState{Text: "removed"}
+		if !current.Durable || !current.Started.Equal(j.Started) {
+			return jobState{Removed: true, Text: "removed"}
 		}
-		if current.Launcher != nil {
+		if current.Launcher != nil && j.Launcher != nil {
 			if !current.aborted && nsErr != nil {
 				return jobState{Unknown: true, Text: "unknown (" + nsErr.Error() + ")"}
 			}
@@ -758,7 +761,9 @@ func (m *jobManager) endState(ctx context.Context, j jobMeta) jobState {
 			}
 			return jobState{Text: "interrupted during startup (task did not run)"}
 		}
-		j = current
+		if current.Launcher == nil {
+			j = current
+		}
 	}
 	if st, ok := m.exitState(j); ok {
 		return st
@@ -999,6 +1004,9 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	)
 	for {
 		st = m.state(ctx, j) // before reading, so the final output is included
+		if st.Removed {
+			return "", fmt.Errorf("job %d was removed", j.ID)
+		}
 		if !st.Running && j.Backend == "tmux" {
 			m.settleLog(ctx, j)
 		}
@@ -1291,6 +1299,9 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 		return "", fmt.Errorf("signal must be one of %s", strings.Join(signals, ", "))
 	}
 	st := m.state(ctx, j)
+	if st.Removed {
+		return fmt.Sprintf("job %d was already removed", j.ID), nil
+	}
 	if st.Unknown {
 		// Never signal a process that may not be the job. A pipe job's
 		// record can still be removed: that deletes only its files and
@@ -1299,7 +1310,9 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 		if !remove || j.Backend == "tmux" {
 			return "", errors.New(msg + " or removed")
 		}
-		m.removeFiles(j)
+		if err := m.removeFiles(j); err != nil {
+			return "", fmt.Errorf("%s; removing its files: %w", msg, err)
+		}
 		return msg + "; removed its record and output (its process, if any, was not touched)", nil
 	}
 	msg := ""
@@ -1339,7 +1352,9 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 		if st.Running || st.Unknown {
 			return msg, errors.New(msg + "; not removed while it may still run")
 		}
-		m.removeJob(ctx, j)
+		if err := m.removeJob(ctx, j); err != nil {
+			return "", fmt.Errorf("%s; removing job: %w", msg, err)
+		}
 		msg += "; removed its session and output"
 	}
 	return msg, nil
@@ -1414,69 +1429,120 @@ func groupMembers(ctx context.Context, pgid int) ([]int, error) {
 	return pids, nil
 }
 
-func (m *jobManager) removeJob(ctx context.Context, j jobMeta) {
+func (m *jobManager) removeJob(ctx context.Context, j jobMeta) error {
 	// Only the job's own session is ended: one of the same name may belong
 	// to another gomcp on the same tmux socket. Its mark says so even when
 	// the job's pane was closed and a pane a person added remains; a job
 	// from before sessions were marked is matched by its pane.
-	if j.Backend == "tmux" && (m.ownSession(ctx, j) || (j.Launcher == nil && m.ownPane(ctx, j) == nil)) {
-		_, _ = m.tmuxCmd(ctx, j, "kill-session", "-t", tmuxSession(j.Session))
+	if j.Backend == "tmux" {
+		var owned bool
+		if j.Durable {
+			// Durable sessions are marked at creation. Query the exact
+			// session even if the job's pane has already been closed.
+			out, err := m.tmuxCmd(ctx, j, "display-message", "-p", "-t", tmuxPane(j.Session), "#{session_name} #{"+tmuxOwner+"}")
+			if err != nil && !tmuxNoSession(err) {
+				return fmt.Errorf("checking durable session %s: %w", j.Session, err)
+			}
+			owned = err == nil && strings.TrimSpace(out) == j.Session+" "+m.ownerMark(j.ID)
+		} else {
+			owned = m.ownSession(ctx, j) || m.ownPane(ctx, j) == nil
+		}
+		if owned {
+			if _, err := m.tmuxCmd(ctx, j, "kill-session", "-t", tmuxSession(j.Session)); err != nil && !tmuxNoSession(err) {
+				return err
+			}
+		}
 	}
-	m.removeFiles(j)
+	return m.removeFiles(j)
 }
 
-func (m *jobManager) removeFiles(j jobMeta) {
+// Another server may already have removed an artifact during cleanup.
+func removeIfPresent(path string) error {
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func (m *jobManager) removeFiles(j jobMeta) error {
 	id := j.ID
 	// Not while advanceMark writes the read mark, which it would leave behind.
 	m.marks.Lock()
 	defer m.marks.Unlock()
 	if j.Durable {
 		current, err := readJobRecord(m.path(id, ".json"))
-		if err != nil || current.ID != id || !current.Durable || !current.Started.Equal(j.Started) {
-			return
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
 		}
-		if err := os.Remove(m.launchPath(j) + ".pending"); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return
+		if err != nil {
+			return err
+		}
+		if current.ID != id || !current.Durable || !current.Started.Equal(j.Started) {
+			return fmt.Errorf("job ID %d now belongs to another job", id)
+		}
+		if err := removeIfPresent(m.launchPath(j) + ".pending"); err != nil {
+			return err
 		}
 	}
 	for _, ext := range []string{".log", ".exit", ".read", ".expired"} {
-		_ = os.Remove(m.path(id, ext))
+		if err := removeIfPresent(m.path(id, ext)); err != nil {
+			return err
+		}
 	}
-	// Remove temporary job files left by a crash.
-	entries, _ := os.ReadDir(m.dir)
+	// Leave the reservation discoverable for a retry if any cleanup fails.
+	entries, err := os.ReadDir(m.dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	for _, e := range entries {
 		for _, suffix := range []string{".read.*.tmp", ".json.*.tmp", ".*.launch.*.tmp"} {
 			if match, _ := filepath.Match(strconv.Itoa(id)+suffix, e.Name()); match {
-				_ = os.Remove(filepath.Join(m.dir, e.Name()))
+				if err := removeIfPresent(filepath.Join(m.dir, e.Name())); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	// Keep the decision for as long as its reservation is visible. If
 	// removal is interrupted, a committed job must never look unstarted.
-	if err := os.Remove(m.path(id, ".json")); err == nil && j.Durable {
-		m.clearOrphanDecision(m.launchPath(j))
+	if err := removeIfPresent(m.path(id, ".json")); err != nil {
+		return err
 	}
+	if j.Durable {
+		return m.clearOrphanDecision(m.launchPath(j))
+	}
+	return nil
 }
 
 // A decision is installed after the reservation. Read them in that order so
 // a concurrent launch cannot be mistaken for an interrupted removal.
-func (m *jobManager) clearOrphanDecision(path string) {
+func (m *jobManager) clearOrphanDecision(path string) error {
 	decision, err := readJobRecord(path)
-	if err != nil || !decision.Durable || m.launchPath(decision) != path {
-		return
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !decision.Durable || m.launchPath(decision) != path {
+		return nil
 	}
 	current, err := readJobRecord(m.path(decision.ID, ".json"))
-	if !errors.Is(err, os.ErrNotExist) && (err != nil || current.Started.Equal(decision.Started)) {
-		return
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err == nil && current.Started.Equal(decision.Started) {
+		return nil
 	}
 	// Earlier launchers did not use a revocable source file. Keep their
 	// abort in place until they can no longer try to publish.
 	if !decision.guarded && decision.Launcher != nil {
 		if m.checkJobNamespace(context.Background(), decision) != nil || decision.Launcher.alive() {
-			return
+			return nil
 		}
 	}
-	_ = os.Remove(path)
+	return removeIfPresent(path)
 }
 
 func (m *jobManager) reapOrphanDecisions() {

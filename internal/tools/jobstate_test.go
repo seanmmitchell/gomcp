@@ -688,7 +688,9 @@ func TestDurableDecisionOutlivesReservation(t *testing.T) {
 	if err := os.Remove(m.launchPath(j) + ".pending"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("cleanup must get past the pending-file check: %v", err)
 	}
-	m.removeFiles(committed)
+	if err := m.removeFiles(committed); err == nil {
+		t.Fatal("removal reported success with the reservation still locked")
+	}
 	if got, err := m.load(j.ID); err != nil || got.Pane != committed.Pane || got.Launcher != nil {
 		t.Fatalf("after failed unlink, got %+v, %v", got, err)
 	}
@@ -696,11 +698,49 @@ func TestDurableDecisionOutlivesReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	unblock = nil
-	m.removeFiles(committed)
+	if err := m.removeFiles(committed); err != nil {
+		t.Fatal(err)
+	}
 	for _, path := range []string{record, m.launchPath(j)} {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("after retry, stat %s: %v", path, err)
 		}
+	}
+}
+
+// job_kill must not acknowledge removal before the files are gone.
+func TestJobKillReportsRemovalFailure(t *testing.T) {
+	m := newJobManager(t.TempDir(), "unused", "pipe", nil)
+	j := jobMeta{ID: 1, Backend: "pipe", Started: time.Now()}
+	if err := m.save(j); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.path(j.ID, ".exit"), []byte("0"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// A nonempty directory makes deleting this artifact fail on every OS.
+	logPath := m.path(j.ID, ".log")
+	if err := os.Mkdir(logPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	blocker := filepath.Join(logPath, "blocker")
+	if err := os.WriteFile(blocker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if msg, err := m.kill(t.Context(), j, "", true); err == nil || !strings.Contains(err.Error(), logPath) {
+		t.Fatalf("failed removal returned %q, %v", msg, err)
+	}
+	if got, err := m.load(j.ID); err != nil || !got.Started.Equal(j.Started) {
+		t.Fatalf("lost the record needed to retry: %+v, %v", got, err)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.kill(t.Context(), j, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.load(j.ID); !errors.Is(err, errNoJob) {
+		t.Fatalf("after successful removal: %v", err)
 	}
 }
 
@@ -793,12 +833,46 @@ func TestDurableMissingTmuxClient(t *testing.T) {
 	if _, err := m.load(j.ID); err != nil {
 		t.Fatal(err)
 	}
+	check, _, err := (&registry{jobs: m}).waitJob(waitIn{Job: j.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done, _, err := check(t.Context()); done || err != nil {
+		t.Fatalf("waiting with client missing: done=%t, err=%v", done, err)
+	}
 	if err := os.WriteFile(m.path(j.ID, ".exit"), []byte("17"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if st := m.state(t.Context(), j); st.Exit == nil || *st.Exit != 17 {
 		t.Fatalf("recorded exit without the client: %+v", st)
 	}
+	if _, err := m.kill(t.Context(), j, "", true); !errors.Is(err, errNotInstalled) {
+		t.Fatalf("removing with client missing: %v", err)
+	}
+	m.prune(t.Context())
+	if _, err := m.load(j.ID); err != nil {
+		t.Fatalf("lost record while unable to clean up the worker: %v", err)
+	}
+	// A peer with a working tmux client removes the files between polls.
+	if err := m.removeFiles(j); err != nil {
+		t.Fatal(err)
+	}
+	assertRemoved := func() {
+		t.Helper()
+		if done, seen, err := check(t.Context()); !done || seen != "job 1 removed" || err != nil {
+			t.Fatalf("after removal: done=%t, seen=%q, err=%v", done, seen, err)
+		}
+	}
+	assertRemoved()
+	next := j
+	next.Started = j.Started.Add(time.Hour)
+	if err := m.save(next); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.path(j.ID, ".exit"), []byte("9"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	assertRemoved()
 }
 
 func TestDurableOrphanDecisionRecovery(t *testing.T) {
