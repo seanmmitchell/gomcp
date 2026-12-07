@@ -23,6 +23,9 @@ func connect(t *testing.T, cfg Config) *mcp.ClientSession {
 	}
 	if cfg.TmuxSocket == "" {
 		cfg.TmuxSocket = fmt.Sprintf("gomcp-test-%d", time.Now().UnixNano())
+		if cfg.JobBackend != "pipe" {
+			killTmuxServer(t, cfg.TmuxSocket)
+		}
 	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "test"}, nil)
 	if _, err := Register(srv, cfg); err != nil {

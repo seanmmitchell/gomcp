@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -81,7 +80,7 @@ func TestJobsTmux(t *testing.T) {
 		t.Skip("needs tmux")
 	}
 	socket := fmt.Sprintf("gomcp-test-%d", os.Getpid())
-	t.Cleanup(func() { _ = exec.Command("tmux", "-L", socket, "kill-server").Run() })
+	killTmuxServer(t, socket)
 	cs := testJobs(t, Config{JobBackend: "tmux", TmuxSocket: socket}, "tmux")
 
 	// An interactive prompt: wait for it, answer it, read the screen.

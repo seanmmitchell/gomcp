@@ -202,7 +202,7 @@ func tmuxManager(t *testing.T, name string) (*jobManager, func(args ...string) (
 		t.Skip("needs tmux")
 	}
 	socket := fmt.Sprintf("gomcp-test-%s-%d", name, os.Getpid())
-	t.Cleanup(func() { _ = exec.Command("tmux", "-L", socket, "kill-server").Run() })
+	killTmuxServer(t, socket)
 	m := newJobManager(t.TempDir(), socket, "tmux", []string{"sh", "-c"})
 	if err := os.MkdirAll(m.dir, 0o700); err != nil {
 		t.Fatal(err)
