@@ -1,13 +1,18 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -19,7 +24,7 @@ type CallRecord struct {
 	Duration  time.Duration
 	Host      string
 	Tool      string
-	Args      string // the call's JSON arguments
+	Args      string // the arguments the call ran with, as JSON
 	OK        bool
 	Error     string
 	Output    string // possibly shortened by the store
@@ -27,14 +32,25 @@ type CallRecord struct {
 	Session   string // MCP session id (HTTP)
 	Remote    string // client address
 	Transport string // stdio or http
+	PID       int    // the gomcp process that ran the call
+	// State is empty for a call that ended. A call whose start was recorded
+	// but not its end is StateRunning, StateInterrupted or StateUnfinished.
+	State string
 }
+
+// The states of a call that has no result in the audit log.
+const (
+	StateRunning     = "running"     // its gomcp process is still there
+	StateInterrupted = "interrupted" // its gomcp process is gone: killed, crashed or restarted during the call, or it could not store the result
+	StateUnfinished  = "unfinished"  // the store cannot tell which (e.g. the call ran on another host)
+)
 
 // AuditQuery selects records, newest first.
 type AuditQuery struct {
 	Tool     string
 	Host     string
 	Since    time.Time
-	Failed   bool   // only failed calls
+	Failed   bool   // only calls that failed or did not finish
 	Contains string // in the arguments, output or error
 	Limit    int
 	ID       int64 // a single record
@@ -47,23 +63,71 @@ type Audit interface {
 	Query(ctx context.Context, q AuditQuery) ([]CallRecord, error)
 }
 
+// CallStarter is an Audit that records a call in two steps: Begin when it
+// starts, before the tool runs, and Finish with the result when it ends. A
+// call cut short by the death of gomcp still leaves a record of what ran.
+type CallStarter interface {
+	Begin(ctx context.Context, c CallRecord) (id int64, err error)
+	Finish(ctx context.Context, id int64, c CallRecord) error
+}
+
+// SharedAudit is an Audit that tells whether other hosts may record into
+// it too (one PostgreSQL database for several hosts) or only this one (a
+// SQLite file). audit_log keeps to this host's calls in a shared store, or
+// in one that cannot tell; in a store of this machine's own it also shows
+// the calls recorded under an earlier hostname.
+type SharedAudit interface {
+	Shared() bool
+}
+
+const (
+	// maxContains bounds audit_log's contains: the store's search costs
+	// about its length times the size of the text it searches.
+	maxContains = 512
+	// auditQueryTimeout bounds an audit_log query.
+	auditQueryTimeout = 20 * time.Second
+	// withheld stands for what audit_log does not show on a server without
+	// bash (see auditDetails).
+	withheld = "[withheld on this server]"
+)
+
+// auditWriteTimeout bounds each write of a call's record, so a slow store
+// holds a call up by about that much at its start and at its end; after a
+// start that waited it out, the end waits a fifth of it. (A variable for
+// the tests.)
+var auditWriteTimeout = 5 * time.Second
+
 type auditIn struct {
 	ID       int64  `json:"id,omitempty" jsonschema:"show one call in full: arguments, error and output"`
 	Tool     string `json:"tool,omitempty" jsonschema:"only calls of this tool"`
 	Since    string `json:"since,omitempty" jsonschema:"only calls this recent: 30m, 24h, 7d (default 7d)"`
-	Failed   bool   `json:"failed,omitempty" jsonschema:"only calls that failed"`
-	Contains string `json:"contains,omitempty" jsonschema:"only calls whose arguments, output or error contain this text"`
-	Host     string `json:"host,omitempty" jsonschema:"only calls on this host (for a database shared by several hosts)"`
+	Failed   bool   `json:"failed,omitempty" jsonschema:"only calls that failed or did not finish"`
+	Contains string `json:"contains,omitempty" jsonschema:"only calls whose arguments, output or error contain this text (at most 512 bytes)"`
+	Host     string `json:"host,omitempty" jsonschema:"only calls on this host, in an audit database shared by several hosts (other hosts only if the server allows it)"`
 	Limit    int    `json:"limit,omitempty" jsonschema:"most calls to list (default 50)"`
 }
 
 func (r *registry) addAudit() {
+	desc := "Search the audit log of tool calls made on this host by any MCP client, in this or " +
+		"earlier sessions: when, which tool, arguments, success, duration and client. Use it to see " +
+		"what was already done or changed here before acting. id shows one call in full with its output. " +
+		"A call is recorded when it starts: one without a result is RUNNING, INTERRUPTED when gomcp " +
+		"stopped during it, or UNFINISHED when that cannot be told."
+	if r.auditDetails() {
+		desc += " It shows the arguments and output of every client's calls."
+	} else {
+		desc += " This server does not run bash, so audit_log withholds the output and errors of every call " +
+			"and the arguments of " + strings.Join(Mutating, ", ") + " (commands, typed text, file contents), " +
+			"and contains is not available. For the same reason the file tools and wait_for do not open " +
+			"gomcp's data directory and audit database here, which hold them and the output of background jobs."
+	}
+	if r.cfg.AuditAllHosts {
+		desc += " host shows the calls of another host sharing the audit database."
+	}
 	add(r, &mcp.Tool{
-		Name:  "audit_log",
-		Title: "Review past tool calls",
-		Description: "Search the audit log of tool calls made on this host by any MCP client, in this or " +
-			"earlier sessions: when, which tool, arguments, success, duration and client. Use it to see " +
-			"what was already done or changed here before acting. id shows one call in full with its output.",
+		Name:        "audit_log",
+		Title:       "Review past tool calls",
+		Description: desc,
 	}, false, r.auditLog)
 }
 
@@ -87,8 +151,55 @@ func ParseSince(s string) (time.Duration, error) {
 	return d, nil
 }
 
+// auditDetails reports whether audit_log shows the output, errors and
+// arguments of every call. A server without bash (--read-only) withholds
+// them unless Config.AuditLogDetails: the calls of a full-access client on
+// the same host (sharing the data directory) hold what its own clients may
+// not read, such as sudo output, text typed into a job or written files.
+// Without them the file tools keep out of the data directory and the audit
+// database too (see private). With bash a client can read them itself.
+func (r *registry) auditDetails() bool {
+	return r.cfg.AuditLogDetails || r.enabled("bash", true)
+}
+
+// sharedAudit reports whether other hosts may record into the audit store.
+func (r *registry) sharedAudit() bool {
+	s, ok := r.cfg.Audit.(SharedAudit)
+	return !ok || s.Shared()
+}
+
+// withhold blanks what audit_log does not show without auditDetails.
+func withhold(c CallRecord) CallRecord {
+	if c.Args != "" && slices.Contains(Mutating, c.Tool) {
+		c.Args = withheld
+	}
+	if c.Error != "" {
+		c.Error = withheld
+	}
+	if c.Output != "" {
+		c.Output = withheld
+	}
+	return c
+}
+
 func (r *registry) auditLog(ctx context.Context, in auditIn) (string, error) {
+	if len(in.Contains) > maxContains {
+		return "", fmt.Errorf("contains is %d bytes long: at most %d", len(in.Contains), maxContains)
+	}
+	details := r.auditDetails()
+	if in.Contains != "" && !details {
+		// It would tell, match by match, what this server withholds.
+		return "", errors.New("contains is not available on this server: it would search the output and arguments audit_log withholds here; list calls by tool and since instead")
+	}
 	q := AuditQuery{ID: in.ID, Tool: in.Tool, Host: in.Host, Failed: in.Failed, Contains: in.Contains, Limit: in.Limit}
+	if !r.cfg.AuditAllHosts && r.sharedAudit() {
+		// In a database shared by several hosts, the other hosts' calls
+		// (their arguments and output) are not for this host's clients.
+		if in.Host != "" && in.Host != r.host {
+			return "", fmt.Errorf("audit_log shows only the calls on this host (%s)", r.host)
+		}
+		q.Host = r.host // for id too: another host's record is not found
+	}
 	if in.ID == 0 {
 		since := in.Since
 		if since == "" {
@@ -104,9 +215,19 @@ func (r *registry) auditLog(ctx context.Context, in auditIn) (string, error) {
 		}
 		q.Limit = min(q.Limit, 1000)
 	}
-	recs, err := r.cfg.Audit.Query(ctx, q)
+	qctx, cancel := context.WithTimeout(ctx, auditQueryTimeout)
+	defer cancel()
+	recs, err := r.cfg.Audit.Query(qctx, q)
 	if err != nil {
+		if ctx.Err() == nil && qctx.Err() != nil {
+			return "", fmt.Errorf("the audit query took longer than %s: narrow it with tool or since, or search for shorter text", auditQueryTimeout)
+		}
 		return "", fmt.Errorf("querying the audit log: %w", err)
+	}
+	if !details {
+		for i := range recs {
+			recs[i] = withhold(recs[i])
+		}
 	}
 	if in.ID != 0 {
 		if len(recs) == 0 {
@@ -120,24 +241,28 @@ func (r *registry) auditLog(ctx context.Context, in auditIn) (string, error) {
 	return FormatRecords(recs) + fmt.Sprintf("\n[%d calls, newest first; audit_log with id shows one in full]", len(recs)), nil
 }
 
-// FormatRecords renders records as a table, one line each.
+// FormatRecords renders records as a table, one line each. Stored values
+// are escaped (see escape), so none can break a row or add one.
 func FormatRecords(recs []CallRecord) string {
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tTIME (UTC)\tHOST\tTOOL\tRESULT\tTOOK\tCLIENT\tARGUMENTS")
 	for _, c := range recs {
-		res := "ok"
-		if !c.OK {
-			res = "FAILED"
+		took := "-"
+		if c.State == "" {
+			took = c.Duration.Round(time.Millisecond).String()
 		}
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c.ID, c.Started.UTC().Format("2006-01-02 15:04:05"), c.Host, c.Tool, res,
-			c.Duration.Round(time.Millisecond), orDash(c.Client), clipLine(strings.ReplaceAll(c.Args, "\n", `\n`), 120))
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c.ID, c.Started.UTC().Format("2006-01-02 15:04:05"),
+			orDash(escape(c.Host, false)), escape(c.Tool, false), outcome(c), took, orDash(escape(c.Client, false)),
+			clipLine(escape(c.Args, false), 120))
 	}
 	tw.Flush()
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// FormatRecord renders one record in full.
+// FormatRecord renders one record in full. Stored values are escaped (see
+// escape); the lines of a multi-line error or output are indented, so none
+// can pass for a field of the record.
 func FormatRecord(c CallRecord) string {
 	var b strings.Builder
 	field := func(k, v string) {
@@ -147,20 +272,102 @@ func FormatRecord(c CallRecord) string {
 	}
 	field("id", strconv.FormatInt(c.ID, 10))
 	field("time", c.Started.UTC().Format(time.RFC3339)+" ("+ago(c.Started)+")")
-	field("host", c.Host)
-	field("tool", c.Tool)
-	field("result", map[bool]string{true: "ok", false: "FAILED"}[c.OK])
-	field("took", c.Duration.Round(time.Millisecond).String())
-	field("client", c.Client)
-	field("remote", c.Remote)
-	field("transport", c.Transport)
-	field("session", c.Session)
-	field("arguments", c.Args)
-	field("error", c.Error)
-	if c.Output != "" {
-		b.WriteString("output:\n" + c.Output)
+	field("host", escape(c.Host, false))
+	field("tool", escape(c.Tool, false))
+	res := outcome(c)
+	pid := "gomcp"
+	if c.PID > 0 {
+		pid = fmt.Sprintf("gomcp (pid %d)", c.PID)
+	}
+	switch c.State {
+	case "":
+	case StateRunning:
+		res += ": no result yet; " + pid + " is still running it, or has yet to store its result"
+	case StateInterrupted:
+		res += ": no result; " + pid + " stopped before the call ended (killed, crashed or restarted), or before it could store the result"
+	default:
+		res += ": no result was recorded; the call is still running, or " + pid + " stopped during it or could not store the result"
+	}
+	field("result", res)
+	if c.State == "" {
+		field("took", c.Duration.Round(time.Millisecond).String())
+	}
+	field("client", escape(c.Client, false))
+	field("remote", escape(c.Remote, false))
+	field("transport", escape(c.Transport, false))
+	field("session", escape(c.Session, false))
+	field("arguments", escape(c.Args, false))
+	if c.Error != "" {
+		field("error", indent(escape(c.Error, true), strings.Repeat(" ", 11)))
+	}
+	if out := strings.TrimRight(escape(c.Output, true), "\n"); out != "" {
+		b.WriteString("output:\n" + indent("  "+out, "  "))
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// outcome names the result of a call: ok, FAILED, or its state in capitals.
+func outcome(c CallRecord) string {
+	switch {
+	case c.State != "":
+		return strings.ToUpper(c.State)
+	case c.OK:
+		return "ok"
+	}
+	return "FAILED"
+}
+
+// indent puts pad in front of every line of s but the first.
+func indent(s, pad string) string {
+	return strings.ReplaceAll(s, "\n", "\n"+pad)
+}
+
+// escape makes a stored value safe to print. Control characters (C0, DEL
+// and C1: ESC, CR, TAB, BEL, ...), Unicode format characters (bidi
+// overrides and isolates, zero-width marks), line and paragraph separators,
+// other non-printing characters and invalid UTF-8 are written as Go escapes
+// such as \x1b, \t or \u202e. So a value cannot break a row, pass for a
+// field or another record, or reach a terminal as an escape sequence. With
+// multiline, line breaks (\n and \r\n) are kept as \n.
+func escape(s string, multiline bool) string {
+	clean := true
+	for _, r := range s {
+		if !strconv.IsPrint(r) && (r != '\n' || !multiline) || r == utf8.RuneError {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, n := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && n == 1:
+			fmt.Fprintf(&b, `\x%02x`, s[i])
+		case multiline && r == '\n':
+			b.WriteByte('\n')
+		case multiline && r == '\r' && strings.HasPrefix(s[i+1:], "\n"):
+			// a CRLF line end: the \n that follows breaks the line
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case strconv.IsPrint(r):
+			b.WriteString(s[i : i+n])
+		case r < utf8.RuneSelf:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		case r <= 0xFFFF:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			fmt.Fprintf(&b, `\U%08x`, r)
+		}
+		i += n
+	}
+	return b.String()
 }
 
 func orDash(s string) string {
@@ -168,4 +375,149 @@ func orDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// callArgs returns the arguments a call runs with as JSON: in, the input
+// the tool gets (decoded by the SDK), encoded again. So the audit record and
+// the log show what ran, whatever key order, spacing or escapes the client
+// sent, and a search finds it. Arguments that give a key twice are refused
+// (the decoder keeps the last one, a reader of the raw text may see the
+// first); the error comes with the raw arguments to record.
+func callArgs(req *mcp.CallToolRequest, in any) (string, error) {
+	var raw []byte
+	if req != nil && req.Params != nil {
+		raw = req.Params.Arguments
+	}
+	if err := uniqueKeys(raw); err != nil {
+		return string(raw), err
+	}
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(in); err != nil {
+		return string(raw), fmt.Errorf("encoding the arguments: %w", err)
+	}
+	return strings.TrimSuffix(b.String(), "\n"), nil
+}
+
+// uniqueKeys checks that no JSON object in raw, at any depth, has a key
+// twice, after unescaping: "a" and its escaped form are the same key.
+func uniqueKeys(raw []byte) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var dup *string
+	var value func() error
+	value = func() error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch tok {
+		case json.Delim('{'):
+			seen := map[string]bool{}
+			for dec.More() {
+				k, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				key, _ := k.(string)
+				if seen[key] {
+					dup = &key
+					return errors.New("duplicate key")
+				}
+				seen[key] = true
+				if err := value(); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token()
+			return err
+		case json.Delim('['):
+			for dec.More() {
+				if err := value(); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token()
+			return err
+		}
+		return nil
+	}
+	err := value()
+	switch {
+	case dup != nil:
+		return fmt.Errorf("the arguments have the key %q twice: send each key once", clipLine(*dup, 64))
+	case err != nil:
+		return fmt.Errorf("reading the arguments: %w", err)
+	}
+	return nil
+}
+
+// auditCall is the audit record of one call, from its start to its end.
+// A nil *auditCall (no audit store) records nothing.
+type auditCall struct {
+	r   *registry
+	rec CallRecord
+	id  int64 // of the start record, 0 if there is none
+	// hung is set when recording the start waited out its deadline.
+	hung bool
+	// err refuses the call: its start could not be recorded and the
+	// server requires every call to be (Config.AuditRequired).
+	err error
+}
+
+// finish records the end of the call: it completes the start record, or
+// stores the whole call when there is none (the store records calls in one
+// step, the call was refused before it started, or recording the start
+// failed). A failure is logged with what ran, never returned: by now the
+// call has run.
+func (a *auditCall) finish(elapsed time.Duration, out string, callErr error) {
+	if a == nil || a.err != nil {
+		return // refused: the store failed just now, and the log has the call
+	}
+	c := a.rec
+	c.Duration, c.OK, c.Output = elapsed, callErr == nil, out
+	if callErr != nil {
+		c.Error = callErr.Error()
+	}
+	audit := a.r.cfg.Audit
+	timeout := auditWriteTimeout
+	if a.hung {
+		// The store hung when the call started: do not hold the call up
+		// as long again now.
+		timeout /= 5
+	}
+	_, err := retryOnce(timeout, func(ctx context.Context) error {
+		if s, ok := audit.(CallStarter); ok && a.id != 0 {
+			return s.Finish(ctx, a.id, c)
+		}
+		return audit.Record(ctx, c)
+	})
+	if err != nil {
+		a.r.cfg.Logger.Warn("audit: recording the call failed", "tool", c.Tool, "args", clip(c.Args, 512),
+			"ok", c.OK, "client", c.Client, "remote", c.Remote, "record", a.id, "error", err)
+	}
+}
+
+// retryOnce runs write with a deadline of timeout, and once more after a
+// short pause if it failed fast (a busy database, a dropped connection). A
+// write that waited out its deadline is not tried again, and hung is set.
+// A write that failed may have been stored all the same (the database got
+// it, its reply was lost): the retry then stores it twice, which beats not
+// at all. A second start record never gets its result and shows as
+// unfinished, a second whole record as a second call.
+func retryOnce(timeout time.Duration, write func(context.Context) error) (hung bool, err error) {
+	for attempt := 1; ; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		start := time.Now()
+		err = write(ctx)
+		hung = err != nil && ctx.Err() != nil
+		cancel()
+		if err == nil || hung || attempt == 2 || time.Since(start) >= time.Second {
+			return hung, err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }

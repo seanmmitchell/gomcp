@@ -26,7 +26,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -37,10 +36,13 @@ import (
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// catchSignals also keeps SIGPIPE from killing gomcp, so a write to a
+	// stdout or stderr the client has closed fails with EPIPE instead.
+	ctx, stop := signal.NotifyContext(context.Background(), catchSignals()...)
 	go func() {
 		// After the first signal restore the default behaviour, so a second
-		// Ctrl-C terminates immediately instead of waiting for shutdown.
+		// Ctrl-C or TERM terminates immediately instead of waiting for
+		// shutdown (a second hangup is ignored).
 		<-ctx.Done()
 		stop()
 	}()
@@ -97,6 +99,7 @@ Usage:
   gomcp [serve] [flags]   serve MCP on stdio (default) or HTTP (--http)
   gomcp tools [flags]     list the tools and whether the flags enable them
   gomcp audit [flags]     search the audit log of tool calls
+  gomcp audit migrate     create or upgrade the audit schema (as its owner)
   gomcp token             print a random bearer token for --token-file
   gomcp version           print the version
 
@@ -108,8 +111,9 @@ Run "gomcp serve -h" for the serve flags and their GOMCP_* variables.
 type options struct {
 	http, token, tokenFile, allowedHosts, tlsCert, tlsKey   string
 	name, instructions, instructionsFile, instructionsExtra string
-	shell, disable, logLevel                                string
+	shell, disable, logLevel, waitHosts                     string
 	readOnly, sudo                                          bool
+	auditRequired, auditAllHosts, auditLogDetails           bool
 	maxOutput                                               int
 	defaultTimeout, maxTimeout                              time.Duration
 	state
@@ -121,6 +125,7 @@ type state struct {
 	dataDir, tmuxSocket, jobBackend              string
 	auditDB, auditDSN, auditDSNFile, auditRetain string
 	auditOutput                                  int
+	auditMigrate                                 bool
 }
 
 // addStateFlags declares the data directory and audit database flags.
@@ -132,6 +137,7 @@ func addStateFlags(fs *flag.FlagSet, s *state) {
 	str(&s.auditDB, "audit-db", "GOMCP_AUDIT_DB", "sqlite", "audit database: sqlite, postgres or off")
 	str(&s.auditDSN, "audit-dsn", "GOMCP_AUDIT_DSN", "", "SQLite file (default <data-dir>/audit.db) or PostgreSQL URL; prefer --audit-dsn-file for passwords")
 	str(&s.auditDSNFile, "audit-dsn-file", "GOMCP_AUDIT_DSN_FILE", "", "file holding the audit DSN")
+	fs.BoolVar(&s.auditMigrate, "audit-migrate", envBoolOr("GOMCP_AUDIT_MIGRATE", true), "create and upgrade the audit schema on start; false only checks it, for a database role that may not change it (GOMCP_AUDIT_MIGRATE)")
 }
 
 // flagSet declares the serve flags with defaults from the environment.
@@ -153,6 +159,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.instructionsExtra, "instructions-extra", "GOMCP_INSTRUCTIONS_EXTRA", "", "text appended to the instructions, e.g. site notes")
 	str(&o.shell, "shell", "GOMCP_SHELL", "", `command the bash tool runs commands with (default "bash -lc", else "sh -c")`)
 	str(&o.disable, "disable", "GOMCP_DISABLE", "", "comma-separated tools to turn off")
+	str(&o.waitHosts, "wait-hosts", "GOMCP_WAIT_HOSTS", "", "comma-separated destinations wait_for port and url may reach besides this host: IP addresses, CIDRs, host names or * for any (default: this host only)")
 	str(&o.logLevel, "log-level", "GOMCP_LOG_LEVEL", "info", "debug, info, warn or error (logs go to stderr)")
 	str(&o.tmuxSocket, "tmux-socket", "GOMCP_TMUX_SOCKET", "gomcp", "tmux server name (tmux -L) background jobs run on")
 	str(&o.jobBackend, "job-backend", "GOMCP_JOB_BACKEND", "auto", "background jobs run in tmux (attachable, interactive), as plain processes (pipe), or auto: tmux when installed")
@@ -161,6 +168,9 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	addStateFlags(fs, &o.state)
 	fs.BoolVar(&o.readOnly, "read-only", envBool("GOMCP_READ_ONLY"), "turn off bash, the job tools, write_file and edit_file (GOMCP_READ_ONLY)")
 	fs.BoolVar(&o.sudo, "sudo", envBool("GOMCP_SUDO"), "run journalctl, systemctl and ss through sudo -n for a full view (GOMCP_SUDO)")
+	fs.BoolVar(&o.auditRequired, "audit-required", envBool("GOMCP_AUDIT_REQUIRED"), "refuse a tool call whose start cannot be recorded in the audit log, instead of running it unrecorded (GOMCP_AUDIT_REQUIRED)")
+	fs.BoolVar(&o.auditAllHosts, "audit-log-all-hosts", envBool("GOMCP_AUDIT_LOG_ALL_HOSTS"), "let audit_log show the calls of every host sharing the audit database, not only this host's (GOMCP_AUDIT_LOG_ALL_HOSTS)")
+	fs.BoolVar(&o.auditLogDetails, "audit-log-details", envBool("GOMCP_AUDIT_LOG_DETAILS"), "let audit_log show the output, errors and commands of every call on a server without bash (--read-only), which withholds them by default, and let its file tools open the data directory and audit database (GOMCP_AUDIT_LOG_DETAILS)")
 	fs.IntVar(&o.maxOutput, "max-output", envInt("GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
 	fs.DurationVar(&o.defaultTimeout, "timeout", envDuration("GOMCP_TIMEOUT", 5*time.Minute), "default bash timeout (GOMCP_TIMEOUT)")
 	fs.DurationVar(&o.maxTimeout, "max-timeout", envDuration("GOMCP_MAX_TIMEOUT", time.Hour), "longest bash timeout a call may ask for (GOMCP_MAX_TIMEOUT)")
@@ -180,6 +190,11 @@ func (o *options) toolsConfig(log *slog.Logger) tools.Config {
 		TmuxSocket:     o.tmuxSocket,
 		JobBackend:     o.jobBackend,
 		Logger:         log,
+		WaitHosts:      splitList(o.waitHosts),
+
+		AuditRequired:   o.auditRequired,
+		AuditAllHosts:   o.auditAllHosts,
+		AuditLogDetails: o.auditLogDetails,
 	}
 }
 
@@ -223,17 +238,35 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 
 	cfg := o.toolsConfig(log)
+	if err := tools.CheckWaitHosts(cfg.WaitHosts); err != nil {
+		return err
+	}
+	if err := o.checkDataDir(fs); err != nil {
+		return err
+	}
+	if err := prepareDataDir(o.dataDir, o.defaultAuditDB(), jobsEnabled(cfg)); err != nil {
+		return err
+	}
+
 	cfg.Transport, cfg.Remote = "stdio", sshClient()
 	if o.http != "" {
 		cfg.Transport, cfg.Remote = "http", ""
 	}
-	store, err := openAudit(ctx, o.state, o.auditOutput)
+	store, err := openAudit(ctx, o.state, o.auditOutput, log)
 	if err != nil {
 		return err
+	}
+	if store == nil && o.auditRequired {
+		return errors.New("--audit-required needs the audit log, which --audit-db turns off")
 	}
 	if store != nil {
 		defer store.Close()
 		cfg.Audit = store
+		if !o.defaultAuditDB() {
+			// A SQLite file given by --audit-dsn is gomcp's private
+			// state like the data directory (tools.Config.PrivatePaths).
+			cfg.PrivatePaths = store.Files()
+		}
 		if err := startRetention(ctx, store, o.auditRetain, log); err != nil {
 			return err
 		}
@@ -241,8 +274,9 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	// On shutdown, cancel the tool calls in flight (killing the commands
 	// they run), and let each finish and be recorded before the audit
 	// store closes (this defer runs before store.Close). The 15s count from
-	// the signal and include the HTTP drain, so the whole shutdown stays
-	// within the unit's TimeoutStopSec=20s.
+	// the signal and include the HTTP drain, and store.Close takes at most
+	// 3s more to store the results it could not store before, so the whole
+	// shutdown stays within the unit's TimeoutStopSec=20s.
 	calls := tools.NewCalls()
 	cfg.Calls = calls
 	defer context.AfterFunc(ctx, calls.Cancel)()
@@ -309,6 +343,9 @@ func cmdTools(args []string, stdout, stderr io.Writer) error {
 		return errUsage
 	}
 	cfg := o.toolsConfig(nil)
+	if err := tools.CheckWaitHosts(cfg.WaitHosts); err != nil {
+		return err
+	}
 	if !o.auditOff() {
 		cfg.Audit = listOnlyAudit{} // audit_log is listed as enabled
 	}

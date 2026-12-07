@@ -14,7 +14,8 @@
 #   --force           overwrite an existing /etc/gomcp/gomcp.env
 #
 # Re-running upgrades the binary and unit and keeps the token, the settings
-# in gomcp.env and the firewall. A firewall written by install.sh moves to
+# in gomcp.env and the firewall, and sets the owner and mode of the token
+# and gomcp.env again. A firewall written by install.sh moves to
 # the port gomcp.env listens on; a hand-written gomcp.nft is kept as is.
 # Without --allow, and with no earlier firewall, no firewall is installed.
 # Run from an extracted release archive or a checkout (after `make build`).
@@ -29,6 +30,7 @@ nofw=0
 here="$(cd "$(dirname "$0")" && pwd)"
 env_file=/etc/gomcp/gomcp.env
 nft_file=/etc/gomcp/gomcp.nft
+token_file=/etc/gomcp/token
 
 die() { echo "install.sh: $*" >&2; exit 1; }
 
@@ -185,32 +187,47 @@ if [ "$firewall" -eq 1 ]; then
 fi
 
 # systemd before 247 has no LoadCredential: the service then reads the token
-# file itself, so it is made readable by the service user's group.
+# file itself, so the file is given to the service user alone (never to a
+# group, which may be shared with other users).
 sdver="$(systemctl --version 2>/dev/null | awk 'NR == 1 {print $2 + 0}')"
 
 echo "Installing $binary as /usr/local/bin/gomcp"
 install -m 0755 "$binary" /usr/local/bin/gomcp.new
 mv -f /usr/local/bin/gomcp.new /usr/local/bin/gomcp
 
-if [ ! -s /etc/gomcp/token ]; then
-	echo "Creating the bearer token in /etc/gomcp/token (root-only)"
-	(umask 077 && /usr/local/bin/gomcp token >/etc/gomcp/token)
+# A new token goes to a new file, so an existing empty file cannot lend it a
+# wider mode. The owner and mode are set again on every run, so they follow
+# a systemd upgrade, another --user, or a file made by hand.
+if [ ! -s "$token_file" ]; then
+	echo "Creating the bearer token in $token_file"
+	rm -f "$token_file.new"
+	(umask 077 && /usr/local/bin/gomcp token >"$token_file.new")
+	mv -f "$token_file.new" "$token_file"
 fi
 if [ "${sdver:-0}" -lt 247 ]; then
-	echo "systemd ${sdver:-?} has no LoadCredential: making /etc/gomcp/token readable by $user's group"
-	chgrp "$(id -gn "$user")" /etc/gomcp/token
-	chmod 0640 /etc/gomcp/token
+	echo "systemd ${sdver:-?} has no LoadCredential: making $token_file readable by $user only"
+	chmod 0400 "$token_file"
+	chown "$user:0" "$token_file"
+else
+	chown 0:0 "$token_file"
+	chmod 0600 "$token_file"
 fi
 
+# gomcp.env is root-only too: systemd reads it as root, and it may hold a
+# secret (GOMCP_TOKEN, or a GOMCP_AUDIT_DSN with a password). A kept file
+# is made root-only as well.
 if [ ! -f "$env_file" ] || [ "$force" -eq 1 ]; then
 	echo "Writing $env_file (listen $listen)"
-	sed -e "s|^GOMCP_HTTP=.*|GOMCP_HTTP=$listen|" \
+	rm -f "$env_file.new"
+	(umask 077 && sed -e "s|^GOMCP_HTTP=.*|GOMCP_HTTP=$listen|" \
 		-e "s|^GOMCP_ALLOWED_HOSTS=.*|GOMCP_ALLOWED_HOSTS=$hosts|" \
-		"$env_src" >"$env_file"
-	chmod 0644 "$env_file"
+		"$env_src" >"$env_file.new")
+	mv -f "$env_file.new" "$env_file"
 else
 	echo "Keeping $env_file, listening on $listen (--force replaces it)"
 fi
+chown 0:0 "$env_file"
+chmod 0600 "$env_file"
 
 sed "s|^User=.*|User=$user|" "$unit_src" >/etc/systemd/system/gomcp.service.new
 if [ "${sdver:-0}" -lt 247 ]; then

@@ -77,19 +77,35 @@ func TestEnvDefaults(t *testing.T) {
 	t.Setenv("GOMCP_READ_ONLY", "yes")
 	t.Setenv("GOMCP_DISABLE", "journal, list_packages")
 	t.Setenv("GOMCP_MAX_OUTPUT", "5000")
+	t.Setenv("GOMCP_WAIT_HOSTS", "192.0.2.0/24, db.example.com")
 	var o options
 	fs := flagSet("serve", &o, &bytes.Buffer{})
 	if err := fs.Parse([]string{"--max-output", "7000"}); err != nil {
 		t.Fatal(err)
 	}
 	cfg := o.toolsConfig(nil)
-	if !cfg.ReadOnly || len(cfg.Disabled) != 2 || cfg.Disabled[1] != "list_packages" || cfg.MaxOutput != 7000 {
+	if !cfg.ReadOnly || len(cfg.Disabled) != 2 || cfg.Disabled[1] != "list_packages" || cfg.MaxOutput != 7000 ||
+		len(cfg.WaitHosts) != 2 || cfg.WaitHosts[1] != "db.example.com" {
 		t.Errorf("config from env and flags = %+v", cfg)
 	}
 }
 
+func TestWaitHostsFlag(t *testing.T) {
+	for _, cmd := range []string{"tools", "serve"} {
+		code, _, errOut := runArgs(cmd, "--audit-db", "off", "--wait-hosts", "192.0.2.0/24,a b")
+		if code != 1 || !strings.Contains(errOut, "--wait-hosts") {
+			t.Errorf("%s with a bad --wait-hosts: %d %q", cmd, code, errOut)
+		}
+	}
+	if code, _, errOut := runArgs("tools", "--wait-hosts", "192.0.2.0/24,db.example.com,*"); code != 0 {
+		t.Errorf("tools with a good --wait-hosts: %d %q", code, errOut)
+	}
+}
+
 func TestAuditCommand(t *testing.T) {
-	dir := t.TempDir()
+	// Made 0700 by gomcp: t.TempDir is group-writable under umask 002,
+	// which gomcp refuses for its data directory.
+	dir := filepath.Join(t.TempDir(), "state")
 	t.Setenv("GOMCP_DATA_DIR", dir)
 	if code, _, errOut := runArgs("audit"); code != 1 || !strings.Contains(errOut, "no audit database") {
 		t.Fatalf("audit without a database: %d %q", code, errOut)

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"syscall"
+	"time"
 )
 
 func setProcessGroup(*exec.Cmd) {}
@@ -18,6 +19,12 @@ func killProcessGroup(cmd *exec.Cmd) error {
 		return nil
 	}
 	return killTree(cmd.Process.Pid)
+}
+
+// stopProcessGroup kills the command and what it started at once:
+// Windows has no SIGTERM to ask first. release has nothing to cancel.
+func stopProcessGroup(cmd *exec.Cmd, _ time.Duration) (release func(), err error) {
+	return func() {}, killProcessGroup(cmd)
 }
 
 // killTree ends pid and its descendants with taskkill /T, falling back to

@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"text/tabwriter"
@@ -129,9 +130,12 @@ func (r *registry) jobInput(ctx context.Context, in jobInputIn) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	// Discard output from before this input, so the reply stands alone.
-	if _, err := r.jobs.output(ctx, j, outputOpts{Max: 1}); err != nil {
-		return "", err
+	// The reply starts at the output's current end, so it stands alone. The
+	// read mark moves only with the reply: an input that is refused (the job
+	// has ended, a bad key name) leaves earlier output unread.
+	var from int64
+	if st, err := os.Stat(r.jobs.path(j.ID, ".log")); err == nil {
+		from = st.Size()
 	}
 	// Enter follows typed input, or is the whole input when nothing else is
 	// given. With keys alone it is not pressed: keys: ["C-c"] must not
@@ -140,7 +144,7 @@ func (r *registry) jobInput(ctx context.Context, in jobInputIn) (string, error) 
 	if err := r.jobs.input(ctx, j, in.Input, enter, in.Keys); err != nil {
 		return "", err
 	}
-	return r.jobs.output(ctx, j, outputOpts{Wait: r.waitDuration(in.Wait, 2), Until: until, Max: r.cfg.MaxOutput})
+	return r.jobs.output(ctx, j, outputOpts{Offset: &from, Wait: r.waitDuration(in.Wait, 2), Until: until, Max: r.cfg.MaxOutput})
 }
 
 func (r *registry) jobKill(ctx context.Context, in jobKillIn) (string, error) {

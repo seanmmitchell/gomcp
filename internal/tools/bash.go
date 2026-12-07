@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 
 type bashIn struct {
 	Command    string `json:"command" jsonschema:"the shell command to run"`
-	Timeout    int    `json:"timeout,omitempty" jsonschema:"seconds before the command and everything it started are killed"`
+	Timeout    int    `json:"timeout,omitempty" jsonschema:"seconds before the command is stopped"`
 	Cwd        string `json:"cwd,omitempty" jsonschema:"working directory (default: the server user's home)"`
 	Background bool   `json:"background,omitempty" jsonschema:"start the command as a background job and return its id at once: for long-running or interactive commands (servers, scans, REPLs, msfconsole, ssh)"`
 }
@@ -20,17 +21,28 @@ type bashIn struct {
 func (r *registry) addBash() {
 	shell := strings.Join(r.cfg.Shell, " ")
 	def, max := int(r.cfg.DefaultTimeout/time.Second), int(r.cfg.MaxTimeout/time.Second)
+	stop := "the command and its children are killed"
+	if runtime.GOOS != "windows" {
+		// The server cannot signal root processes; sudo passes the SIGTERM
+		// on to its own command alone.
+		stop = fmt.Sprintf("the command's process group gets SIGTERM, then SIGKILL %s later. Root processes "+
+			"get neither, except that sudo passes the SIGTERM on to the command it started: processes that "+
+			"command started, and one that ignores SIGTERM, can keep running as root", killGrace)
+		if have("timeout") {
+			stop += ", so wrap long root commands as `sudo timeout -k 5 <secs> cmd`"
+		}
+	}
 	add(r, &mcp.Tool{
 		Name:  "bash",
 		Title: "Run a shell command",
 		Description: fmt.Sprintf("Run a shell command with `%s` and return its combined stdout and stderr, "+
 			"followed by the exit code. Each call is a fresh non-interactive shell: cd and exported "+
 			"variables do not persist, so chain commands with && or pass cwd. stdin is empty. Use sudo for "+
-			"root. The command and its children are killed after timeout seconds (default %d, max %d). "+
+			"root. After timeout seconds (default %d, max %d) %s. "+
 			"Long output is elided from the middle. For anything long-running or interactive set "+
 			"background: the command becomes a job (in tmux when installed, so a person can watch) that "+
 			"you read with job_output, type into with job_input and stop with job_kill. Prefer the "+
-			"dedicated tools (read_file, edit_file, search_text, wait_for, journal, ...) when one fits.", shell, def, max),
+			"dedicated tools (read_file, edit_file, search_text, wait_for, journal, ...) when one fits.", shell, def, max, stop),
 		Annotations: &mcp.ToolAnnotations{Title: "Run a shell command", DestructiveHint: ptr(true), OpenWorldHint: ptr(true)},
 	}, true, func(ctx context.Context, in bashIn) (string, error) {
 		if strings.TrimSpace(in.Command) == "" {

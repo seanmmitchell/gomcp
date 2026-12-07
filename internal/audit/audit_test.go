@@ -14,20 +14,30 @@ import (
 
 func TestSQLite(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state", "audit.db")
-	st := open(t, Options{Driver: "sqlite", DSN: path, MaxOutput: 10, MaxArgs: -1})
+	st := open(t, Options{Driver: "sqlite", DSN: path, MaxOutput: 10, MaxArgs: -1, Host: "kali"})
 	if runtime.GOOS != "windows" {
 		if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
 			t.Errorf("database file mode = %v (%v), want 0600", fi.Mode().Perm(), err)
 		}
 	}
+	if applied, version, err := st.Migrated(context.Background()); err != nil || len(applied) != 2 || version != 2 {
+		t.Errorf("a new database: applied %v, version %d (%v); want 1 and 2", applied, version, err)
+	}
+	if st.Shared() {
+		t.Error("a SQLite store says other hosts share it")
+	}
 	exercise(t, st)
+	exerciseBeginFinish(t, st)
 	st.Close()
 
 	// Reopening applies no migration twice and keeps the data.
 	st = open(t, Options{Driver: "sqlite", DSN: path})
 	recs, err := st.Query(context.Background(), tools.AuditQuery{})
-	if err != nil || len(recs) != 2 { // exercise pruned one of three
-		t.Fatalf("after reopening: %d records (%v), want 2", len(recs), err)
+	if err != nil || len(recs) != 2+3 { // exercise pruned two of four
+		t.Fatalf("after reopening: %d records (%v), want 5", len(recs), err)
+	}
+	if applied, version, err := st.Migrated(context.Background()); err != nil || len(applied) != 0 || version != 2 {
+		t.Errorf("after reopening: applied %v, version %d (%v); want none, 2", applied, version, err)
 	}
 }
 
@@ -37,9 +47,15 @@ func TestPostgres(t *testing.T) {
 	if dsn == "" {
 		t.Skip("set GOMCP_TEST_POSTGRES_DSN to test PostgreSQL")
 	}
-	st := open(t, Options{Driver: "postgres", DSN: dsn, MaxOutput: 10, MaxArgs: -1})
+	st := open(t, Options{Driver: "postgres", DSN: dsn, MaxOutput: 10, MaxArgs: -1, Host: "kali"})
+	if !st.Shared() {
+		t.Error("a PostgreSQL store says no other host shares it")
+	}
 	st.db.Exec("DELETE FROM tool_calls")
 	exercise(t, st)
+	st.db.Exec("DELETE FROM tool_calls")
+	exerciseBeginFinish(t, st)
+	st.db.Exec("DELETE FROM tool_calls")
 	exerciseBinary(t, st)
 	st.Close()
 	st = open(t, Options{Driver: "postgres", DSN: dsn}) // migrations are idempotent
@@ -47,7 +63,7 @@ func TestPostgres(t *testing.T) {
 }
 
 func TestSQLiteBinary(t *testing.T) {
-	st := open(t, Options{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "audit.db"), MaxOutput: -1, MaxArgs: -1})
+	st := open(t, Options{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "state", "audit.db"), MaxOutput: -1, MaxArgs: -1})
 	exerciseBinary(t, st)
 }
 
@@ -99,11 +115,29 @@ func TestLimitAndText(t *testing.T) {
 			t.Errorf("text(limit(%q, %d)) = %q, want %q", c.in, c.max, got, c.want)
 		}
 	}
+	// The arguments and the error keep their start and their end.
+	for _, c := range []struct {
+		in   string
+		max  int
+		want string
+	}{
+		{"hello", -1, "hello"},
+		{"hello", 5, "hello"},
+		{"hello", 0, ""},
+		{"head-middle-tail", 8, "head … [8 bytes not stored] … tail"},
+		{"head-middle-tail", 7, "hea … [9 bytes not stored] … tail"},
+		{"\xc3\xa9\xc3\xa9x\xc3\xa9\xc3\xa9", 5, "\xc3\xa9 … [5 bytes not stored] … \xc3\xa9"}, // é is 2 bytes: not split
+		{"\x00\x00\x00\x00\x00\x00", 4, "\xe2\x90\x80\xe2\x90\x80 … [2 bytes not stored] … \xe2\x90\x80\xe2\x90\x80"},
+	} {
+		if got := text(limitMiddle(c.in, c.max)); got != c.want {
+			t.Errorf("text(limitMiddle(%q, %d)) = %q, want %q", c.in, c.max, got, c.want)
+		}
+	}
 }
 
 // Record cuts Args and Output at their raw size before it escapes them.
 func TestRecordLimitsRawBytes(t *testing.T) {
-	st := open(t, Options{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "audit.db"), MaxOutput: 4, MaxArgs: 4})
+	st := open(t, Options{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "state", "audit.db"), MaxOutput: 4, MaxArgs: 4})
 	ctx := context.Background()
 	c := tools.CallRecord{Started: time.Now().UTC(), Host: "h", Tool: "bash", Args: "\x00\x00\x00\x00\x00\x00", Output: "abé\x00\x00"}
 	if err := st.Record(ctx, c); err != nil {
@@ -113,7 +147,7 @@ func TestRecordLimitsRawBytes(t *testing.T) {
 	if err != nil || len(recs) != 1 {
 		t.Fatalf("query: %d records (%v)", len(recs), err)
 	}
-	if want := "␀␀␀␀\n… [2 more bytes not stored]"; recs[0].Args != want {
+	if want := "␀␀ … [2 bytes not stored] … ␀␀"; recs[0].Args != want {
 		t.Errorf("args %q, want %q", recs[0].Args, want)
 	}
 	if want := "abé\n… [2 more bytes not stored]"; recs[0].Output != want {
@@ -141,13 +175,15 @@ func open(t *testing.T, o Options) *Store {
 	return st
 }
 
-// exercise records three calls and checks every query filter and pruning.
+// exercise records four calls and checks every query filter and pruning.
+// st records the calls of host kali.
 func exercise(t *testing.T, st *Store) {
 	t.Helper()
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	calls := []tools.CallRecord{
 		{Started: now.Add(-48 * time.Hour), Duration: time.Second, Host: "old-host", Tool: "bash", Args: `{"command":"apt update"}`, OK: true, Output: "done"},
+		{Started: now.Add(-47 * time.Hour), Duration: time.Second, Host: "kali", Tool: "list_directory", Args: `{"path":"/srv"}`, OK: true},
 		{Started: now.Add(-time.Hour), Duration: 1500 * time.Millisecond, Host: "kali", Tool: "read_file", Args: `{"path":"/etc/shadow"}`, Error: "permission denied", Client: "claude-code 2.1", Transport: "stdio", Remote: "192.0.2.7:51000"},
 		{Started: now, Duration: 20 * time.Millisecond, Host: "kali", Tool: "bash", Args: `{"command":"echo 100%_DONE"}`, OK: true, Output: "a long output that is cut", Session: "s1", Transport: "http"},
 	}
@@ -165,7 +201,7 @@ func exercise(t *testing.T, st *Store) {
 		return recs
 	}
 	all := q(tools.AuditQuery{})
-	if len(all) != 3 || all[0].Tool != "bash" || all[0].Host != "kali" || all[2].Host != "old-host" {
+	if len(all) != 4 || all[0].Tool != "bash" || all[0].Host != "kali" || all[3].Host != "old-host" || all[0].State != "" {
 		t.Fatalf("all, newest first = %+v", all)
 	}
 	newest := all[0]
@@ -201,8 +237,23 @@ func exercise(t *testing.T, st *Store) {
 	if got := q(tools.AuditQuery{Limit: 1}); len(got) != 1 || got[0].ID != newest.ID {
 		t.Errorf("limit: %+v", got)
 	}
+	// In PostgreSQL Prune deletes only this host's old calls: old-host
+	// prunes its own. A SQLite file is this machine's alone: old-host is
+	// its earlier hostname, and its calls go too.
 	n, err := st.Prune(ctx, 24*time.Hour)
-	if err != nil || n != 1 {
-		t.Fatalf("prune deleted %d (%v), want 1", n, err)
+	if st.Shared() {
+		if err != nil || n != 1 {
+			t.Fatalf("prune deleted %d (%v), want 1", n, err)
+		}
+		if got := q(tools.AuditQuery{}); len(got) != 3 || got[2].Host != "old-host" {
+			t.Errorf("after pruning kali's calls older than a day: %+v", got)
+		}
+		return
+	}
+	if err != nil || n != 2 {
+		t.Fatalf("prune deleted %d (%v), want 2", n, err)
+	}
+	if got := q(tools.AuditQuery{}); len(got) != 2 || got[1].Tool != "read_file" {
+		t.Errorf("after pruning the calls older than a day: %+v", got)
 	}
 }
