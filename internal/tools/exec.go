@@ -15,6 +15,12 @@ import (
 	"time"
 )
 
+// processStartID identifies a process beyond its PID when the OS provides it.
+func processStartID(pid int) (string, bool) {
+	start, _ := processIdentity(pid)
+	return start, start != ""
+}
+
 var errNotInstalled = errors.New("not found in PATH")
 
 // result is the outcome of a finished command.

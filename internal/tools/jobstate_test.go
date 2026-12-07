@@ -649,35 +649,85 @@ func TestStateExitRecordedWhenTmuxFails(t *testing.T) {
 // leave its launch decision available to the next server.
 func TestDurableDecisionOutlivesReservation(t *testing.T) {
 	m := newJobManager(t.TempDir(), "unused", "pipe", nil)
-	j := jobMeta{ID: 1, Durable: true, Started: time.Now()}
+	j := jobMeta{Durable: true, Launcher: &launchOwner{PID: os.Getpid()}, Started: time.Now()}
+	if _, err := m.allocate(&j); err != nil {
+		t.Fatal(err)
+	}
+	committed := j
+	committed.Launcher, committed.Pane = nil, "%1"
+	if err := publishNew(m.launchPath(j), committed); err != nil {
+		t.Fatal(err)
+	}
 	record := m.path(j.ID, ".json")
-	// A nonempty directory makes unlink fail on every test platform.
-	if err := os.Mkdir(record, 0700); err != nil {
+	// Keep the record readable while blocking the actual unlink. Windows
+	// denies deleting an open file; on Unix unlink needs a writable directory.
+	var unblock func() error
+	if runtime.GOOS == "windows" {
+		f, err := os.Open(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unblock = f.Close
+	} else {
+		if err := os.Chmod(m.dir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		unblock = func() error { return os.Chmod(m.dir, 0700) }
+	}
+	defer func() {
+		if unblock != nil {
+			_ = unblock()
+		}
+	}()
+	if err := os.Remove(record); err == nil {
+		t.Skip("this account can unlink the protected reservation")
+	}
+	if _, err := readJobRecord(record); err != nil {
+		t.Fatalf("reservation must remain readable: %v", err)
+	}
+	if err := os.Remove(m.launchPath(j) + ".pending"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cleanup must get past the pending-file check: %v", err)
+	}
+	m.removeFiles(committed)
+	if got, err := m.load(j.ID); err != nil || got.Pane != committed.Pane || got.Launcher != nil {
+		t.Fatalf("after failed unlink, got %+v, %v", got, err)
+	}
+	if err := unblock(); err != nil {
 		t.Fatal(err)
 	}
-	blocker := filepath.Join(record, "blocker")
-	if err := os.WriteFile(blocker, nil, 0600); err != nil {
+	unblock = nil
+	m.removeFiles(committed)
+	for _, path := range []string{record, m.launchPath(j)} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("after retry, stat %s: %v", path, err)
+		}
+	}
+}
+
+func TestWaitForRemovedDurableReservation(t *testing.T) {
+	m := newJobManager(t.TempDir(), "unused", "pipe", nil)
+	j := jobMeta{Durable: true, Launcher: &launchOwner{PID: os.Getpid()}, Started: time.Now()}
+	if _, err := m.allocate(&j); err != nil {
 		t.Fatal(err)
 	}
-	if err := publishNew(m.launchPath(j), j); err != nil {
+	r := registry{jobs: m}
+	check, _, err := r.waitJob(waitIn{Job: j.ID})
+	if err != nil {
 		t.Fatal(err)
 	}
-	m.removeFiles(j)
-	if _, err := os.Stat(m.launchPath(j)); err != nil {
-		t.Fatalf("decision lost while reservation remains: %v", err)
-	}
-	if err := os.Remove(blocker); err != nil {
+	// An unreadable record is still uncertain. Only absence ends this wait.
+	path := m.path(j.ID, ".json")
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(record); err != nil {
+	if done, _, err := check(t.Context()); done || err != nil {
+		t.Fatalf("unreadable reservation: done=%t err=%v", done, err)
+	}
+	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.save(j); err != nil {
-		t.Fatal(err)
-	}
-	m.removeFiles(j)
-	if _, err := os.Stat(m.launchPath(j)); !os.IsNotExist(err) {
-		t.Fatalf("decision left after removal: %v", err)
+	if done, seen, err := check(t.Context()); !done || seen != fmt.Sprintf("job %d removed", j.ID) || err != nil {
+		t.Fatalf("removed reservation: done=%t seen=%q err=%v", done, seen, err)
 	}
 }
 

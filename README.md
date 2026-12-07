@@ -121,7 +121,9 @@ To enable durable jobs under systemd, configure both services to use the same da
    `systemctl restart gomcp`.
 
 With another supervisor, run `tmux -D -f /dev/null -S <data-dir>/durable.sock`
-as the same user in a separate service. Durable submission requires a running
+as the same user in a separate service. On Linux, the worker and each MCP server
+that manages its jobs must share a PID namespace. Containers sharing only the socket
+and data directory have separate process IDs. Durable submission requires a running
 worker, a data directory on a filesystem that supports hard links, and a tmux
 version supporting `-D` and `-N`.
 

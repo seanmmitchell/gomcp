@@ -103,10 +103,10 @@ func processAlive(pid int) bool {
 	return ok
 }
 
-// processStartID identifies the process with this pid by its creation
+// processIdentity identifies the process with this pid by its creation
 // time, so a pid reused by another program is not mistaken for the
-// original. ok is false when it cannot be read.
-func processStartID(pid int) (string, bool) {
+// original. openRunning already excludes exited processes.
+func processIdentity(pid int) (string, bool) {
 	h, ok := openRunning(pid)
 	if !ok {
 		return "", false
@@ -116,7 +116,7 @@ func processStartID(pid int) (string, bool) {
 	if err := syscall.GetProcessTimes(h, &created, &exited, &kernel, &user); err != nil {
 		return "", false
 	}
-	return strconv.FormatInt(created.Nanoseconds(), 10), true
+	return strconv.FormatInt(created.Nanoseconds(), 10), false
 }
 
 // connRefused reports whether a dial failed because nothing listens there

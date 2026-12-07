@@ -57,23 +57,20 @@ func (o *launchOwner) alive() bool {
 	if !processAlive(o.PID) {
 		return false
 	}
-	if o.StartID != "" {
-		if start, ok := processStartID(o.PID); ok {
-			return start == o.StartID
-		}
-	}
-	return true
+	start, exited := processIdentity(o.PID)
+	return !exited && (o.StartID == "" || start == "" || start == o.StartID)
 }
 
 // jobMeta describes an ordinary job or one stage of a durable launch.
 type jobMeta struct {
-	ID       int          `json:"id"`
-	Command  string       `json:"command"`
-	Cwd      string       `json:"cwd"`
-	Backend  string       `json:"backend"`            // tmux or pipe
-	Durable  bool         `json:"durable,omitempty"`  // uses the independent tmux server in the data directory
-	Launcher *launchOwner `json:"launcher,omitempty"` // set only in the initial durable reservation
-	Session  string       `json:"session,omitempty"`
+	ID           int          `json:"id"`
+	Command      string       `json:"command"`
+	Cwd          string       `json:"cwd"`
+	Backend      string       `json:"backend"`                 // tmux or pipe
+	Durable      bool         `json:"durable,omitempty"`       // uses the independent tmux server in the data directory
+	PIDNamespace string       `json:"pid_namespace,omitempty"` // verified Linux worker namespace
+	Launcher     *launchOwner `json:"launcher,omitempty"`      // set only in the initial durable reservation
+	Session      string       `json:"session,omitempty"`
 	// Pane is the tmux pane the job's command runs in (e.g. %3). A person
 	// may split the window or open more; the job is this pane, not the
 	// active one. Empty in jobs started by older versions.
@@ -363,10 +360,12 @@ func readJobRecord(path string) (jobMeta, error) {
 	return record.jobMeta, nil
 }
 
+var errNoJob = errors.New("no job")
+
 func (m *jobManager) load(id int) (jobMeta, error) {
 	j, err := readJobRecord(m.path(id, ".json"))
 	if errors.Is(err, os.ErrNotExist) {
-		return j, fmt.Errorf("no job %d (job_list shows the jobs)", id)
+		return j, fmt.Errorf("%w %d (job_list shows the jobs)", errNoJob, id)
 	}
 	if err != nil || j.ID != id {
 		return j, fmt.Errorf("job %d: unreadable metadata", id)
@@ -392,11 +391,15 @@ func (m *jobManager) launchPath(j jobMeta) string {
 	return m.path(j.ID, fmt.Sprintf(".%d.launch", j.Started.UnixNano()))
 }
 
+func (m *jobManager) workerSocket() string {
+	return filepath.Join(filepath.Dir(m.dir), "durable.sock")
+}
+
 func (m *jobManager) tmuxCmd(ctx context.Context, j jobMeta, args ...string) (string, error) {
 	socket := []string{"-L", m.socket}
 	if j.Durable {
 		// -N prevents a missing worker from being started inside the MCP service.
-		socket = []string{"-N", "-S", filepath.Join(filepath.Dir(m.dir), "durable.sock")}
+		socket = []string{"-N", "-S", m.workerSocket()}
 	}
 	return output(ctx, runOpts{Timeout: 10 * time.Second}, "tmux", append(socket, args...)...)
 }
@@ -427,7 +430,11 @@ func (m *jobManager) startDurable(ctx context.Context, dir, name string, limit t
 	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
 		return jobMeta{}, fmt.Errorf("durable job %q must be a regular executable file", name)
 	}
-	return m.launch(ctx, jobMeta{Command: name, Cwd: home(), Durable: true}, []string{path}, limit)
+	ns, err := workerPIDNamespace(ctx, m.workerSocket())
+	if err != nil {
+		return jobMeta{}, fmt.Errorf("checking the independent tmux worker at %s: %w", m.workerSocket(), err)
+	}
+	return m.launch(ctx, jobMeta{Command: name, Cwd: home(), Durable: true, PIDNamespace: ns}, []string{path}, limit)
 }
 
 var durableName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
@@ -602,7 +609,7 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta, argv []string) e
 		}
 		abandon()
 		if j.Durable {
-			return fmt.Errorf("starting durable job (check the independent tmux worker at %s): %w", filepath.Join(filepath.Dir(m.dir), "durable.sock"), err)
+			return fmt.Errorf("starting durable job (check the independent tmux worker at %s): %w", m.workerSocket(), err)
 		}
 		return fmt.Errorf("starting tmux session: %w", err)
 	}
@@ -726,8 +733,16 @@ func (m *jobManager) endState(ctx context.Context, j jobMeta) jobState {
 		// A wait may have loaded the reservation before the launch decision.
 		// Observe the owner first, then the decision: it can commit and die
 		// between the two, but a dead launcher can never commit afterwards.
-		active := !j.aborted && owner.alive()
+		var nsErr error
+		active := false
+		if !j.aborted {
+			nsErr = m.checkJobNamespace(ctx, j)
+			active = nsErr == nil && owner.alive()
+		}
 		current, err := m.load(j.ID)
+		if errors.Is(err, errNoJob) {
+			return jobState{Text: "removed"}
+		}
 		if err != nil {
 			return jobState{Unknown: true, Text: "unknown (" + err.Error() + ")"}
 		}
@@ -735,6 +750,9 @@ func (m *jobManager) endState(ctx context.Context, j jobMeta) jobState {
 			return jobState{Text: "removed"}
 		}
 		if current.Launcher != nil {
+			if !current.aborted && nsErr != nil {
+				return jobState{Unknown: true, Text: "unknown (" + nsErr.Error() + ")"}
+			}
 			if !current.aborted && active {
 				return jobState{Unknown: true, Text: "starting (waiting for durable job publication)"}
 			}
@@ -814,6 +832,11 @@ func (m *jobManager) liveState(ctx context.Context, j jobMeta) jobState {
 			// The wrapper ended without recording an exit code: it was
 			// killed (by KILL, say).
 			return jobState{Text: "ended (killed by " + signalName(p.signal) + ")"}
+		}
+		// The PID returned here is also used by job_kill and deadline
+		// enforcement. Only expose it in the worker's PID namespace.
+		if err := m.checkJobNamespace(ctx, j); err != nil {
+			return jobState{Unknown: true, Text: "unknown (" + err.Error() + ")"}
 		}
 		return jobState{Running: true, PID: p.pid, Text: "running"}
 	default:
@@ -1448,8 +1471,10 @@ func (m *jobManager) clearOrphanDecision(path string) {
 	}
 	// Earlier launchers did not use a revocable source file. Keep their
 	// abort in place until they can no longer try to publish.
-	if !decision.guarded && decision.Launcher != nil && decision.Launcher.alive() {
-		return
+	if !decision.guarded && decision.Launcher != nil {
+		if m.checkJobNamespace(context.Background(), decision) != nil || decision.Launcher.alive() {
+			return
+		}
 	}
 	_ = os.Remove(path)
 }

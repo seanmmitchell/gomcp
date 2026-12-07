@@ -106,10 +106,9 @@ func processAlive(pid int) bool {
 	return err == nil || err == syscall.EPERM
 }
 
-// processStartID identifies the process with this pid by its start time,
-// so a pid reused by another program is not mistaken for the original.
-// ok is false when it cannot be read (no such process, no /proc, no ps).
-func processStartID(pid int) (string, bool) {
+// processIdentity returns the start identity (empty if unavailable) and whether
+// the process has exited but still occupies its PID until its parent waits.
+func processIdentity(pid int) (start string, exited bool) {
 	if pid <= 0 {
 		return "", false
 	}
@@ -125,6 +124,9 @@ func processStartID(pid int) (string, bool) {
 			return "", false
 		}
 		f := strings.Fields(string(b[i+1:]))
+		if len(f) > 0 && (f[0] == "Z" || f[0] == "X") {
+			return "", true
+		}
 		if len(f) < 20 {
 			return "", false
 		}
@@ -135,14 +137,19 @@ func processStartID(pid int) (string, bool) {
 		if err != nil {
 			return "", false
 		}
-		return strings.TrimSpace(string(boot)) + ":" + f[19], true
+		return strings.TrimSpace(string(boot)) + ":" + f[19], false
 	}
 	// lstart is printed in the local time zone and language: pin both, so
 	// every gomcp process (service, SSH sessions) gets the same text.
 	out, err := output(context.Background(), runOpts{Timeout: 5 * time.Second, Max: 256},
-		"env", "LC_ALL=C", "TZ=UTC0", "ps", "-o", "lstart=", "-p", strconv.Itoa(pid))
-	if s := strings.TrimSpace(out); err == nil && s != "" {
-		return s, true
+		"env", "LC_ALL=C", "TZ=UTC0", "ps", "-o", "stat=", "-o", "lstart=", "-p", strconv.Itoa(pid))
+	if s := strings.TrimSpace(out); err == nil {
+		if strings.HasPrefix(s, "Z") {
+			return "", true
+		}
+		if i := strings.IndexAny(s, " \t"); i >= 0 {
+			return strings.TrimSpace(s[i:]), false
+		}
 	}
 	return "", false
 }
