@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,6 +40,7 @@ import (
 //	<id>.json  metadata   <id>.log  raw terminal output
 //	<id>.exit  exit code  <id>.read the read mark: the end of the output
 //	                                the last read returned
+//	<id>.expired  the time limit, once the job was stopped for passing it
 //	next       the next job id
 
 // jobMeta is a job's <id>.json.
@@ -57,6 +59,17 @@ type jobMeta struct {
 	// time), so a reused PID is not taken for the job. Empty if unknown.
 	StartID string    `json:"start_id,omitempty"`
 	Started time.Time `json:"started"`
+	// Deadline is when the job is stopped if it is still running; nil for
+	// no limit (and in jobs started by versions without time limits).
+	Deadline *time.Time `json:"deadline,omitempty"`
+}
+
+// limit is the job's time limit, or 0 for none.
+func (j jobMeta) limit() time.Duration {
+	if j.Deadline == nil {
+		return 0
+	}
+	return j.Deadline.Sub(j.Started).Round(time.Second)
 }
 
 // tmuxPane and tmuxSession are exact tmux targets for a job's session.
@@ -134,11 +147,18 @@ type jobManager struct {
 	tmux   bool
 	shell  []string
 	keep   int // finished jobs to keep
+	// grace is how long a job past its deadline has to end after SIGTERM
+	// before it is sent SIGKILL.
+	grace time.Duration
 
 	marks sync.Mutex // serialises reading and moving the read marks
 
 	mu    sync.Mutex
 	pipes map[int]*pipeJob // pipe jobs started by this process
+
+	// afterExitRead, when set by a test, runs between state's first read
+	// of a job's exit file and its look at the job's process.
+	afterExitRead func()
 }
 
 type pipeJob struct {
@@ -197,6 +217,7 @@ func newJobManager(dir, socket, backend string, shell []string) *jobManager {
 		tmux:   useTmux,
 		shell:  shell,
 		keep:   50,
+		grace:  10 * time.Second,
 		pipes:  map[int]*pipeJob{},
 	}
 }
@@ -271,8 +292,9 @@ func (m *jobManager) tmuxCmd(ctx context.Context, args ...string) (string, error
 	return output(ctx, runOpts{Timeout: 10 * time.Second}, "tmux", append([]string{"-L", m.socket}, args...)...)
 }
 
-// start launches command in the background.
-func (m *jobManager) start(ctx context.Context, command, cwd string) (jobMeta, error) {
+// start launches command in the background. A positive limit is the time
+// it may run before expire stops it; 0 is no limit.
+func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.Duration) (jobMeta, error) {
 	// Absolute, so a tmux job (which changes to it from its pane's own
 	// start directory) and a pipe job resolve it the same way.
 	if abs, err := filepath.Abs(cwd); err == nil {
@@ -286,6 +308,10 @@ func (m *jobManager) start(ctx context.Context, command, cwd string) (jobMeta, e
 		return jobMeta{}, fmt.Errorf("allocating a job: %w", err)
 	}
 	j := jobMeta{ID: id, Command: command, Cwd: cwd, Started: time.Now().UTC()}
+	if limit > 0 {
+		d := j.Started.Add(limit)
+		j.Deadline = &d
+	}
 	if m.tmux {
 		err = m.startTmux(ctx, &j)
 	} else {
@@ -445,21 +471,32 @@ type jobState struct {
 	Text    string // e.g. "running", "exited 0", "killed"
 }
 
-// afterExitRead, when set by a test, runs between state's first read of the
-// exit file and its look at the process.
-var afterExitRead func()
-
+// state is the job's status, saying so when the job was stopped at its
+// time limit.
 func (m *jobManager) state(ctx context.Context, j jobMeta) jobState {
+	st := m.endState(ctx, j)
+	if !st.Running && !st.Unknown {
+		if b, err := os.ReadFile(m.path(j.ID, ".expired")); err == nil {
+			st.Text += "; stopped at its time limit of " + strings.TrimSpace(string(b))
+		}
+	}
+	return st
+}
+
+// endState is the job's status from its exit file, or else from tmux or
+// the process table.
+func (m *jobManager) endState(ctx context.Context, j jobMeta) jobState {
 	if st, ok := m.exitState(j); ok {
 		return st
 	}
-	if afterExitRead != nil {
-		afterExitRead()
+	if m.afterExitRead != nil {
+		m.afterExitRead()
 	}
 	st := m.liveState(ctx, j)
-	if !st.Running && !st.Unknown {
+	if !st.Running {
 		// The job may have recorded its exit code and ended after the
-		// read above: look again before reporting it ended without one.
+		// read above: look again before reporting it ended without one,
+		// or in an unknown state when tmux did not answer.
 		if xs, ok := m.exitState(j); ok {
 			return xs
 		}
@@ -1084,7 +1121,7 @@ func (m *jobManager) removeFiles(id int) {
 	// Not while advanceMark writes the read mark, which it would leave behind.
 	m.marks.Lock()
 	defer m.marks.Unlock()
-	for _, ext := range []string{".log", ".exit", ".read"} {
+	for _, ext := range []string{".log", ".exit", ".read", ".expired"} {
 		_ = os.Remove(m.path(id, ext))
 	}
 	// writeAtomic's temporary files, left by a gomcp that died mid-write.
@@ -1151,6 +1188,105 @@ func (m *jobManager) prune(ctx context.Context) {
 	for i := 0; i < len(finished)-m.keep; i++ {
 		m.removeJob(ctx, finished[i])
 	}
+}
+
+// watch stops jobs that pass their deadline, checking every interval
+// until ctx ends. Every gomcp process that runs it covers the jobs of its
+// data directory, whichever process started them; stopping a job twice is
+// harmless.
+func (m *jobManager) watch(ctx context.Context, interval time.Duration, log *slog.Logger) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		for _, j := range m.expire(ctx) {
+			log.Info("stopped a background job at its time limit", "job", j.ID, "limit", FormatDuration(j.limit()), "command", clip(j.Command, 200))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// expire stops the running jobs that are past their deadline and returns
+// them: SIGTERM to each job's process group, then SIGKILL to those still
+// running after m.grace. A job an earlier check sent SIGTERM to m.grace or
+// more ago gets SIGKILL at once: that check may have ended before it could
+// send it (its gomcp exited, or the job_list call that ran it ended), and
+// a tmux job's wrapper outlives SIGTERM, so a job that ignores it would run
+// on. A job whose state is unknown is left for a later check: it is never
+// signalled (see jobState).
+func (m *jobManager) expire(ctx context.Context) []jobMeta {
+	now := time.Now()
+	var stopped []jobMeta
+	groups := map[int]int{} // job id: the process group signalled
+	for _, j := range m.list() {
+		if ctx.Err() != nil {
+			return stopped
+		}
+		if j.Deadline == nil || now.Before(*j.Deadline) {
+			continue
+		}
+		st := m.endState(ctx, j)
+		if !st.Running || st.Unknown {
+			continue
+		}
+		// Marked first, so whoever sees the job end learns why. The marker
+		// is written once: its time is when the job first got SIGTERM.
+		marker := m.path(j.ID, ".expired")
+		sig, marked := "TERM", false
+		if fi, err := os.Stat(marker); err == nil {
+			if now.Sub(fi.ModTime()) >= m.grace {
+				sig = "KILL"
+			}
+		} else if err := os.WriteFile(marker, []byte(FormatDuration(j.limit())+"\n"), 0o600); err != nil {
+			continue
+		} else {
+			marked = true
+		}
+		if err := signalGroup(st.PID, sig); err != nil {
+			if marked {
+				_ = os.Remove(marker)
+			}
+			continue
+		}
+		stopped = append(stopped, j)
+		groups[j.ID] = st.PID
+	}
+	// The group is checked as well as the job: a program that ignores TERM
+	// can outlive the job's shell, and a tmux pane then reads as ended.
+	alive := func(j jobMeta) bool {
+		if st := m.endState(ctx, j); st.Running && !st.Unknown {
+			return true
+		}
+		return groupAlive(groups[j.ID])
+	}
+	// Wait m.grace for TERM, then send KILL and wait a little longer, so
+	// the jobs have ended (and a pipe job's exit is recorded) on return.
+	running, end, killed := stopped, time.Now().Add(m.grace), false
+	for ctx.Err() == nil {
+		var still []jobMeta
+		for _, j := range running {
+			if alive(j) {
+				still = append(still, j)
+			}
+		}
+		if running = still; len(running) == 0 {
+			break
+		}
+		if !time.Now().Before(end) {
+			if killed {
+				break
+			}
+			for _, j := range running {
+				_ = signalGroup(groups[j.ID], "KILL")
+			}
+			killed, end = true, time.Now().Add(3*time.Second)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return stopped
 }
 
 // shellQuote quotes s for sh.

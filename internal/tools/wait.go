@@ -32,7 +32,7 @@ type waitIn struct {
 	Pattern  string `json:"pattern,omitempty" jsonschema:"regular expression for file or journal lines"`
 	Existing bool   `json:"existing,omitempty" jsonschema:"with file and pattern: also match lines already in the file (default: only lines written after the wait starts)"`
 	Job      int    `json:"job,omitempty" jsonschema:"background job id: wait until it ends"`
-	Timeout  int    `json:"timeout,omitempty" jsonschema:"seconds to wait before giving up (default 60)"`
+	Timeout  int    `json:"timeout,omitempty" jsonschema:"seconds to wait before giving up (the default and the maximum are in the tool description)"`
 }
 
 func (r *registry) addWait() {
@@ -51,7 +51,8 @@ func (r *registry) addWait() {
 			"file appears or gains a line matching pattern, the journal of a unit logs a line matching " +
 			"pattern, or a background job ends. Give exactly one of service, port, url, file, journal or " +
 			"job. Returns as soon as the condition holds, with how long it took; a timeout is an error that " +
-			"reports the last thing seen." + reach,
+			"reports the last thing seen. Timeout " + FormatDuration(r.cfg.WaitTimeout) + " by default, at most " +
+			FormatDuration(r.cfg.WaitMaxTimeout) + "." + reach,
 		// port and url are network clients: open world when the operator
 		// lets them reach more than this host.
 		Annotations: &mcp.ToolAnnotations{Title: title, ReadOnlyHint: true, OpenWorldHint: ptr(open)},
@@ -71,7 +72,7 @@ func (r *registry) waitFor(ctx context.Context, in waitIn) (string, error) {
 	if set != 1 {
 		return "", errors.New("give exactly one of service, port, url, file, journal or job")
 	}
-	timeout := timeoutFor(in.Timeout, 60*time.Second, r.cfg.MaxTimeout)
+	timeout := timeoutFor(in.Timeout, r.cfg.WaitTimeout, r.cfg.WaitMaxTimeout)
 	pattern, err := compileOptional(in.Pattern, "pattern")
 	if err != nil {
 		return "", err

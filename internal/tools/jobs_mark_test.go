@@ -39,7 +39,7 @@ func pipeManager(t *testing.T) *jobManager {
 // startJob starts command in cwd and kills it when the test ends.
 func startJob(t *testing.T, m *jobManager, command, cwd string) jobMeta {
 	t.Helper()
-	j, err := m.start(context.Background(), command, cwd)
+	j, err := m.start(context.Background(), command, cwd, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

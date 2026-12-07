@@ -23,11 +23,11 @@ Issues and pull requests are welcome; see [Development](#development).
 | Tool | What it does | Changes the host |
 | --- | --- | --- |
 | `guest_health` | One-call health check: OS, kernel, uptime, load, memory, swap, disk, failed units, NTP sync, sudo access. Includes warnings | no |
-| `bash` | Run a command with `bash -lc`. Returns combined output and the exit code. On timeout (default 5 min, max 1 h) its process group gets SIGTERM, then SIGKILL 2 s later. Root processes get neither, except that `sudo` passes the SIGTERM on to its command, so wrap long root commands as `sudo timeout -k 5 <secs> cmd`. With `background: true` it starts a [background job](#background-jobs) instead | **yes** |
+| `bash` | Run a command with `bash -lc`. Returns combined output and the exit code. On timeout (default 15 min, max 24 h) its process group gets SIGTERM, then SIGKILL 2 s later. Root processes get neither, except that `sudo` passes the SIGTERM on to its command, so wrap long root commands as `sudo timeout -k 5 <secs> cmd`. With `background: true` it starts a [background job](#background-jobs) instead | **yes** |
 | `job_output` | New output of a background job since the last read, or from an offset. Can wait for a regex, or show the visible screen | no |
 | `job_input` | Type a line, or send keys such as `C-c`, `Up` or `Enter`, to a running job, then return what it printed | **yes** |
 | `job_kill` | Signal a job's process group (TERM by default) and optionally remove the job | **yes** |
-| `job_list` | Background jobs with state, exit code, age and command | no |
+| `job_list` | Background jobs with state, exit code, age, time limit and command | no |
 | `wait_for` | Wait, with a timeout, until a service is active, a port opens or closes, a URL returns 200 (or a given status or text), a line appears in a file or the journal, or a job ends | no |
 | `read_file` | Read a text file by line range. Refuses binary files | no |
 | `write_file` | Write or append to a file and create parent directories. Writes in place: the file keeps its owner, mode, ACLs and links, and programs that have it open see the new content (a narrower `mode` does not shut them out). A failed write (disk full, quota, size limit) leaves the old content, or says if it could not put it back; a failed append says how much of the text it added, which stays. A crash or kill during the write can leave a mix of old and new, and readers can see a partly written file. Files in `/proc`, `/sys` and similar kernel file systems are opened with `O_TRUNC` and written at once | **yes** |
@@ -74,10 +74,19 @@ attached to. Job state and logs live in `<data-dir>/jobs`, so jobs outlive the M
 started them. The 50 most recent finished jobs are kept. Under systemd, restarting or stopping
 the unit ends its running jobs, because they belong to the unit's cgroup.
 
+A job runs for at most 7 days (`--job-timeout`). The `bash` call that starts it can set its own
+limit in seconds with `timeout`, or ask for none with `timeout: -1`, for something that should
+keep running after the agent's work is done. `--job-max-timeout` caps every job, including those
+that ask for no limit. A job past its limit gets SIGTERM, then SIGKILL 10 seconds later, and
+`job_output` and `job_list` say it was stopped at its time limit. `gomcp serve` checks for such
+jobs every minute; jobs started by any gomcp process that shares the data directory are covered,
+but nothing stops them while no `gomcp serve` is running.
+
 ### wait_for
 
 `wait_for` waits for exactly one condition, checking about every half second until it holds or the
-timeout (default 60 s) runs out:
+timeout runs out (default 60 s, at most 2 h: it is for an agent's next step; follow longer work as a
+background job):
 
 | Argument | Waits until |
 | --- | --- |
@@ -358,7 +367,10 @@ as that file (keep it 0600 root:root).
 | `--wait-hosts` | `GOMCP_WAIT_HOSTS` | this host | comma-separated destinations [`wait_for`](#wait_for) `port` and `url` may reach besides this host: IPs, CIDRs, host names or `*` |
 | `--sudo` | `GOMCP_SUDO` | false | run `journalctl`, `systemctl` and `ss` through `sudo -n` for a full view (under `timeout` when sudo also runs that without a password, so a stopped helper ends with what it started; with a NOPASSWD rule for just the helpers, add `/usr/bin/timeout` to it. Before sudo 1.9.15 gomcp finds out by trying it once per process, and sudo logs a try that needs a password as a failed sudo) |
 | `--shell` | `GOMCP_SHELL` | `bash -lc` | the command `bash` runs commands with |
-| `--timeout`, `--max-timeout` | `GOMCP_TIMEOUT`, `GOMCP_MAX_TIMEOUT` | 5m, 1h | `bash` timeouts |
+| `--timeout`, `--max-timeout` | `GOMCP_TIMEOUT`, `GOMCP_MAX_TIMEOUT` | 15m, 24h | default and longest timeout of a `bash` call |
+| `--wait-timeout`, `--wait-max-timeout` | `GOMCP_WAIT_TIMEOUT`, `GOMCP_WAIT_MAX_TIMEOUT` | 1m, 2h | default and longest `wait_for` timeout |
+| `--job-timeout` | `GOMCP_JOB_TIMEOUT` | 7d | time limit of a background job that sets none; `none` for no limit |
+| `--job-max-timeout` | `GOMCP_JOB_MAX_TIMEOUT` | none | longest limit a job may ask for; `none` lets a job run with no limit (`timeout: -1`) |
 | `--max-output` | `GOMCP_MAX_OUTPUT` | 100000 | bytes of text per tool result |
 | `--name` | `GOMCP_NAME` | gomcp | server name reported to clients |
 | `--instructions-extra` | `GOMCP_INSTRUCTIONS_EXTRA` | | site notes added to the host description, e.g. neighbouring services |

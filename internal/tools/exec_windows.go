@@ -47,6 +47,9 @@ func isRoot() bool { return false }
 // signalGroup can only kill on Windows: every signal ends the process tree.
 func signalGroup(pid int, _ string) error { return killTree(pid) }
 
+// groupAlive is false: signalGroup has already ended the whole tree.
+func groupAlive(int) bool { return false }
+
 // processQueryLimited is PROCESS_QUERY_LIMITED_INFORMATION.
 const processQueryLimited = 0x1000
 

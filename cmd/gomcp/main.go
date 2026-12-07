@@ -116,7 +116,66 @@ type options struct {
 	auditRequired, auditAllHosts, auditLogDetails           bool
 	maxOutput                                               int
 	defaultTimeout, maxTimeout                              time.Duration
+	waitTimeout, waitMaxTimeout                             time.Duration
+	jobTimeout, jobMaxTimeout                               time.Duration
 	state
+	// envErrs are bad GOMCP_* duration values, by flag name: an error
+	// unless the flag is given on the command line (see checkEnv).
+	envErrs map[string]error
+}
+
+// noLimit is how a duration flag that accepts "none" stores it; tools.Config
+// reads a negative job timeout as no limit.
+const noLimit time.Duration = -1
+
+// durationFlag is a duration flag that also takes days (7d) and, if none
+// is set, "none" or 0 for no limit.
+type durationFlag struct {
+	p    *time.Duration
+	none bool
+}
+
+func (f durationFlag) String() string {
+	switch {
+	case f.p == nil:
+		return ""
+	case *f.p < 0 && f.none:
+		return "none"
+	}
+	return tools.FormatDuration(*f.p)
+}
+
+func (f durationFlag) Set(s string) error {
+	s = strings.TrimSpace(s)
+	if f.none && (s == "none" || s == "0") {
+		*f.p = noLimit
+		return nil
+	}
+	d, err := tools.ParseSince(s)
+	if err != nil {
+		return err
+	}
+	if d == 0 {
+		if f.none {
+			return fmt.Errorf("bad duration %q: use e.g. 30m, 24h or 7d, or none", s)
+		}
+		return fmt.Errorf("bad duration %q: must be more than 0", s)
+	}
+	*f.p = d
+	return nil
+}
+
+// checkEnv fails on a bad GOMCP_* duration whose flag was not given on the
+// command line, which would replace it.
+func (o *options) checkEnv(fs *flag.FlagSet) error {
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	for _, f := range []string{"timeout", "max-timeout", "wait-timeout", "wait-max-timeout", "job-timeout", "job-max-timeout"} {
+		if err := o.envErrs[f]; err != nil && !set[f] {
+			return err
+		}
+	}
+	return nil
 }
 
 // state are the flags for the data directory and the audit database,
@@ -172,8 +231,25 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	fs.BoolVar(&o.auditAllHosts, "audit-log-all-hosts", envBool("GOMCP_AUDIT_LOG_ALL_HOSTS"), "let audit_log show the calls of every host sharing the audit database, not only this host's (GOMCP_AUDIT_LOG_ALL_HOSTS)")
 	fs.BoolVar(&o.auditLogDetails, "audit-log-details", envBool("GOMCP_AUDIT_LOG_DETAILS"), "let audit_log show the output, errors and commands of every call on a server without bash (--read-only), which withholds them by default, and let its file tools open the data directory and audit database (GOMCP_AUDIT_LOG_DETAILS)")
 	fs.IntVar(&o.maxOutput, "max-output", envInt("GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
-	fs.DurationVar(&o.defaultTimeout, "timeout", envDuration("GOMCP_TIMEOUT", 5*time.Minute), "default bash timeout (GOMCP_TIMEOUT)")
-	fs.DurationVar(&o.maxTimeout, "max-timeout", envDuration("GOMCP_MAX_TIMEOUT", time.Hour), "longest bash timeout a call may ask for (GOMCP_MAX_TIMEOUT)")
+	// Durations take days too (7d). A bad GOMCP_* value is an error (checkEnv).
+	o.envErrs = map[string]error{}
+	dur := func(p *time.Duration, flagName, env string, def time.Duration, none bool, help string) {
+		*p = def
+		f := durationFlag{p: p, none: none}
+		if v, ok := os.LookupEnv(env); ok && strings.TrimSpace(v) != "" {
+			if err := f.Set(v); err != nil {
+				*p = def
+				o.envErrs[flagName] = fmt.Errorf("%s: %w", env, err)
+			}
+		}
+		fs.Var(f, flagName, help+" ("+env+")")
+	}
+	dur(&o.defaultTimeout, "timeout", "GOMCP_TIMEOUT", 15*time.Minute, false, "default bash timeout")
+	dur(&o.maxTimeout, "max-timeout", "GOMCP_MAX_TIMEOUT", 24*time.Hour, false, "longest bash timeout a call may ask for")
+	dur(&o.waitTimeout, "wait-timeout", "GOMCP_WAIT_TIMEOUT", time.Minute, false, "default wait_for timeout")
+	dur(&o.waitMaxTimeout, "wait-max-timeout", "GOMCP_WAIT_MAX_TIMEOUT", 2*time.Hour, false, "longest wait_for timeout a call may ask for")
+	dur(&o.jobTimeout, "job-timeout", "GOMCP_JOB_TIMEOUT", 7*24*time.Hour, true, "time limit of a background job whose call sets no timeout; none: no limit")
+	dur(&o.jobMaxTimeout, "job-max-timeout", "GOMCP_JOB_MAX_TIMEOUT", noLimit, true, "longest time limit a background job may ask for; none lets a job ask for no limit (timeout -1)")
 	return fs
 }
 
@@ -182,6 +258,10 @@ func (o *options) toolsConfig(log *slog.Logger) tools.Config {
 		MaxOutput:      o.maxOutput,
 		DefaultTimeout: o.defaultTimeout,
 		MaxTimeout:     o.maxTimeout,
+		WaitTimeout:    o.waitTimeout,
+		WaitMaxTimeout: o.waitMaxTimeout,
+		JobTimeout:     o.jobTimeout,
+		JobMaxTimeout:  o.jobMaxTimeout,
 		Shell:          strings.Fields(o.shell),
 		ReadOnly:       o.readOnly,
 		Disabled:       splitList(o.disable),
@@ -210,6 +290,9 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "gomcp serve: unexpected argument %q\n", fs.Arg(0))
 		return errUsage
+	}
+	if err := o.checkEnv(fs); err != nil {
+		return err
 	}
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(o.logLevel)); err != nil {
@@ -314,6 +397,7 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	go tools.WatchJobs(ctx, cfg) // stops jobs past their time limit
 
 	transport := "stdio"
 	if o.http != "" {
@@ -341,6 +425,9 @@ func cmdTools(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		return errUsage
+	}
+	if err := o.checkEnv(fs); err != nil {
+		return err
 	}
 	cfg := o.toolsConfig(nil)
 	if err := tools.CheckWaitHosts(cfg.WaitHosts); err != nil {
@@ -458,13 +545,6 @@ func envBool(key string) bool {
 func envInt(key string, def int) int {
 	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil {
 		return n
-	}
-	return def
-}
-
-func envDuration(key string, def time.Duration) time.Duration {
-	if d, err := time.ParseDuration(strings.TrimSpace(os.Getenv(key))); err == nil {
-		return d
 	}
 	return def
 }
