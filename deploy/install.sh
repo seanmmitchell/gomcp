@@ -60,6 +60,32 @@ command -v tmux >/dev/null || echo "install.sh: note: tmux is not installed, so 
 [ -n "$user" ] || die "--user is required"
 id "$user" >/dev/null 2>&1 || die "no such user: $user"
 
+# daemon-reload preserves both a listening socket and a running worker.
+# Inspect their live owners before changing any files. An account change
+# needs a drained worker and a fresh socket inode owned by the new UID.
+uid="$(id -u "$user")"
+account_change() {
+	die "before installing as $user, let active calls and background jobs finish, then run 'systemctl stop gomcp.service gomcp-calls.socket gomcp-calls.service' and rerun install.sh ($1)"
+}
+for unit in gomcp-calls.socket gomcp-calls.service; do
+	state="$(systemctl is-active "$unit" || true)"
+	case "$state" in
+	inactive | failed | unknown) continue ;;
+	active)
+		case "$unit" in
+		*.socket) owner="$(stat -L -c %u /run/gomcp-calls/worker.sock 2>/dev/null || true)" ;;
+		*.service)
+			pid="$(systemctl show "$unit" -p MainPID --value)"
+			owner="$(ps -o euid= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+			;;
+		esac
+		[ "$owner" = "$uid" ] || account_change "$unit owner differs or cannot be verified"
+		;;
+	activating | deactivating | reloading) die "$unit is $state; retry when it settles" ;;
+	*) die "could not determine the state of $unit" ;;
+	esac
+done
+
 # Find the binary.
 if [ -z "$binary" ]; then
 	for b in "$here/gomcp" "$here/../gomcp" "$here/../bin/gomcp" "$(command -v gomcp || true)"; do

@@ -22,7 +22,7 @@ Issues and pull requests are welcome; see [Development](#development).
 
 | Tool | What it does | Changes the host |
 | --- | --- | --- |
-| `guest_health` | One-call health check: OS, kernel, uptime, load, memory, swap, disk, failed units, NTP sync, sudo access, open sessions, active calls and their execution processes. Includes warnings | no |
+| `guest_health` | One-call health check: OS, kernel, uptime, load, memory, swap, disk, failed units, NTP sync, sudo access, open sessions, running background jobs, active calls and their execution processes. Includes warnings | no |
 | `bash` | Run a command with `bash -lc`. Returns combined output and the exit code. On timeout (default 15 min, max 24 h) its process group gets SIGTERM, then SIGKILL 2 s later. When gomcp does not itself run as root, root processes get neither, except that `sudo` passes the SIGTERM on to its command, so wrap long root commands as `sudo timeout -k 5 <secs> cmd`. With `background: true` it starts a [background job](#background-jobs) instead | **yes** |
 | `job_output` | New output of a background job since the last read, or from an offset. Can wait for a regex, or show the visible screen | no |
 | `job_input` | Type a line, or send keys such as `C-c`, `Up` or `Enter`, to a running job, then return what it printed | **yes** |
@@ -155,8 +155,8 @@ session lock and audit ID. If the MCP transport dies, that call can finish while
 disconnected. No per-call flag or named script is needed.
 
 1. Reconnect to the same host, data directory and audit database. Call `guest_health` to see
-   open sessions, live calls and the number of processes executing them. Health checks exclude
-   themselves. Unverifiable calls are reported separately.
+   open sessions, live calls, the number of processes executing them, and running background jobs.
+   Health checks exclude themselves. Calls and jobs whose activity cannot be verified have separate counts.
 2. In stateful mode, use `session_list` to find the existing workspace and pass its ID again.
 3. Use `audit_log` with `tool` or `in_session` to find the original call. Query its numeric
    `id` for the outcome and retained output. Use `job_list` and `job_output` for background jobs.
@@ -335,8 +335,8 @@ gomcp serve --audit-db postgres --audit-dsn-file /etc/gomcp/audit-dsn
 ```
 
 The schema is created and migrated on start (with [goose](https://github.com/pressly/goose)).
-`--audit-retention 90d` deletes older records; in a shared PostgreSQL database each host prunes only
-its own. `--audit-db off` turns the log off.
+`--audit-retention 90d` keeps results for 90 days after completion and preserves outstanding calls.
+Receipts for confirmed interruptions expire based on their start time. Each PostgreSQL host prunes its own records. `--audit-db off` turns the log off.
 Search it from a shell, as the same user and with the same `--audit-*` settings:
 
 ```sh
@@ -463,6 +463,10 @@ whoever read it can still use it, so remove `/etc/gomcp/token`, run the installe
 the clients the new token. A firewall written by the installer moves to the port `gomcp.env`
 listens on; a hand-written `/etc/gomcp/gomcp.nft` is kept as is. `--allow` replaces the allow-list
 and `--no-firewall` removes the firewall.
+
+To change the service account, let active calls and background jobs finish, then run
+`sudo systemctl stop gomcp.service gomcp-calls.socket gomcp-calls.service` before reinstalling
+with `--user`. The installer checks the live socket and worker owners before writing any files.
 
 When you upgrade, check the kept `gomcp.env`: `GOMCP_READ_ONLY`, `GOMCP_AUDIT_REQUIRED` and
 `GOMCP_AUDIT_MIGRATE` must be `true` or `false` (or `1`/`0`, `yes`/`no`, `on`/`off`) with no

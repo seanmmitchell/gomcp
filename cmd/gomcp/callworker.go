@@ -66,6 +66,8 @@ func (c workerConn) Close() error { return c.close() }
 // from the audit log. Cancel frames are ordered after their call on the wire.
 type callClient struct {
 	server context.Context
+	stop   context.CancelFunc
+	writer chan struct{} // serializes handshakes, call IDs and frames
 	cfg    workerConfig
 	socket string
 	mu     sync.Mutex
@@ -79,13 +81,11 @@ type workerStream struct {
 }
 
 func newCallClient(server context.Context, cfg tools.Config, audit state, socket string, level slog.Level) *callClient {
-	return &callClient{server: server, cfg: workerConfig{Config: cfg, AuditDB: audit.auditDB, AuditDSN: audit.auditDSN, AuditOutput: audit.auditOutput, LogLevel: level}, socket: socket}
-
+	server, stop := context.WithCancel(server)
+	return &callClient{server: server, stop: stop, writer: make(chan struct{}, 1), cfg: workerConfig{Config: cfg, AuditDB: audit.auditDB, AuditDSN: audit.auditDSN, AuditOutput: audit.auditOutput, LogLevel: level}, socket: socket}
 }
 
 func (c *callClient) connect(ctx context.Context) (*workerStream, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	var conn io.ReadWriteCloser
 	var err error
 	if c.socket != "" {
@@ -123,7 +123,13 @@ func (c *callClient) connect(ctx context.Context) (*workerStream, error) {
 		return fail(ctx.Err())
 	}
 	s := &workerStream{conn: conn, enc: enc, pending: make(map[uint64]chan workerReply)}
+	c.mu.Lock()
+	if err := c.server.Err(); err != nil {
+		c.mu.Unlock()
+		return fail(err)
+	}
 	c.stream = s
+	c.mu.Unlock()
 	go c.read(s, dec)
 	return s, nil
 }
@@ -154,47 +160,94 @@ func (c *callClient) read(s *workerStream, dec *json.Decoder) {
 }
 
 func (c *callClient) close() {
+	c.stop()
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.stream != nil {
-		c.stream.conn.Close()
-		c.stream = nil
+	s := c.stream
+	c.stream = nil
+	c.mu.Unlock()
+	if s != nil {
+		s.conn.Close()
 	}
 }
 
-func (c *callClient) run(ctx context.Context, call tools.Invocation) (string, error) {
-	done := make(chan workerReply, 1)
-	c.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		c.mu.Unlock()
-		return "", err
+const frameTimeout = 30 * time.Second
+
+// Only a complete frame can start a call. If a write stalls or fails, retire
+// that stream: it may contain a partial frame, and retrying could run it twice.
+func (c *callClient) send(ctx context.Context, f workerFrame, original *workerStream, done chan workerReply) (*workerStream, uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, frameTimeout)
+	defer cancel()
+	stop := context.AfterFunc(c.server, cancel)
+	defer stop()
+	select {
+	case c.writer <- struct{}{}:
+		defer func() { <-c.writer }()
+	case <-ctx.Done():
+		return nil, 0, ctx.Err()
 	}
 	if err := c.server.Err(); err != nil {
-		c.mu.Unlock()
-		return "", err
+		return nil, 0, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	c.mu.Lock()
 	s := c.stream
+	c.mu.Unlock()
+	if original != nil {
+		c.mu.Lock()
+		pending := original.pending[f.ID] != nil
+		c.mu.Unlock()
+		if !pending {
+			return original, f.ID, nil // the reply is already buffered
+		}
+	}
+	if original != nil && s != original {
+		return nil, 0, errors.New("call worker disconnected; check audit_log before retrying")
+	}
 	if s == nil {
 		var err error
 		s, err = c.connect(ctx)
 		if err != nil {
-			c.mu.Unlock()
-			return "", fmt.Errorf("opening call worker: %w", err)
+			return nil, 0, fmt.Errorf("opening call worker: %w", err)
 		}
 	}
-	s.next++
-	id := s.next
-	s.pending[id] = done
-	err := s.enc.Encode(workerFrame{ID: id, Call: &call})
+	if f.Call != nil {
+		s.next++
+		f.ID = s.next
+		c.mu.Lock()
+		s.pending[f.ID] = done
+		c.mu.Unlock()
+	}
+	interrupt := context.AfterFunc(ctx, func() { s.conn.Close() })
+	err := s.enc.Encode(f)
+	if !interrupt() && err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		s.conn.Close()
-		delete(s.pending, id)
-		c.stream = nil
+		c.mu.Lock()
+		if c.stream == s {
+			c.stream = nil
+		}
+		delete(s.pending, f.ID)
+		c.mu.Unlock()
+		return nil, 0, fmt.Errorf("writing to call worker: %w (check audit_log before retrying)", err)
 	}
-	c.mu.Unlock()
+	return s, f.ID, nil
+}
+
+func (c *callClient) run(ctx context.Context, call tools.Invocation) (string, error) {
+	done := make(chan workerReply, 1)
+	s, id, err := c.send(ctx, workerFrame{Call: &call}, nil, done)
 	if err != nil {
-		return "", fmt.Errorf("handing off call: %w (check audit_log before retrying)", err)
+		return "", err
 	}
+	defer func() {
+		c.mu.Lock()
+		delete(s.pending, id)
+		c.mu.Unlock()
+	}()
 	var reply workerReply
 	select {
 	case reply = <-done:
@@ -204,17 +257,16 @@ func (c *callClient) run(ctx context.Context, call tools.Invocation) (string, er
 		if c.server.Err() != nil {
 			return "", c.server.Err()
 		}
-		c.mu.Lock()
-		if s.pending[id] != nil {
-			if err := s.enc.Encode(workerFrame{ID: id, ClientGone: tools.ClientGone(ctx)}); err != nil {
-				s.conn.Close()
-			}
+		// A cancellation has its own delivery budget because ctx already ended.
+		wait, cancel := context.WithTimeout(c.server, frameTimeout)
+		defer cancel()
+		if _, _, err := c.send(wait, workerFrame{ID: id, ClientGone: tools.ClientGone(ctx)}, s, nil); err != nil {
+			return "", fmt.Errorf("canceling call: %w (check audit_log for its outcome)", err)
 		}
-		c.mu.Unlock()
 		select {
 		case reply = <-done:
-		case <-c.server.Done():
-			return "", c.server.Err()
+		case <-wait.Done():
+			return "", fmt.Errorf("waiting for canceled call: %w (check audit_log for its outcome)", wait.Err())
 		}
 	}
 	if reply.Error != "" {

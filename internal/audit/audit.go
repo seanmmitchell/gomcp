@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/glebarez/sqlite"
+	"github.com/gofrs/flock"
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 	"gorm.io/driver/postgres"
@@ -39,7 +40,8 @@ var Drivers = []string{"sqlite", "postgres"}
 
 // Options configure Open.
 type Options struct {
-	Driver string // sqlite or postgres
+	Driver  string // sqlite or postgres
+	DataDir string // local state shared by the execution worker and its transports
 	// DSN is the SQLite file path, or a PostgreSQL URL or key=value
 	// connection string.
 	DSN string
@@ -84,8 +86,9 @@ type Store struct {
 	stopBg    context.CancelFunc
 	retries   sync.WaitGroup // retry
 
-	mu      sync.Mutex
-	running map[int64]bool // the calls Begin recorded that Finish has not completed yet
+	mu          sync.Mutex
+	activityDir string
+	running     map[int64]*flock.Flock // the calls Begin recorded that Finish has not completed yet
 	// kept holds, oldest first, the results Finish could not store. retry
 	// stores them in the background, and Close a last time.
 	kept     []keptResult
@@ -207,9 +210,15 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 		return nil, err
 	}
 	st := &Store{db: db, read: db, driver: o.Driver, dialect: dialect, host: o.Host,
-		maxOutput: o.MaxOutput, maxArgs: o.MaxArgs, migrated: applied, log: o.Logger, running: map[int64]bool{}}
+		maxOutput: o.MaxOutput, maxArgs: o.MaxArgs, migrated: applied, log: o.Logger, running: make(map[int64]*flock.Flock)}
 	if o.Driver == "sqlite" {
 		st.file = o.DSN
+		if o.DataDir == "" {
+			o.DataDir = filepath.Dir(o.DSN)
+		}
+	}
+	if o.DataDir != "" {
+		st.activityDir = filepath.Join(o.DataDir, "active-calls")
 	}
 	if st.host == "" {
 		st.host, _ = os.Hostname()
@@ -415,6 +424,10 @@ func (s *Store) Close() error {
 	s.mu.Lock()
 	again, busy := s.closed, s.retrying || len(s.kept) > 0
 	s.closed = true
+	for id, lock := range s.running {
+		releaseActivity(lock)
+		delete(s.running, id)
+	}
 	s.mu.Unlock()
 	if again {
 		return nil
@@ -500,10 +513,62 @@ func (s *Store) Begin(ctx context.Context, c tools.CallRecord) (int64, error) {
 	}
 	// The INSERT assigns the id: a query in the moment between its commit
 	// and this may still show the new call as unfinished.
+	var lock *flock.Flock
+	if s.activityDir != "" && row.PID == int64(os.Getpid()) && row.Host == text(s.host) {
+		var err error
+		lock, err = s.lockCall(row)
+		if err != nil {
+			s.log.Warn("audit: other processes cannot verify this call's activity", "record", row.ID, "error", err)
+		}
+	}
 	s.mu.Lock()
-	s.running[row.ID] = true
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	if s.closed {
+		releaseActivity(lock)
+		return 0, errors.New("audit store closed")
+	}
+	s.running[row.ID] = lock
 	return row.ID, nil
+}
+
+// The receipt ID and start time identify one invocation. PostgreSQL stores
+// timestamps at microsecond precision. The file holds no arguments or output.
+func (s *Store) activityPath(r toolCall) string {
+	return filepath.Join(s.activityDir, fmt.Sprintf("%d-%d-%d.lock", r.PID, r.ID, r.StartedAt.UnixMicro()))
+}
+
+func (s *Store) lockCall(r toolCall) (*flock.Flock, error) {
+	if err := privfs.MkdirAll(s.activityDir); err != nil {
+		return nil, err
+	}
+	lock := flock.New(s.activityPath(r), flock.SetFlag(os.O_CREATE|os.O_EXCL|os.O_RDWR))
+	ok, err := lock.TryLock()
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errors.New("call activity lock already held")
+	}
+	return lock, nil
+}
+
+func releaseActivity(lock *flock.Flock) {
+	if lock != nil {
+		lock.Close()
+		os.Remove(lock.Path())
+	}
+}
+
+// Concurrent observers use shared locks and never create a missing file.
+// Only the worker holds an exclusive lock, until Finish or process exit.
+func (s *Store) hasActivityLock(r toolCall) bool {
+	if s.activityDir == "" {
+		return false
+	}
+	probe := flock.New(s.activityPath(r), flock.SetFlag(os.O_RDONLY))
+	free, err := probe.TryRLock()
+	defer probe.Close()
+	return err == nil && !free
 }
 
 // Finish completes the record Begin made with the call's result. It
@@ -511,13 +576,13 @@ func (s *Store) Begin(ctx context.Context, c tools.CallRecord) (int64, error) {
 // output_bytes and finished. A result it cannot store (the database is
 // down or locked) is kept, up to maxKept, and tried again in the
 // background with growing pauses, and a last time by Close. Until then
-// this process shows the call with its result, and the others without one
-// (running, or unfinished where they cannot tell).
+// this process shows the retained result and other processes see an unfinished record.
 func (s *Store) Finish(ctx context.Context, id int64, c tools.CallRecord) error {
 	// The call shows as running until its result is stored or kept, and
 	// then with its result (Query looks for a kept one first).
 	defer func() {
 		s.mu.Lock()
+		releaseActivity(s.running[id])
 		delete(s.running, id)
 		s.mu.Unlock()
 	}()
@@ -856,21 +921,18 @@ func (s *Store) Activity(ctx context.Context) (tools.Activity, error) {
 	return activity, nil
 }
 
-// state tells what became of a call that has no result: whether the gomcp
-// process that ran it is still there. Only this host's processes can be
-// checked, and only where the system tells when a process started can a
-// process be told from a later one that got the same pid: elsewhere a call
-// whose pid is in use again is unfinished, not running.
+// state distinguishes confirmed running calls (owned here or holding a local
+// activity lock), interrupted calls (their process is gone), and unknowns.
 func (s *Store) state(r toolCall) string {
 	if r.Host != text(s.host) || r.PID <= 0 {
 		return tools.StateUnfinished
 	}
 	if int(r.PID) == os.Getpid() {
 		s.mu.Lock()
-		running := s.running[r.ID]
+		_, running := s.running[r.ID]
 		s.mu.Unlock()
 		switch {
-		case running:
+		case running || s.hasActivityLock(r):
 			return tools.StateRunning
 		case r.StartedAt.Before(processStart):
 			return tools.StateInterrupted // an earlier process with this pid
@@ -879,34 +941,64 @@ func (s *Store) state(r toolCall) string {
 	}
 	alive, started, known := processInfo(int(r.PID))
 	switch {
-	case !known:
-		return tools.StateUnfinished
-	case !alive:
+	case known && !alive:
 		return tools.StateInterrupted
-	case started.IsZero():
-		return tools.StateUnfinished // maybe a later process with this pid
-	case started.After(r.StartedAt.Add(time.Second)):
+	case known && started.After(r.StartedAt.Add(time.Second)):
 		return tools.StateInterrupted // a later process with this pid
+	case s.hasActivityLock(r):
+		return tools.StateRunning
+	default:
+		return tools.StateUnfinished // a live PID alone cannot confirm this call
 	}
-	return tools.StateRunning
 }
 
 func escapeLike(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
-// Prune deletes the calls older than age and returns how many it deleted.
+// Prune expires completed results by end time and confirmed interruptions by start time.
 // In PostgreSQL, which several hosts may share, it deletes only this
 // host's: the others' are theirs to prune (by their own clocks). A SQLite
 // file holds only this machine's calls, also those recorded under an
 // earlier hostname, and Prune deletes them all.
 func (s *Store) Prune(ctx context.Context, age time.Duration) (int64, error) {
-	tx := s.db.WithContext(ctx).Where("started_at < ?", time.Now().Add(-age).UTC())
+	cutoff := time.Now().Add(-age).UTC()
+	tx := s.read.WithContext(ctx).Select("id", "started_at", "duration_ms", "finished", "host", "pid").Where("started_at < ?", cutoff)
 	if s.Shared() {
 		tx = tx.Where("host = ?", text(s.host))
 	}
-	res := tx.Delete(&toolCall{})
-	return res.RowsAffected, res.Error
+	var rows []toolCall
+	var count int64
+	err := tx.FindInBatches(&rows, 256, func(_ *gorm.DB, _ int) error {
+		var completed, interrupted []int64
+		for _, r := range rows {
+			if r.Finished {
+				if r.StartedAt.Add(time.Duration(r.DurationMs) * time.Millisecond).Before(cutoff) {
+					completed = append(completed, r.ID)
+				}
+			} else if s.state(r) == tools.StateInterrupted {
+				interrupted = append(interrupted, r.ID)
+			}
+		}
+		// Recheck finished in the deletion in case Finish won the race.
+		del := s.db.WithContext(ctx).Where("(finished = ? AND id IN ?) OR (finished = ? AND id IN ?)", true, completed, false, interrupted)
+		if len(completed)+len(interrupted) > 0 {
+			res := del.Delete(&toolCall{})
+			count += res.RowsAffected
+			if res.Error != nil {
+				return res.Error
+			}
+		}
+		if s.activityDir != "" {
+			for _, r := range rows {
+				if slices.Contains(interrupted, r.ID) {
+					os.Remove(s.activityPath(r))
+				}
+			}
+		}
+		return nil
+	}).Error
+	return count, err
 }
 
 // Shared reports whether other hosts may record into the store too: a

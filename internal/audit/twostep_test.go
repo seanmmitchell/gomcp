@@ -309,8 +309,12 @@ func TestUnfinishedState(t *testing.T) {
 
 	me := os.Getpid()
 	check("a call this process runs", state(st, time.Now(), me), tools.StateRunning)
-	check("a call of an earlier process with this pid", state(other, processStart.Add(-time.Hour), me), tools.StateInterrupted)
-	check("a call of this process that is not running", state(other, time.Now(), me), tools.StateUnfinished)
+	old := state(other, processStart.Add(-time.Hour), me)
+	currentStore := state(other, time.Now(), me)
+	check("a call in another store of this process", currentStore, tools.StateRunning)
+	other.Close() // the uncompleted receipts no longer have an owner
+	check("a call of an earlier process with this pid", old, tools.StateInterrupted)
+	check("a call of this process that is not running", currentStore, tools.StateUnfinished)
 
 	child := exec.Command(os.Args[0], "-test.run=^TestHelperSleep$")
 	child.Env = append(os.Environ(), "GOMCP_TEST_HELPER_SLEEP=1")
@@ -326,12 +330,12 @@ func TestUnfinishedState(t *testing.T) {
 	pid := child.Process.Pid
 	// Where the system tells when a process started, a process that
 	// started after the call is not the one that ran it.
-	running, reused := tools.StateRunning, tools.StateInterrupted
+	reused := tools.StateInterrupted
 	if runtime.GOOS != "linux" && runtime.GOOS != "windows" && runtime.GOOS != "darwin" && runtime.GOOS != "freebsd" {
-		running, reused = tools.StateUnfinished, tools.StateUnfinished
+		reused = tools.StateUnfinished
 	}
 	current := state(st, time.Now(), pid)
-	check("a call of a live process", current, running)
+	check("a live PID without per-call ownership", current, tools.StateUnfinished)
 	check("a call of an earlier process with a pid in use", state(st, time.Now().Add(-time.Hour), pid), reused)
 	stdin.Close()
 	child.Wait()

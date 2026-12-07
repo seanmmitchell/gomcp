@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -137,7 +138,7 @@ func TestRecoverShellWaitAndSession(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("worker held the dead transport's stderr open")
 	}
-	reconnected, _ := restartClient(t, ctx, args...)
+	reconnected, _ := restartClient(t, ctx, append(args, "--audit-retention", "1ms")...)
 	if s := restartCall(t, ctx, reconnected, "session_list", nil); !strings.Contains(s, id) {
 		t.Fatal(s)
 	}
@@ -173,6 +174,41 @@ func TestRecoverShellWaitAndSession(t *testing.T) {
 	if !strings.Contains(health, "active calls=0, execution processes=0, active sessions=0") {
 		t.Fatal(health)
 	}
+}
+
+func TestBackgroundJobHealthAfterRestart(t *testing.T) {
+	t.Setenv("GOMCP_CALL_SOCKET", "")
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	dir, work := privateDir(t), privateDir(t)
+	shell, command := "sh -c", "while [ ! -f release ]; do sleep 0.1; done"
+	if runtime.GOOS == "windows" {
+		shell = "powershell.exe -NoProfile -NonInteractive -Command"
+		command = "while (!(Test-Path release)) { Start-Sleep -Milliseconds 100 }"
+	}
+	args := []string{"--data-dir", dir, "--shell", shell, "--job-backend", "pipe"}
+	release := filepath.Join(work, "release")
+	defer os.WriteFile(release, nil, 0600)
+	cs, proc := restartClient(t, ctx, args...)
+	out := restartCall(t, ctx, cs, "bash", map[string]any{"background": true, "command": command, "cwd": work, "timeout": 30})
+	if !strings.Contains(out, "started background job 1") {
+		t.Fatal(out)
+	}
+	if err := proc.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	front, _ := restartClient(t, ctx, args...)
+	jobCount := regexp.MustCompile(`(?m)^jobs:\s+(\d+) running$`)
+	check := func(want string) bool {
+		health := restartCall(t, ctx, front, "guest_health", nil)
+		m := jobCount.FindStringSubmatch(health)
+		return len(m) == 2 && m[1] == want && strings.Contains(health, "active calls=0")
+	}
+	untilRestart(t, func() bool { return check("1") })
+	if err := os.WriteFile(release, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	untilRestart(t, func() bool { return check("0") })
 }
 
 // A transport can die before the worker has even decoded its request. A torn
@@ -221,6 +257,58 @@ func TestCallHandoffAtDisconnect(t *testing.T) {
 				t.Fatalf("complete handoff: %q, %v, %v, %+v", b, err, rerr, rows)
 			}
 		}
+	}
+}
+
+// A worker can stay alive and stop reading. A partial write must not hold
+// the pending-call mutex, block a queued caller's cancellation or prevent shutdown.
+func TestStalledWorkerWrite(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		client := newCallClient(t.Context(), tools.Config{}, state{}, "", slog.LevelInfo)
+		local, peer := net.Pipe()
+		t.Cleanup(func() { peer.Close(); client.close() })
+		s := &workerStream{conn: local, enc: json.NewEncoder(local), pending: make(map[uint64]chan workerReply)}
+		client.stream = s
+		go client.read(s, json.NewDecoder(local))
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { _, err := client.run(ctx, tools.Invocation{Tool: "wait_for"}); done <- err }()
+		// Read just the first byte so the writer definitely holds a partial frame.
+		if _, err := io.ReadFull(peer, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		queued, stop := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		queuedDone := make(chan error, 1)
+		go func() { _, err := client.run(queued, tools.Invocation{Tool: "wait_for"}); queuedDone <- err }()
+		select {
+		case err := <-queuedDone:
+			if err != context.DeadlineExceeded {
+				t.Fatalf("queued write: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("queued caller remained blocked after its deadline")
+		}
+		stop()
+		if shutdown {
+			closed := make(chan struct{})
+			go func() { client.close(); close(closed) }()
+			select {
+			case <-closed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("shutdown blocked on a stalled worker")
+			}
+		} else {
+			cancel()
+		}
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "audit_log") {
+				t.Fatalf("partial frame: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("writer remained blocked")
+		}
+		cancel()
 	}
 }
 

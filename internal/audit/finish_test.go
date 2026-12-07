@@ -114,6 +114,62 @@ func TestFinishRetried(t *testing.T) {
 	}
 }
 
+func TestRetentionAndActivityDuringCompletionFailure(t *testing.T) {
+	setRetries(t, time.Hour, time.Hour)
+	var logs bytes.Buffer
+	worker, front := keptStores(t, &logs)
+	ctx := t.Context()
+	start := time.Now()
+	id, err := worker.Begin(ctx, tools.CallRecord{Started: start, Host: "kali", PID: os.Getpid(), Tool: "wait_for"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPrune := func() {
+		t.Helper()
+		if n, err := front.Prune(ctx, 20*time.Millisecond); n != 0 || err != nil {
+			t.Fatalf("pruning an outstanding or freshly completed call: deleted %d, %v", n, err)
+		}
+	}
+	checkActivity := func(calls, unknown int) {
+		t.Helper()
+		a, err := front.Activity(ctx)
+		if err != nil || a.Calls != calls || a.Processes != calls || a.Unverified != unknown {
+			t.Fatalf("calls=%d, unverified=%d: %+v, %v", calls, unknown, a, err)
+		}
+	}
+	time.Sleep(40 * time.Millisecond)
+	checkPrune()
+	checkActivity(1, 0)
+	var down atomic.Bool
+	down.Store(true)
+	hookResults(t, worker, func() error {
+		if down.Load() {
+			return errors.New("temporary completion failure")
+		}
+		return nil
+	})
+	if err := worker.Finish(ctx, id, tools.CallRecord{Duration: time.Since(start), OK: true, Output: "original result"}); err == nil {
+		t.Fatal("completion unexpectedly succeeded")
+	}
+	// The owner process is still live while its result awaits a retry.
+	checkActivity(0, 1)
+	checkPrune()
+	down.Store(false)
+	if err := worker.storeKept(ctx); err != nil {
+		t.Fatal(err)
+	}
+	longStart := time.Now().Add(-48 * time.Hour)
+	if err := worker.Record(ctx, tools.CallRecord{Started: longStart, Duration: time.Since(longStart), Host: "kali", Tool: "bash", OK: true}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := front.Prune(ctx, time.Hour); n != 0 || err != nil {
+		t.Fatalf("pruned a recently completed result: %d, %v", n, err)
+	}
+	if r := get(t, front, id); r.State != "" || r.Output != "original result" {
+		t.Fatalf("recovered receipt: %+v", r)
+	}
+}
+
 // Close stores the results that wait to be stored. Until then the process
 // that ran the call shows its result.
 func TestCloseStoresKeptResults(t *testing.T) {

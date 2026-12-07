@@ -1270,6 +1270,34 @@ func (m *jobManager) readJobs() ([]jobMeta, error) {
 	return jobs, readErr
 }
 
+// Another transport can use a different tmux socket with the same data directory.
+func (m *jobManager) recordedState(ctx context.Context, j jobMeta) jobState {
+	if j.Backend == "tmux" && j.TmuxSocket != "" && j.TmuxSocket != m.socket {
+		return newJobManager(m.dir, j.TmuxSocket, "tmux", m.shell).endState(ctx, j)
+	}
+	return m.endState(ctx, j)
+}
+
+// activity observes jobs without expiring them or returning commands or output.
+func (m *jobManager) activity(ctx context.Context) (running, unknown int, err error) {
+	jobs, err := m.readJobs()
+	if err != nil {
+		return 0, 0, err
+	}
+	for i, j := range jobs {
+		if ctx.Err() != nil {
+			return running, unknown + len(jobs) - i, nil
+		}
+		st := m.recordedState(ctx, j)
+		if st.Running {
+			running++
+		} else if st.Unknown {
+			unknown++
+		}
+	}
+	return running, unknown, nil
+}
+
 // sessionJobsInUse includes jobs that cannot currently be confirmed finished.
 func (m *jobManager) sessionJobsInUse(ctx context.Context, id string) ([]string, error) {
 	jobs, err := m.readJobs()
@@ -1278,11 +1306,7 @@ func (m *jobManager) sessionJobsInUse(ctx context.Context, id string) ([]string,
 		if j.AgentSession != id {
 			continue
 		}
-		owner := m
-		if j.Backend == "tmux" && j.TmuxSocket != "" && j.TmuxSocket != m.socket {
-			owner = newJobManager(m.dir, j.TmuxSocket, "tmux", m.shell)
-		}
-		if st := owner.state(ctx, j); st.Running || st.Unknown {
+		if st := m.recordedState(ctx, j); st.Running || st.Unknown {
 			ids = append(ids, strconv.Itoa(j.ID))
 		}
 	}

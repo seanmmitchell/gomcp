@@ -91,7 +91,7 @@ func openAudit(ctx context.Context, s state, maxOutput int, log *slog.Logger) (*
 		}
 		dsn = filepath.Join(s.dataDir, "audit.db")
 	}
-	st, err := audit.Open(ctx, audit.Options{Driver: s.auditDB, DSN: dsn, MaxOutput: maxOutput, MaxArgs: 256 << 10, NoMigrate: !s.auditMigrate, Logger: log})
+	st, err := audit.Open(ctx, audit.Options{Driver: s.auditDB, DataDir: s.dataDir, DSN: dsn, MaxOutput: maxOutput, MaxArgs: 256 << 10, NoMigrate: !s.auditMigrate, Logger: log})
 	if err != nil {
 		hint := "--audit-db off disables the audit log"
 		if s.auditDB == "sqlite" {

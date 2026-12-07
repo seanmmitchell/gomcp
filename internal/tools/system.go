@@ -151,7 +151,7 @@ func (r *registry) addHealth() {
 		Name:  "guest_health",
 		Title: "Host health summary",
 		Description: "One-call health check of this host: OS, kernel, uptime, load, memory, swap, disk usage " +
-			"of /, open sessions, active MCP calls and their processes, failed systemd units, clock sync, the server's user and sudo access, and warnings for " +
+			"of /, open sessions, running background jobs, active MCP calls and their processes, failed systemd units, clock sync, the server's user and sudo access, and warnings for " +
 			"anything that looks wrong. Start here when asked how the machine is doing.",
 	}, false, r.health)
 }
@@ -250,6 +250,19 @@ func (r *registry) health(ctx context.Context, _ healthIn) (string, error) {
 		}
 	} else {
 		field("MCP work", "unavailable (no activity store)")
+	}
+
+	query, cancel := context.WithTimeout(ctx, 3*time.Second)
+	running, unknown, err := r.jobs.activity(query)
+	cancel()
+	if err != nil {
+		field("jobs", "unknown")
+	} else {
+		v := fmt.Sprintf("%d running", running)
+		if unknown != 0 {
+			v += fmt.Sprintf(", %d unverified", unknown)
+		}
+		field("jobs", v)
 	}
 
 	status := "status: ok\n"
