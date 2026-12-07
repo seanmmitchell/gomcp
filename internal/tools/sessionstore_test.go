@@ -232,7 +232,7 @@ func TestSessionStore(t *testing.T) {
 	if err := s.applyEnv(m3.ID, envDelta{"VALUE": sp("first")}); err != nil {
 		t.Fatal(err)
 	}
-	out, err := s.shellCall(m3.ID, time.Minute)
+	out, err := s.shellCall(m3.ID, callDeadline(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +284,10 @@ func TestSessionSweep(t *testing.T) {
 	// Call records: one of a call still running (its deadline is ahead),
 	// one past its deadline and one without a deadline, left by a gomcp
 	// that died; and a reservation never taken.
-	running, err := s.callDir(inCall.ID, time.Hour)
+	if _, err := s.shellCall(idle.ID, startupPrefix); err != nil {
+		t.Fatal(err)
+	}
+	running, err := s.callDir(inCall.ID, callDeadline(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

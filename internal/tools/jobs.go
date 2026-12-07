@@ -78,6 +78,8 @@ type jobMeta struct {
 	argv []string
 	// Session metadata for shells that do not use the POSIX wrapper.
 	vars []string
+	// Windows retains the startup process group until the session handoff.
+	finishPipeStartup func(ready string) error
 }
 
 // commandLine is what the job runs: the shell with its command, or argv.
@@ -187,7 +189,6 @@ type jobManager struct {
 }
 
 type pipeJob struct {
-	cmd   *exec.Cmd
 	stdin io.WriteCloser
 	busy  atomic.Bool // a write to stdin is still waiting for the job to read
 }
@@ -347,12 +348,26 @@ func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.
 // jobLaunch supplies session metadata or builds the shell wrapper with a
 // job-owned handoff marker after the job ID has been allocated.
 type jobLaunch struct {
-	session string
-	vars    []string
-	argv    func(ready string) []string
+	session  string
+	vars     []string
+	argv     func(ready string) []string
+	snapshot string
 }
 
 func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit time.Duration, launch jobLaunch) (jobMeta, error) {
+	j, err := m.launchJob(ctx, command, cwd, limit, launch)
+	if launch.snapshot != "" {
+		err = m.finishStartup(ctx, j, launch.snapshot, err)
+	}
+	// Checking old jobs can involve other tmux servers. Do it after the
+	// new job has finished its handoff and can run independently.
+	if j.ID != 0 {
+		m.prune(ctx)
+	}
+	return j, err
+}
+
+func (m *jobManager) launchJob(ctx context.Context, command, cwd string, limit time.Duration, launch jobLaunch) (jobMeta, error) {
 	// Absolute, so a tmux job (which changes to it from its pane's own
 	// start directory) and a pipe job resolve it the same way.
 	if abs, err := filepath.Abs(cwd); err == nil {
@@ -385,7 +400,6 @@ func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit tim
 	if err := m.save(j); err != nil {
 		return j, err
 	}
-	m.prune(ctx)
 	return j, nil
 }
 
@@ -423,9 +437,7 @@ func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit tim
 // does not start with a digit) and cleanTerminal removes.
 func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 	j.Backend, j.Session = "tmux", fmt.Sprintf("gomcp-%d", j.ID)
-	if j.AgentSession != "" {
-		j.TmuxSocket = m.socket
-	}
+	j.TmuxSocket = m.socket
 	j.EndMark = "gomcp-end-" + rand.Text()
 	channel := fmt.Sprintf("gomcp-go-%d", j.ID)
 	script := `tmux wait-for "$1"; exitf=$2 logf=$3 endm=$4; ` +
@@ -514,44 +526,76 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 	if err != nil {
 		return err
 	}
+	defer logf.Close()
 	argv := j.commandLine(m.shell)
 	cmd := exec.Command(argv[0], argv[1:]...)
+	start := startPipeCommand
 	if len(j.argv) > 0 {
 		quoteArgs(cmd) // the session wrapper, in an MSYS shell on Windows (see quoteArgs)
+		start = startSessionPipe
 	}
 	cmd.Dir = j.Cwd
 	if len(j.vars) != 0 {
 		cmd.Env = append(cmd.Environ(), j.vars...)
 	}
-	cmd.Stdout, cmd.Stderr = logf, logf
 	setProcessGroup(cmd)
-	stdin, err := cmd.StdinPipe()
+	p, err := start(cmd, logf)
 	if err != nil {
-		logf.Close()
 		return err
 	}
-	if err := cmd.Start(); err != nil {
-		logf.Close()
-		return err
+	j.PID = p.pid
+	var reaped chan struct{}
+	if p.finishStartup != nil {
+		reaped = make(chan struct{})
+		j.finishPipeStartup = func(ready string) error {
+			if err := p.finishStartup(ready); err != nil {
+				return err
+			}
+			if ready == "" {
+				// The group has exited. Finish publishing the exit status
+				// before the caller can remove this job's files.
+				<-reaped
+			}
+			return nil
+		}
 	}
-	logf.Close() // the child has its own copy
-	j.PID = cmd.Process.Pid
 	j.StartID, _ = processStartID(j.PID)
 	m.mu.Lock()
-	m.pipes[j.ID] = &pipeJob{cmd: cmd, stdin: stdin}
+	m.pipes[j.ID] = &pipeJob{stdin: p.stdin}
 	m.mu.Unlock()
 	go func() {
-		_ = cmd.Wait()
-		code := -1
-		if cmd.ProcessState != nil {
-			code = cmd.ProcessState.ExitCode()
-		}
+		code := p.wait()
 		_ = os.WriteFile(m.path(j.ID, ".exit"), []byte(strconv.Itoa(code)+"\n"), 0o600)
 		m.mu.Lock()
 		delete(m.pipes, j.ID)
 		m.mu.Unlock()
+		if reaped != nil {
+			close(reaped)
+		}
 	}()
 	return nil
+}
+
+type startedPipe struct {
+	pid           int
+	stdin         io.WriteCloser
+	wait          func() int
+	finishStartup func(ready string) error
+}
+
+func startPipeCommand(cmd *exec.Cmd, log *os.File) (startedPipe, error) {
+	cmd.Stdout, cmd.Stderr = log, log
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return startedPipe{}, err
+	}
+	if err := cmd.Start(); err != nil {
+		return startedPipe{}, err
+	}
+	return startedPipe{pid: cmd.Process.Pid, stdin: stdin, wait: func() int {
+		_ = cmd.Wait()
+		return cmd.ProcessState.ExitCode()
+	}}, nil
 }
 
 // jobState is a job's status for display.

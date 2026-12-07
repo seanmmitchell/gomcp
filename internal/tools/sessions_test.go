@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -530,6 +531,11 @@ func TestSessionJob(t *testing.T) {
 			// Every session sees every job.
 			id2 := startSession(t, cs, "other")
 			contains(t, ok(t, cs, "job_list", map[string]any{"session": id2}), "SESSION", id)
+			if backend == "pipe" {
+				reader := job(`IFS= read -r line && printf 'received=%s\n' "$line"`)
+				reply := ok(t, cs, "job_input", map[string]any{"session": id, "id": reader, "input": "hello", "wait_for": "received=hello", "wait": 10})
+				contains(t, reply, "received=hello")
+			}
 			if runtime.GOOS == "windows" {
 				return // no signals there
 			}
@@ -647,7 +653,7 @@ func TestActiveSessionProtectsWait(t *testing.T) {
 			t.Fatal("wait_for never acquired its session")
 		}
 	}
-	snapshot, err := store.callDir(id, time.Second)
+	snapshot, err := store.callDir(id, callDeadline(time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -673,7 +679,7 @@ func TestSessionJobRestoresBeforeClose(t *testing.T) {
 	cfg := statefulConfig(t)
 	cfg.JobBackend = "pipe"
 	cfg.DefaultTimeout = time.Second
-	cfg.Shell = []string{"bash", "-o", "pipefail", "-c"}
+	cfg.Shell = []string{"bash", "-c", "-o", "pipefail"}
 	cs := connect(t, cfg)
 	id := startSession(t, cs, "job")
 	other := startSession(t, cs, "observer")
@@ -724,9 +730,9 @@ func TestSessionJobDeadlineDuringStartup(t *testing.T) {
 	cs := connect(t, cfg)
 	id := startSession(t, cs, "slow startup")
 	profile := filepath.Join(t.TempDir(), "profile")
-	// Block the shell itself in startup. The pipe stays open while the job
-	// runs, so only cancellation or input can release this read.
-	if err := os.WriteFile(profile, []byte("read -r reply\n"), 0600); err != nil {
+	// Exercise a profile waiting on an external program. Its descendants
+	// must release the log when the startup deadline stops the job.
+	if err := os.WriteFile(profile, []byte("sleep 10\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("BASH_ENV", filepath.ToSlash(profile))
@@ -742,9 +748,98 @@ func TestSessionJobDeadlineDuringStartup(t *testing.T) {
 	if state := r.jobs.state(t.Context(), jobs[0]); state.Running || state.Unknown {
 		t.Fatalf("failed launch left job in state %s", state.Text)
 	}
+	if err := os.Remove(r.jobs.path(jobs[0].ID, ".log")); err != nil {
+		t.Fatalf("a startup helper still holds the job log: %v", err)
+	}
 	calls, err := os.ReadDir(r.sessions.path(id, "calls"))
 	if err != nil || len(calls) != 0 {
 		t.Fatalf("restore snapshots after stopping job: %v, %v", calls, err)
+	}
+}
+
+func TestSessionCloseInterruptsUnlimitedStartup(t *testing.T) {
+	if !have("bash") {
+		t.Skip("needs bash")
+	}
+	cfg := statefulConfig(t)
+	cfg.JobBackend = "pipe"
+	cfg.Shell = []string{"bash", "-c"}
+	cs := connect(t, cfg)
+	id := startSession(t, cs, "blocked startup")
+	profile := filepath.Join(t.TempDir(), "profile")
+	if err := os.WriteFile(profile, []byte("read -r reply\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BASH_ENV", filepath.ToSlash(profile))
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "bash", Arguments: map[string]any{
+			"session": id, "background": true, "timeout": -1, "command": "echo unexpected",
+		}})
+		if err == nil {
+			if !res.IsError || len(res.Content) == 0 {
+				err = fmt.Errorf("expected a failed handoff, got %v", res.Content)
+			} else if msg, ok := res.Content[0].(*mcp.TextContent); !ok || !strings.Contains(msg.Text, "startup snapshot") {
+				err = fmt.Errorf("unexpected handoff error: %v", res.Content[0])
+			}
+		}
+		result <- err
+	}()
+	r := newRegistry(nil, cfg)
+	for len(r.jobs.list()) == 0 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("job was never published")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	ok(t, cs, "session_close", map[string]any{"session": id})
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("session close left the unacknowledged job waiting")
+	}
+}
+
+func TestSessionShellCommandOption(t *testing.T) {
+	for _, sh := range [][]string{{"bash", "-c", "-e"}, {"bash", "-c", "-o", "pipefail"}, {"bash", "-c", "--"}} {
+		if !posixShell(sh) {
+			t.Errorf("missed command option in %v", sh)
+		}
+	}
+	for _, sh := range [][]string{{"bash", "--rcfile", "-c"}, {"bash", "-c", "script"}, {"bash", "-c", "-o"}} {
+		if posixShell(sh) {
+			t.Errorf("accepted a shell that cannot take the wrapper as its command: %v", sh)
+		}
+	}
+}
+
+func TestSessionRestoreAcknowledgementDeadline(t *testing.T) {
+	m := newRegistry(nil, statefulConfig(t)).jobs
+	id, err := m.allocate("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(-time.Minute)
+	j := jobMeta{ID: id, Deadline: &deadline}
+	marker := m.path(id, ".ready")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.waitForRestore(t.Context(), j, t.TempDir()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("late acknowledgement: %v", err)
+	}
+	early := deadline.Add(-time.Minute)
+	if err := os.Chtimes(marker, early, early); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.waitForRestore(t.Context(), j, t.TempDir()); err != nil {
+		t.Fatalf("timely acknowledgement observed after the deadline: %v", err)
 	}
 }
 

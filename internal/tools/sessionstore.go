@@ -304,17 +304,21 @@ func (m sessionMeta) idleLimit(def time.Duration) time.Duration {
 	return max(def, 0)
 }
 
-// callDir makes the directory a foreground bash call of session id writes
-// what it changed to. Its name starts with the call's deadline (Unix
-// seconds), after which sweep, in any process, knows the call is over.
-func (s *sessionStore) callDir(id string, timeout time.Duration) (string, error) {
+const startupPrefix = "startup-"
+
+// Foreground records carry a deadline for compatibility with launchers
+// that did not hold the session's shared activity lock.
+func callDeadline(timeout time.Duration) string {
+	if timeout > 0 {
+		return strconv.FormatInt(time.Now().Add(timeout).Unix(), 10) + "-"
+	}
+	return ""
+}
+
+func (s *sessionStore) callDir(id, prefix string) (string, error) {
 	calls := s.path(id, "calls")
 	if err := os.MkdirAll(calls, 0o700); err != nil {
 		return "", err
-	}
-	prefix := ""
-	if timeout > 0 {
-		prefix = strconv.FormatInt(time.Now().Add(timeout).Unix(), 10) + "-"
 	}
 	return os.MkdirTemp(calls, prefix)
 }
@@ -517,7 +521,9 @@ func (s *sessionStore) sweepIdle(id string, now time.Time, idle, stale time.Dura
 		for _, c := range calls {
 			if callOver(c, now, stale) {
 				_ = os.RemoveAll(s.path(id, "calls", c.Name()))
-			} else {
+			} else if !strings.HasPrefix(c.Name(), startupPrefix) {
+				// A background launch holds the activity lock until handoff.
+				// Its leftover snapshot cannot extend the session's idle limit.
 				running = true
 			}
 		}

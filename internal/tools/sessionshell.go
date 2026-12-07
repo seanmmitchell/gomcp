@@ -87,7 +87,9 @@ case $- in *x*) __gomcp_x=1; set +x ;; *) __gomcp_x= ;; esac;
 case $- in *v*) __gomcp_v=1; set +v ;; *) __gomcp_v= ;; esac;
 command . "$__gomcp_e" || { command printf '%s\n' "gomcp: could not restore the session's variables from $__gomcp_e (was the session closed?)" >&2; exit 125; };
 [ -z "$__gomcp_v" ] || set -v; [ -z "$__gomcp_x" ] || set -x;
-if [ -n "$__gomcp_ready" ]; then : >"$__gomcp_ready" || exit 125; exec "$@" "$__gomcp_c" "$0"; fi;
+if [ -n "$__gomcp_ready" ]; then : >"$__gomcp_ready" || exit 125;
+	if [ "$__gomcp_os" = windows ]; then while [ ! -s "$__gomcp_ready" ]; do command -p sleep 0.05 || exit 125; done; fi;
+	exec "$@" "$__gomcp_c" "$0"; fi;
 if [ -n "$__gomcp_t" ] && command -v compgen >/dev/null 2>&1; then __gomcp_b=1;
 else __gomcp_awk=$(command -v awk 2>/dev/null || command -p -v awk 2>/dev/null); fi;
 __gomcp_dump() ( set +euxvaC -f; unset IFS; __gomcp_ok=; __gomcp_s=; __gomcp_a=' ';
@@ -135,9 +137,32 @@ func posixShell(shell []string) bool {
 		return false
 	}
 	name := strings.TrimSuffix(strings.ToLower(filepath.Base(shell[0])), ".exe")
-	flag := shell[len(shell)-1]
-	return slices.Contains([]string{"bash", "sh", "dash", "ash"}, name) &&
-		strings.HasPrefix(flag, "-") && !strings.HasPrefix(flag, "--") && strings.ContainsRune(flag, 'c')
+	if !slices.Contains([]string{"bash", "sh", "dash", "ash"}, name) {
+		return false
+	}
+	command := false
+	for i := 1; i < len(shell); i++ {
+		arg := shell[i]
+		switch {
+		case arg == "--" || arg == "-":
+			return command && i == len(shell)-1
+		case arg == "--rcfile" || arg == "--init-file":
+			i++
+		case strings.HasPrefix(arg, "--"):
+			continue
+		case strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "+"):
+			command = command || arg[0] == '-' && strings.ContainsRune(arg, 'c')
+			if strings.ContainsAny(arg, "oO") {
+				i++
+			}
+		default:
+			return false // a script or command was already supplied
+		}
+		if i >= len(shell) {
+			return false // the caller's command would become an option argument
+		}
+	}
+	return command
 }
 
 // sessionArgv restores the snapshot in call before running the command.
@@ -190,8 +215,8 @@ func plainShell(shell []string) []string {
 
 // shellCall writes a per-call restore script from the single committed env
 // file. Values stay off command lines, including the tmux client's argv.
-func (s *sessionStore) shellCall(id string, timeout time.Duration) (string, error) {
-	out, err := s.callDir(id, timeout)
+func (s *sessionStore) shellCall(id, prefix string) (string, error) {
+	out, err := s.callDir(id, prefix)
 	if err != nil {
 		return "", err
 	}
@@ -265,7 +290,7 @@ func (r *registry) runInSession(ctx context.Context, m sessionMeta, in bashIn, t
 		res, err = run(ctx, runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir)}, argv[0], argv[1:]...)
 		return res, before, "", err
 	}
-	out, err := r.sessions.shellCall(m.ID, timeout)
+	out, err := r.sessions.shellCall(m.ID, callDeadline(timeout))
 	if err != nil {
 		if r.sessions.closed(m.ID) {
 			return result{}, "", "", errors.New("the session was closed during this call")

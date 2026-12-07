@@ -225,6 +225,11 @@ func TestTmuxTargetsAreExact(t *testing.T) {
 	if live.Session != "gomcp-10" {
 		t.Fatalf("session %q, want gomcp-10", live.Session)
 	}
+	observer := newJobManager(m.dir, m.socket+"-other", "tmux", m.shell)
+	record, err := observer.load(live.ID)
+	if err != nil || !observer.state(ctx, record).Running {
+		t.Fatalf("observer lost stateless job on socket %s: %+v, %v", m.socket, record, err)
+	}
 	// Job 1's session is gone (say, after a restart), but its metadata is
 	// still there, with a stale PID.
 	gone := jobMeta{ID: 1, Backend: "tmux", Session: "gomcp-1", PID: otherProcess(t), Started: time.Now()}
