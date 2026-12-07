@@ -724,7 +724,9 @@ func TestSessionJobDeadlineDuringStartup(t *testing.T) {
 	cs := connect(t, cfg)
 	id := startSession(t, cs, "slow startup")
 	profile := filepath.Join(t.TempDir(), "profile")
-	if err := os.WriteFile(profile, []byte("sleep 15\n"), 0600); err != nil {
+	// Block the shell itself in startup. The pipe stays open while the job
+	// runs, so only cancellation or input can release this read.
+	if err := os.WriteFile(profile, []byte("read -r reply\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("BASH_ENV", filepath.ToSlash(profile))
