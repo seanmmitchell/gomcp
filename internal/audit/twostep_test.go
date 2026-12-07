@@ -368,17 +368,27 @@ func TestPruneRespectsLiveCallLock(t *testing.T) {
 	if err := st.db.Create(&row).Error; err != nil {
 		t.Fatal(err)
 	}
+	check := func(want string) {
+		t.Helper()
+		n, err := st.Prune(ctx, time.Minute)
+		if err != nil || n != 0 {
+			t.Fatalf("pruned unresolved receipt: %d, %v", n, err)
+		}
+		if state := get(t, st, row.ID).State; state != want {
+			t.Fatalf("state = %q, want %q", state, want)
+		}
+	}
+	check(tools.StateInterrupted) // receipt committed, activity lock not yet published
 	lock, err := st.lockCall(row)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer releaseActivity(lock)
-	if n, err := st.Prune(ctx, time.Minute); err != nil || n != 0 || get(t, st, row.ID).State != tools.StateRunning {
-		t.Fatalf("pruned a locked call: %d, %v", n, err)
-	}
+	check(tools.StateRunning)
 	releaseActivity(lock)
-	if n, err := st.Prune(ctx, time.Minute); err != nil || n != 1 {
-		t.Fatalf("pruning the interrupted call: %d, %v", n, err)
+	check(tools.StateInterrupted) // the owner may still have a result to retry
+	if err := st.Finish(ctx, row.ID, tools.CallRecord{OK: true}); err != nil {
+		t.Fatalf("finishing preserved receipt: %v", err)
 	}
 }
 

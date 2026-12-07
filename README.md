@@ -336,7 +336,7 @@ gomcp serve --audit-db postgres --audit-dsn-file /etc/gomcp/audit-dsn
 
 The schema is created and migrated on start (with [goose](https://github.com/pressly/goose)).
 `--audit-retention 90d` keeps results for 90 days after completion and preserves outstanding calls.
-Receipts for confirmed interruptions expire based on their start time. Each PostgreSQL host prunes its own records. `--audit-db off` turns the log off.
+Unfinished receipts, including interrupted calls, stay available for inspection. Each PostgreSQL host prunes its own completed records. `--audit-db off` turns the log off.
 Search it from a shell, as the same user and with the same `--audit-*` settings:
 
 ```sh
@@ -537,7 +537,7 @@ as that file (keep it 0600 root:root).
 | `--tmux-socket` | `GOMCP_TMUX_SOCKET` | gomcp | the tmux server (`tmux -L`) jobs run on |
 | `--audit-db` | `GOMCP_AUDIT_DB` | sqlite | `sqlite`, `postgres` or `off` |
 | `--audit-dsn-file` / `--audit-dsn` | `GOMCP_AUDIT_DSN_FILE` / `GOMCP_AUDIT_DSN` | `<data-dir>/audit.db` | SQLite file or PostgreSQL URL |
-| `--audit-retention` | `GOMCP_AUDIT_RETENTION` | keep all | delete records older than this, e.g. `90d` (in a shared PostgreSQL database, only this host's) |
+| `--audit-retention` | `GOMCP_AUDIT_RETENTION` | keep all | delete completed results older than this, e.g. `90d` (in a shared PostgreSQL database, only this host's) |
 | `--audit-output` | `GOMCP_AUDIT_OUTPUT` | 65536 | bytes of each call's output to store; 0 stores none |
 | `--audit-required` | `GOMCP_AUDIT_REQUIRED` | false | refuse every tool call but `audit_log` whose start cannot be recorded, instead of running it unrecorded |
 | `--audit-log-all-hosts` | `GOMCP_AUDIT_LOG_ALL_HOSTS` | false | let `audit_log` show every host's calls in a shared database, not only this host's |

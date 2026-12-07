@@ -955,47 +955,31 @@ func escapeLike(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
-// Prune expires completed results by end time and confirmed interruptions by start time.
-// In PostgreSQL, which several hosts may share, it deletes only this
-// host's: the others' are theirs to prune (by their own clocks). A SQLite
-// file holds only this machine's calls, also those recorded under an
-// earlier hostname, and Prune deletes them all.
+// Prune expires completed results by end time. An unfinished receipt may
+// still be starting or awaiting a result retry in a different process.
+// Process visibility and wall clocks cannot authorize deleting that receipt.
 func (s *Store) Prune(ctx context.Context, age time.Duration) (int64, error) {
 	cutoff := time.Now().Add(-age).UTC()
-	tx := s.read.WithContext(ctx).Select("id", "started_at", "duration_ms", "finished", "host", "pid").Where("started_at < ?", cutoff)
+	tx := s.read.WithContext(ctx).Select("id", "started_at", "duration_ms").
+		Where("finished = ? AND started_at < ?", true, cutoff)
 	if s.Shared() {
 		tx = tx.Where("host = ?", text(s.host))
 	}
 	var rows []toolCall
 	var count int64
 	err := tx.FindInBatches(&rows, 256, func(_ *gorm.DB, _ int) error {
-		var completed, interrupted []int64
+		var expired []int64
 		for _, r := range rows {
-			if r.Finished {
-				if r.StartedAt.Add(time.Duration(r.DurationMs) * time.Millisecond).Before(cutoff) {
-					completed = append(completed, r.ID)
-				}
-			} else if s.state(r) == tools.StateInterrupted {
-				interrupted = append(interrupted, r.ID)
+			if r.StartedAt.Add(time.Duration(r.DurationMs) * time.Millisecond).Before(cutoff) {
+				expired = append(expired, r.ID)
 			}
 		}
-		// Recheck finished in the deletion in case Finish won the race.
-		del := s.db.WithContext(ctx).Where("(finished = ? AND id IN ?) OR (finished = ? AND id IN ?)", true, completed, false, interrupted)
-		if len(completed)+len(interrupted) > 0 {
-			res := del.Delete(&toolCall{})
-			count += res.RowsAffected
-			if res.Error != nil {
-				return res.Error
-			}
+		if len(expired) == 0 {
+			return nil
 		}
-		if s.activityDir != "" {
-			for _, r := range rows {
-				if slices.Contains(interrupted, r.ID) {
-					os.Remove(s.activityPath(r))
-				}
-			}
-		}
-		return nil
+		res := s.db.WithContext(ctx).Where("finished = ? AND id IN ?", true, expired).Delete(&toolCall{})
+		count += res.RowsAffected
+		return res.Error
 	}).Error
 	return count, err
 }
