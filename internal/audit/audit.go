@@ -542,12 +542,10 @@ func (s *Store) lockCall(r toolCall) (*flock.Flock, error) {
 		return nil, err
 	}
 	lock := flock.New(s.activityPath(r), flock.SetFlag(os.O_CREATE|os.O_EXCL|os.O_RDWR))
-	ok, err := lock.TryLock()
-	if err != nil {
+	// A health probe can briefly take a shared lock between file creation
+	// and our exclusive lock. Let it finish before the tool starts.
+	if err := lock.Lock(); err != nil {
 		return nil, err
-	}
-	if !ok {
-		return nil, errors.New("call activity lock already held")
 	}
 	return lock, nil
 }
@@ -565,10 +563,7 @@ func (s *Store) hasActivityLock(r toolCall) bool {
 	if s.activityDir == "" {
 		return false
 	}
-	probe := flock.New(s.activityPath(r), flock.SetFlag(os.O_RDONLY))
-	free, err := probe.TryRLock()
-	defer probe.Close()
-	return err == nil && !free
+	return activityFileLocked(s.activityPath(r))
 }
 
 // Finish completes the record Begin made with the call's result. It
@@ -939,14 +934,18 @@ func (s *Store) state(r toolCall) string {
 		}
 		return tools.StateUnfinished // e.g. completing its record failed
 	}
+	// The kernel releases the call-specific lock on exit. A held lock is
+	// stronger evidence than an estimated process start time or a PID seen
+	// from a transport in a different process namespace.
+	if s.hasActivityLock(r) {
+		return tools.StateRunning
+	}
 	alive, started, known := processInfo(int(r.PID))
 	switch {
 	case known && !alive:
 		return tools.StateInterrupted
 	case known && started.After(r.StartedAt.Add(time.Second)):
 		return tools.StateInterrupted // a later process with this pid
-	case s.hasActivityLock(r):
-		return tools.StateRunning
 	default:
 		return tools.StateUnfinished // a live PID alone cannot confirm this call
 	}

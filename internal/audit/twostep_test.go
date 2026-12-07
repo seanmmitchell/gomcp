@@ -359,6 +359,29 @@ func TestUnfinishedState(t *testing.T) {
 	}
 }
 
+// A replacement can see the original worker's lock even when its local PID
+// view disagrees (e.g. separate PID namespaces sharing a data volume).
+func TestPruneRespectsLiveCallLock(t *testing.T) {
+	ctx := t.Context()
+	st := open(t, Options{Driver: "sqlite", DSN: filepath.Join(privateDir(t), "audit.db"), Host: "guest"})
+	row := toolCall{StartedAt: time.Now().Add(-time.Hour).UTC(), Host: "guest", PID: int64(deadPID(t))}
+	if err := st.db.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	lock, err := st.lockCall(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseActivity(lock)
+	if n, err := st.Prune(ctx, time.Minute); err != nil || n != 0 || get(t, st, row.ID).State != tools.StateRunning {
+		t.Fatalf("pruned a locked call: %d, %v", n, err)
+	}
+	releaseActivity(lock)
+	if n, err := st.Prune(ctx, time.Minute); err != nil || n != 1 {
+		t.Fatalf("pruning the interrupted call: %d, %v", n, err)
+	}
+}
+
 // privateDir is a t.TempDir that gomcp accepts as a data or database
 // directory: t.TempDir is group-writable under umask 002.
 func privateDir(t *testing.T) string {

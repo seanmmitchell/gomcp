@@ -403,9 +403,7 @@ func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit tim
 // does not start with a digit) and cleanTerminal removes.
 func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 	j.Backend, j.Session = "tmux", fmt.Sprintf("gomcp-%d", j.ID)
-	if j.AgentSession != "" {
-		j.TmuxSocket = m.socket
-	}
+	j.TmuxSocket = m.socket
 	j.EndMark = "gomcp-end-" + rand.Text()
 	channel := fmt.Sprintf("gomcp-go-%d", j.ID)
 	script := `tmux wait-for "$1"; exitf=$2 logf=$3 endm=$4; ` +
@@ -1273,9 +1271,15 @@ func (m *jobManager) readJobs() ([]jobMeta, error) {
 // Another transport can use a different tmux socket with the same data directory.
 func (m *jobManager) recordedState(ctx context.Context, j jobMeta) jobState {
 	if j.Backend == "tmux" && j.TmuxSocket != "" && j.TmuxSocket != m.socket {
-		return newJobManager(m.dir, j.TmuxSocket, "tmux", m.shell).endState(ctx, j)
+		return newJobManager(m.dir, j.TmuxSocket, "tmux", m.shell).state(ctx, j)
 	}
-	return m.endState(ctx, j)
+	st := m.state(ctx, j)
+	if j.Backend == "tmux" && j.TmuxSocket == "" && !st.Running && !st.Unknown && st.Exit == nil && (j.PID <= 0 || processAlive(j.PID)) {
+		// Older stateless records omit the socket. A miss on this server
+		// cannot establish that a pane on another server has exited.
+		return jobState{Unknown: true, Text: "unknown (original tmux socket was not recorded)"}
+	}
+	return st
 }
 
 // activity observes jobs without expiring them or returning commands or output.
@@ -1336,7 +1340,7 @@ func (m *jobManager) prune(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if st := m.state(ctx, j); !st.Running && !st.Unknown {
+		if st := m.recordedState(ctx, j); !st.Running && !st.Unknown {
 			finished = append(finished, j)
 		}
 	}

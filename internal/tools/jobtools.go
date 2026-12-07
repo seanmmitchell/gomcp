@@ -175,7 +175,7 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 		fmt.Fprintln(tw, "ID\tSTATE\tAGE\tLIMIT\tCWD\tCOMMAND")
 	}
 	for _, j := range jobs {
-		st := r.jobs.state(ctx, j)
+		st := r.jobs.recordedState(ctx, j)
 		cwd := j.Cwd
 		if sessions {
 			cwd = orDash(j.AgentSession) + "\t" + cwd

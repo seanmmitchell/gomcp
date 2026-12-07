@@ -58,6 +58,15 @@ func TestPostgres(t *testing.T) {
 	st.db.Exec("DELETE FROM tool_calls")
 	exerciseBinary(t, st)
 	st.Close()
+	t.Run("retention and activity", func(t *testing.T) {
+		setRetries(t, time.Hour, time.Hour)
+		o := Options{Driver: "postgres", DSN: dsn, DataDir: privateDir(t), Host: "kali", MaxOutput: -1}
+		worker, front := open(t, o), open(t, o)
+		if err := worker.db.Exec("DELETE FROM tool_calls").Error; err != nil {
+			t.Fatal(err)
+		}
+		exerciseRetentionDuringCompletionFailure(t, worker, front)
+	})
 	st = open(t, Options{Driver: "postgres", DSN: dsn}) // migrations are idempotent
 	st.db.Exec("DELETE FROM tool_calls")
 }

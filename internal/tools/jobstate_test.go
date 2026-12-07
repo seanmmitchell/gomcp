@@ -210,6 +210,33 @@ func tmuxManager(t *testing.T, name string) (*jobManager, func(args ...string) (
 	return m, func(args ...string) (string, error) { return m.tmuxCmd(context.Background(), args...) }
 }
 
+func TestHealthFindsStatelessJobOnOriginalTmuxSocket(t *testing.T) {
+	m, _ := tmuxManager(t, "health")
+	j, err := m.start(t.Context(), "sleep 60", t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer := newJobManager(m.dir, m.socket+"-other", "tmux", m.shell)
+	check := func(running, unknown int) {
+		t.Helper()
+		got, unverified, err := observer.activity(t.Context())
+		if err != nil || got != running || unverified != unknown {
+			t.Fatalf("running=%d, unverified=%d, error=%v", got, unverified, err)
+		}
+	}
+	check(1, 0)
+	j.TmuxSocket = "" // records written by older stateless transports
+	if err := m.save(j); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 1)
+	observer.keep = 0
+	observer.prune(t.Context())
+	if _, err := m.load(j.ID); err != nil {
+		t.Fatalf("lost the unverified job: %v", err)
+	}
+}
+
 // tmux matches a bare session name by prefix, so once gomcp-1 is gone a
 // bare "-t gomcp-1" reaches gomcp-10. Targets must be exact.
 func TestTmuxTargetsAreExact(t *testing.T) {

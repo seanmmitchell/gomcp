@@ -118,6 +118,11 @@ func TestRetentionAndActivityDuringCompletionFailure(t *testing.T) {
 	setRetries(t, time.Hour, time.Hour)
 	var logs bytes.Buffer
 	worker, front := keptStores(t, &logs)
+	exerciseRetentionDuringCompletionFailure(t, worker, front)
+}
+
+func exerciseRetentionDuringCompletionFailure(t *testing.T, worker, front *Store) {
+	t.Helper()
 	ctx := t.Context()
 	start := time.Now()
 	id, err := worker.Begin(ctx, tools.CallRecord{Started: start, Host: "kali", PID: os.Getpid(), Tool: "wait_for"})
