@@ -35,13 +35,13 @@ func TestTimeoutFor(t *testing.T) {
 }
 
 func TestWaitForTimeouts(t *testing.T) {
-	cs := connect(t, Config{MaxTimeout: time.Second})
+	cs := connect(t, Config{WaitMaxTimeout: time.Second})
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	// The 60s default is capped by MaxTimeout; a huge timeout does not wrap.
+	// The 60s default is capped by WaitMaxTimeout; a huge timeout does not wrap.
 	start := time.Now()
 	fails(t, cs, "wait_for", map[string]any{"port": ln.Addr().String(), "closed": true}, "timed out after 1s")
 	fails(t, cs, "wait_for", map[string]any{"port": ln.Addr().String(), "closed": true, "timeout": 10_000_000_000}, "timed out after 1s")
@@ -78,7 +78,7 @@ func TestWaitURLRedirectAndInsecure(t *testing.T) {
 // tail runs a fileTail check by hand.
 func tail(t *testing.T, path string, pattern string, existing bool) waitCheck {
 	t.Helper()
-	check, _, err := waitFile(waitIn{File: path, Pattern: pattern, Existing: existing}, regexp.MustCompile(pattern))
+	check, _, err := waitFile(waitIn{File: path, Pattern: pattern, Existing: existing}, regexp.MustCompile(pattern), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

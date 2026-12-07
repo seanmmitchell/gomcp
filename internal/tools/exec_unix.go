@@ -23,15 +23,27 @@ func setProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-func killProcessGroup(cmd *exec.Cmd) error {
+// stopProcessGroup stops the command and the rest of its process group:
+// SIGTERM now, and SIGKILL to whatever is left after grace. SIGTERM comes
+// first because sudo passes it on to the command it runs as root, which
+// the server cannot signal: a SIGKILL would end sudo alone and leave that
+// command running. release, called once the command has been waited for,
+// drops the pending SIGKILL if the group is gone, as its id may then be
+// reused.
+func stopProcessGroup(cmd *exec.Cmd, grace time.Duration) (release func(), err error) {
 	if cmd.Process == nil {
-		return nil
+		return func() {}, nil
 	}
-	// The group id is the leader's pid.
-	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-		return cmd.Process.Kill()
+	pgid := cmd.Process.Pid // the group id is the leader's pid
+	if err := syscall.Kill(-pgid, syscall.SIGTERM); err != nil {
+		return func() {}, cmd.Process.Kill()
 	}
-	return nil
+	kill := time.AfterFunc(grace, func() { _ = syscall.Kill(-pgid, syscall.SIGKILL) })
+	return func() {
+		if syscall.Kill(-pgid, 0) == syscall.ESRCH {
+			kill.Stop()
+		}
+	}, nil
 }
 
 // owner returns "user:group" for a file's Sys() value, or "" if unknown.
@@ -72,6 +84,17 @@ func signalGroup(pid int, sig string) error {
 		return syscall.Kill(pid, s)
 	}
 	return nil
+}
+
+// groupAlive reports whether the process group pgid still has a member:
+// one that outlived the group's leader (a tmux job's shell) is still the
+// job.
+func groupAlive(pgid int) bool {
+	if pgid <= 0 {
+		return false
+	}
+	err := syscall.Kill(-pgid, 0)
+	return err == nil || err == syscall.EPERM
 }
 
 // processAlive reports whether pid exists.

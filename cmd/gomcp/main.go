@@ -26,7 +26,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -37,10 +36,13 @@ import (
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// catchSignals also keeps SIGPIPE from killing gomcp, so a write to a
+	// stdout or stderr the client has closed fails with EPIPE instead.
+	ctx, stop := signal.NotifyContext(context.Background(), catchSignals()...)
 	go func() {
 		// After the first signal restore the default behaviour, so a second
-		// Ctrl-C terminates immediately instead of waiting for shutdown.
+		// Ctrl-C or TERM terminates immediately instead of waiting for
+		// shutdown (a second hangup is ignored).
 		<-ctx.Done()
 		stop()
 	}()
@@ -97,6 +99,7 @@ Usage:
   gomcp [serve] [flags]   serve MCP on stdio (default) or HTTP (--http)
   gomcp tools [flags]     list the tools and whether the flags enable them
   gomcp audit [flags]     search the audit log of tool calls
+  gomcp audit migrate     create or upgrade the audit schema (as its owner)
   gomcp token             print a random bearer token for --token-file
   gomcp version           print the version
 
@@ -108,11 +111,71 @@ Run "gomcp serve -h" for the serve flags and their GOMCP_* variables.
 type options struct {
 	http, token, tokenFile, allowedHosts, tlsCert, tlsKey   string
 	name, instructions, instructionsFile, instructionsExtra string
-	shell, disable, logLevel                                string
+	shell, disable, logLevel, waitHosts                     string
 	readOnly, sudo                                          bool
+	auditRequired, auditAllHosts, auditLogDetails           bool
 	maxOutput                                               int
 	defaultTimeout, maxTimeout                              time.Duration
+	waitTimeout, waitMaxTimeout                             time.Duration
+	jobTimeout, jobMaxTimeout                               time.Duration
 	state
+	// envErrs are bad GOMCP_* duration values, by flag name: an error
+	// unless the flag is given on the command line (see checkEnv).
+	envErrs map[string]error
+}
+
+// noLimit is how a duration flag that accepts "none" stores it; tools.Config
+// reads a negative job timeout as no limit.
+const noLimit time.Duration = -1
+
+// durationFlag is a duration flag that also takes days (7d) and, if none
+// is set, "none" or 0 for no limit.
+type durationFlag struct {
+	p    *time.Duration
+	none bool
+}
+
+func (f durationFlag) String() string {
+	switch {
+	case f.p == nil:
+		return ""
+	case *f.p < 0 && f.none:
+		return "none"
+	}
+	return tools.FormatDuration(*f.p)
+}
+
+func (f durationFlag) Set(s string) error {
+	s = strings.TrimSpace(s)
+	if f.none && (s == "none" || s == "0") {
+		*f.p = noLimit
+		return nil
+	}
+	d, err := tools.ParseSince(s)
+	if err != nil {
+		return err
+	}
+	if d == 0 {
+		if f.none {
+			return fmt.Errorf("bad duration %q: use e.g. 30m, 24h or 7d, or none", s)
+		}
+		return fmt.Errorf("bad duration %q: must be more than 0", s)
+	}
+	*f.p = d
+	return nil
+}
+
+// checkEnv fails on a bad GOMCP_* duration whose flag was not given on the
+// command line, which would replace it.
+func (o *options) checkEnv(fs *flag.FlagSet) error {
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	for _, f := range []string{"timeout", "max-timeout", "wait-timeout", "wait-max-timeout", "job-timeout", "job-max-timeout"} {
+		if err := o.envErrs[f]; err != nil && !set[f] {
+			return err
+		}
+	}
+	return nil
 }
 
 // state are the flags for the data directory and the audit database,
@@ -121,6 +184,7 @@ type state struct {
 	dataDir, tmuxSocket, jobBackend              string
 	auditDB, auditDSN, auditDSNFile, auditRetain string
 	auditOutput                                  int
+	auditMigrate                                 bool
 }
 
 // addStateFlags declares the data directory and audit database flags.
@@ -132,6 +196,7 @@ func addStateFlags(fs *flag.FlagSet, s *state) {
 	str(&s.auditDB, "audit-db", "GOMCP_AUDIT_DB", "sqlite", "audit database: sqlite, postgres or off")
 	str(&s.auditDSN, "audit-dsn", "GOMCP_AUDIT_DSN", "", "SQLite file (default <data-dir>/audit.db) or PostgreSQL URL; prefer --audit-dsn-file for passwords")
 	str(&s.auditDSNFile, "audit-dsn-file", "GOMCP_AUDIT_DSN_FILE", "", "file holding the audit DSN")
+	fs.BoolVar(&s.auditMigrate, "audit-migrate", envBoolOr("GOMCP_AUDIT_MIGRATE", true), "create and upgrade the audit schema on start; false only checks it, for a database role that may not change it (GOMCP_AUDIT_MIGRATE)")
 }
 
 // flagSet declares the serve flags with defaults from the environment.
@@ -153,6 +218,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.instructionsExtra, "instructions-extra", "GOMCP_INSTRUCTIONS_EXTRA", "", "text appended to the instructions, e.g. site notes")
 	str(&o.shell, "shell", "GOMCP_SHELL", "", `command the bash tool runs commands with (default "bash -lc", else "sh -c")`)
 	str(&o.disable, "disable", "GOMCP_DISABLE", "", "comma-separated tools to turn off")
+	str(&o.waitHosts, "wait-hosts", "GOMCP_WAIT_HOSTS", "", "comma-separated destinations wait_for port and url may reach besides this host: IP addresses, CIDRs, host names or * for any (default: this host only)")
 	str(&o.logLevel, "log-level", "GOMCP_LOG_LEVEL", "info", "debug, info, warn or error (logs go to stderr)")
 	str(&o.tmuxSocket, "tmux-socket", "GOMCP_TMUX_SOCKET", "gomcp", "tmux server name (tmux -L) background jobs run on")
 	str(&o.jobBackend, "job-backend", "GOMCP_JOB_BACKEND", "auto", "background jobs run in tmux (attachable, interactive), as plain processes (pipe), or auto: tmux when installed")
@@ -161,9 +227,29 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	addStateFlags(fs, &o.state)
 	fs.BoolVar(&o.readOnly, "read-only", envBool("GOMCP_READ_ONLY"), "turn off bash, the job tools, write_file and edit_file (GOMCP_READ_ONLY)")
 	fs.BoolVar(&o.sudo, "sudo", envBool("GOMCP_SUDO"), "run journalctl, systemctl and ss through sudo -n for a full view (GOMCP_SUDO)")
+	fs.BoolVar(&o.auditRequired, "audit-required", envBool("GOMCP_AUDIT_REQUIRED"), "refuse a tool call whose start cannot be recorded in the audit log, instead of running it unrecorded (GOMCP_AUDIT_REQUIRED)")
+	fs.BoolVar(&o.auditAllHosts, "audit-log-all-hosts", envBool("GOMCP_AUDIT_LOG_ALL_HOSTS"), "let audit_log show the calls of every host sharing the audit database, not only this host's (GOMCP_AUDIT_LOG_ALL_HOSTS)")
+	fs.BoolVar(&o.auditLogDetails, "audit-log-details", envBool("GOMCP_AUDIT_LOG_DETAILS"), "let audit_log show the output, errors and commands of every call on a server without bash (--read-only), which withholds them by default, and let its file tools open the data directory and audit database (GOMCP_AUDIT_LOG_DETAILS)")
 	fs.IntVar(&o.maxOutput, "max-output", envInt("GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
-	fs.DurationVar(&o.defaultTimeout, "timeout", envDuration("GOMCP_TIMEOUT", 5*time.Minute), "default bash timeout (GOMCP_TIMEOUT)")
-	fs.DurationVar(&o.maxTimeout, "max-timeout", envDuration("GOMCP_MAX_TIMEOUT", time.Hour), "longest bash timeout a call may ask for (GOMCP_MAX_TIMEOUT)")
+	// Durations take days too (7d). A bad GOMCP_* value is an error (checkEnv).
+	o.envErrs = map[string]error{}
+	dur := func(p *time.Duration, flagName, env string, def time.Duration, none bool, help string) {
+		*p = def
+		f := durationFlag{p: p, none: none}
+		if v, ok := os.LookupEnv(env); ok && strings.TrimSpace(v) != "" {
+			if err := f.Set(v); err != nil {
+				*p = def
+				o.envErrs[flagName] = fmt.Errorf("%s: %w", env, err)
+			}
+		}
+		fs.Var(f, flagName, help+" ("+env+")")
+	}
+	dur(&o.defaultTimeout, "timeout", "GOMCP_TIMEOUT", 15*time.Minute, false, "default bash timeout")
+	dur(&o.maxTimeout, "max-timeout", "GOMCP_MAX_TIMEOUT", 24*time.Hour, false, "longest bash timeout a call may ask for")
+	dur(&o.waitTimeout, "wait-timeout", "GOMCP_WAIT_TIMEOUT", time.Minute, false, "default wait_for timeout")
+	dur(&o.waitMaxTimeout, "wait-max-timeout", "GOMCP_WAIT_MAX_TIMEOUT", 2*time.Hour, false, "longest wait_for timeout a call may ask for")
+	dur(&o.jobTimeout, "job-timeout", "GOMCP_JOB_TIMEOUT", 7*24*time.Hour, true, "time limit of a background job whose call sets no timeout; none: no limit")
+	dur(&o.jobMaxTimeout, "job-max-timeout", "GOMCP_JOB_MAX_TIMEOUT", noLimit, true, "longest time limit a background job may ask for; none lets a job ask for no limit (timeout -1)")
 	return fs
 }
 
@@ -172,6 +258,10 @@ func (o *options) toolsConfig(log *slog.Logger) tools.Config {
 		MaxOutput:      o.maxOutput,
 		DefaultTimeout: o.defaultTimeout,
 		MaxTimeout:     o.maxTimeout,
+		WaitTimeout:    o.waitTimeout,
+		WaitMaxTimeout: o.waitMaxTimeout,
+		JobTimeout:     o.jobTimeout,
+		JobMaxTimeout:  o.jobMaxTimeout,
 		Shell:          strings.Fields(o.shell),
 		ReadOnly:       o.readOnly,
 		Disabled:       splitList(o.disable),
@@ -180,6 +270,11 @@ func (o *options) toolsConfig(log *slog.Logger) tools.Config {
 		TmuxSocket:     o.tmuxSocket,
 		JobBackend:     o.jobBackend,
 		Logger:         log,
+		WaitHosts:      splitList(o.waitHosts),
+
+		AuditRequired:   o.auditRequired,
+		AuditAllHosts:   o.auditAllHosts,
+		AuditLogDetails: o.auditLogDetails,
 	}
 }
 
@@ -195,6 +290,9 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "gomcp serve: unexpected argument %q\n", fs.Arg(0))
 		return errUsage
+	}
+	if err := o.checkEnv(fs); err != nil {
+		return err
 	}
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(o.logLevel)); err != nil {
@@ -223,17 +321,35 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 
 	cfg := o.toolsConfig(log)
+	if err := tools.CheckWaitHosts(cfg.WaitHosts); err != nil {
+		return err
+	}
+	if err := o.checkDataDir(fs); err != nil {
+		return err
+	}
+	if err := prepareDataDir(o.dataDir, o.defaultAuditDB(), jobsEnabled(cfg)); err != nil {
+		return err
+	}
+
 	cfg.Transport, cfg.Remote = "stdio", sshClient()
 	if o.http != "" {
 		cfg.Transport, cfg.Remote = "http", ""
 	}
-	store, err := openAudit(ctx, o.state, o.auditOutput)
+	store, err := openAudit(ctx, o.state, o.auditOutput, log)
 	if err != nil {
 		return err
+	}
+	if store == nil && o.auditRequired {
+		return errors.New("--audit-required needs the audit log, which --audit-db turns off")
 	}
 	if store != nil {
 		defer store.Close()
 		cfg.Audit = store
+		if !o.defaultAuditDB() {
+			// A SQLite file given by --audit-dsn is gomcp's private
+			// state like the data directory (tools.Config.PrivatePaths).
+			cfg.PrivatePaths = store.Files()
+		}
 		if err := startRetention(ctx, store, o.auditRetain, log); err != nil {
 			return err
 		}
@@ -241,8 +357,9 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	// On shutdown, cancel the tool calls in flight (killing the commands
 	// they run), and let each finish and be recorded before the audit
 	// store closes (this defer runs before store.Close). The 15s count from
-	// the signal and include the HTTP drain, so the whole shutdown stays
-	// within the unit's TimeoutStopSec=20s.
+	// the signal and include the HTTP drain, and store.Close takes at most
+	// 3s more to store the results it could not store before, so the whole
+	// shutdown stays within the unit's TimeoutStopSec=20s.
 	calls := tools.NewCalls()
 	cfg.Calls = calls
 	defer context.AfterFunc(ctx, calls.Cancel)()
@@ -280,6 +397,7 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	go tools.WatchJobs(ctx, cfg) // stops jobs past their time limit
 
 	transport := "stdio"
 	if o.http != "" {
@@ -308,7 +426,13 @@ func cmdTools(args []string, stdout, stderr io.Writer) error {
 		}
 		return errUsage
 	}
+	if err := o.checkEnv(fs); err != nil {
+		return err
+	}
 	cfg := o.toolsConfig(nil)
+	if err := tools.CheckWaitHosts(cfg.WaitHosts); err != nil {
+		return err
+	}
 	if !o.auditOff() {
 		cfg.Audit = listOnlyAudit{} // audit_log is listed as enabled
 	}
@@ -421,13 +545,6 @@ func envBool(key string) bool {
 func envInt(key string, def int) int {
 	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil {
 		return n
-	}
-	return def
-}
-
-func envDuration(key string, def time.Duration) time.Duration {
-	if d, err := time.ParseDuration(strings.TrimSpace(os.Getenv(key))); err == nil {
-		return d
 	}
 	return def
 }

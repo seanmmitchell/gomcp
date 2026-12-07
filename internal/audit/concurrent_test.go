@@ -11,7 +11,7 @@ import (
 // audit database at the same moment; none of them may fail to start.
 func TestSQLiteConcurrentFirstOpen(t *testing.T) {
 	for round := 0; round < 10; round++ {
-		path := filepath.Join(t.TempDir(), "audit.db")
+		path := filepath.Join(t.TempDir(), "state", "audit.db")
 		var wg sync.WaitGroup
 		errs := make(chan error, 4)
 		for i := 0; i < 4; i++ {

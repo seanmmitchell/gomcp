@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -65,8 +66,15 @@ func (r *registry) addFiles() {
 	add(r, &mcp.Tool{
 		Name:  "write_file",
 		Title: "Write a file",
-		Description: "Write text to a file, replacing its contents (or appending), and create missing parent " +
-			"directories. For a small change to an existing file use edit_file instead.",
+		Description: "Write text to a file (or append to it), and create missing parent directories. The " +
+			"file is written in place: it keeps its owner, mode, ACLs and links, and programs that have it " +
+			"open see the new content (a narrower mode does not shut them out). A failed write (disk full, " +
+			"quota, size limit) leaves the old content, or says if it could not put it back; a failed append " +
+			"says how much of the text it added, which stays. A crash or kill during the write can leave a " +
+			"mix of old and new, and readers can see a partly written file. " +
+			"Files in /proc, /sys and similar are opened with O_TRUNC and written at once. A symlink is " +
+			"written through: its target changes, the link stays. Only regular files can be written. For a " +
+			"small change to an existing file use edit_file instead.",
 	}, true, r.writeFile)
 
 	add(r, &mcp.Tool{
@@ -74,8 +82,12 @@ func (r *registry) addFiles() {
 		Title: "Edit a file",
 		Description: "Replace exact text in a file and return a unified diff of the change. old_text must " +
 			"match the file exactly (whitespace included) and occur exactly once, unless replace_all is set; " +
-			"read the file first. Set dry_run to preview the diff without writing. The file keeps its " +
-			"permissions. Files with CRLF line endings match old_text written with LF.",
+			"read the file first. Set dry_run to preview the diff without writing. The file is written in " +
+			"place, as write_file does: it keeps its owner, mode, ACLs and links, and a failed write (disk " +
+			"full, quota, size limit) leaves the old content, or says if it could not; a crash or kill during " +
+			"the write can leave a mix of old and new. If the file changes between the read and the write, " +
+			"the edit fails instead of overwriting the change. Files with CRLF line endings match old_text " +
+			"written with LF.",
 	}, true, r.editFile)
 
 	add(r, &mcp.Tool{
@@ -95,17 +107,20 @@ func (r *registry) addFiles() {
 }
 
 func (r *registry) readFile(ctx context.Context, in readIn) (string, error) {
-	path := expandPath(in.Path)
+	path, err := r.toolPath(in.Path)
+	if err != nil {
+		return "", err
+	}
 	if err := checkReadable(path); err != nil {
 		return "", err
 	}
-	f, err := os.Open(path)
+	f, _, err := openRegular(path, os.O_RDONLY, 0)
 	if err != nil {
-		return "", pathErr(err)
+		return "", err
 	}
 	defer f.Close()
 
-	br := bufio.NewReaderSize(f, 64<<10)
+	br := bufio.NewReaderSize(ctxReader{ctx, f}, 64<<10)
 	if head, _ := br.Peek(8000); bytes.IndexByte(head, 0) >= 0 {
 		return "", fmt.Errorf("%s looks binary: use file_info, or bash (xxd, strings)", path)
 	}
@@ -176,7 +191,8 @@ func (r *registry) readFile(ctx context.Context, in readIn) (string, error) {
 
 // checkReadable refuses what read_file cannot read: a directory, and
 // anything that is not a regular file. Opening a named pipe blocks until a
-// writer comes, and nothing (not even cancelling the call) ends that wait.
+// writer comes, and nothing (not even cancelling the call) ends that wait;
+// opening some devices has effects. openRegular checks the open file again.
 func checkReadable(path string) error {
 	st, err := os.Stat(path)
 	switch {
@@ -210,6 +226,20 @@ func readLine(r *bufio.Reader, max int) (line []byte, cut bool, err error) {
 	}
 }
 
+// ctxReader fails reads once ctx is done, so that cancelling a call stops
+// a long read of one file, even within one line.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
 // countLines counts the lines left in r (a final line without a newline
 // counts too).
 func countLines(ctx context.Context, r io.Reader) (int, error) {
@@ -236,11 +266,14 @@ func countLines(ctx context.Context, r io.Reader) (int, error) {
 	}
 }
 
-func (r *registry) writeFile(_ context.Context, in writeIn) (string, error) {
+func (r *registry) writeFile(ctx context.Context, in writeIn) (string, error) {
 	if in.Path == "" {
 		return "", errors.New("path is required")
 	}
-	path := expandPath(in.Path)
+	path, err := r.toolPath(in.Path)
+	if err != nil {
+		return "", err
+	}
 	perm := fs.FileMode(0o644)
 	if in.Mode != "" {
 		m, err := strconv.ParseUint(in.Mode, 8, 32)
@@ -252,52 +285,73 @@ func (r *registry) writeFile(_ context.Context, in writeIn) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", pathErr(err)
 	}
-	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	verb := "wrote"
-	if in.Append {
-		flags = os.O_WRONLY | os.O_CREATE | os.O_APPEND
-		verb = "appended"
-	}
-	f, err := os.OpenFile(path, flags, perm)
+	target, err := r.writeTarget(path)
 	if err != nil {
-		return "", pathErr(err)
-	}
-	if _, err := f.WriteString(in.Content); err != nil {
-		f.Close()
 		return "", err
 	}
-	if err := f.Close(); err != nil {
+	unlock, err := lockPath(ctx, target)
+	if err != nil {
 		return "", err
 	}
-	if in.Mode != "" {
-		if err := os.Chmod(path, perm); err != nil {
-			return "", pathErr(err)
-		}
+	defer unlock()
+	o := writeOpts{perm: perm, setMode: in.Mode != ""}
+	verb, note := "wrote", ""
+	if in.Append {
+		verb = "appended"
+		err = appendFile(path, []byte(in.Content), o)
+	} else {
+		note, err = saveFile(ctx, path, target, []byte(in.Content), o)
 	}
-	return fmt.Sprintf("%s %d bytes to %s", verb, len(in.Content), path), nil
+	if err != nil {
+		return "", err
+	}
+	msg := fmt.Sprintf("%s %d bytes to %s", verb, len(in.Content), path)
+	if target != path {
+		msg += " (a symlink to " + target + ")"
+	}
+	if note != "" {
+		msg += " (" + note + ")"
+	}
+	return msg, nil
 }
 
-func (r *registry) editFile(_ context.Context, in editIn) (string, error) {
-	path := expandPath(in.Path)
+func (r *registry) editFile(ctx context.Context, in editIn) (string, error) {
+	path, err := r.toolPath(in.Path)
+	if err != nil {
+		return "", err
+	}
 	if in.OldText == "" {
 		return "", errors.New("old_text is empty: use write_file to create or overwrite a file")
 	}
 	if in.OldText == in.NewText {
 		return "", errors.New("old_text and new_text are the same")
 	}
-	st, err := os.Stat(path)
+	target, err := r.writeTarget(path)
 	if err != nil {
-		return "", pathErr(err)
+		return "", err
 	}
-	if st.IsDir() {
-		return "", fmt.Errorf("%s is a directory", path)
-	}
-	if st.Size() > maxEditSize {
-		return "", fmt.Errorf("%s is %s; edit_file handles files up to %s (use bash with sed)", path, humanSize(st.Size()), humanSize(maxEditSize))
-	}
-	data, err := os.ReadFile(path)
+	// Held from the read to the write, so a concurrent edit through this
+	// server waits instead of being lost.
+	unlock, err := lockPath(ctx, target)
 	if err != nil {
-		return "", pathErr(err)
+		return "", err
+	}
+	defer unlock()
+	// Read by path, as the write opens it: the kernel follows a symlink
+	// there, or refuses to.
+	data, st, err := readRegular(path, 0, maxEditSize)
+	if errors.Is(err, errTooLarge) {
+		size := humanSize(st.Size())
+		if st.Size() <= maxEditSize {
+			size = "over " + humanSize(maxEditSize) // a file in /proc that says it is empty
+		}
+		return "", fmt.Errorf("%s is %s; edit_file handles files up to %s (use bash with sed)", path, size, humanSize(maxEditSize))
+	}
+	if err != nil {
+		return "", err
+	}
+	if now, err := os.Lstat(target); err != nil || !os.SameFile(st, now) {
+		return "", movedErr(path)
 	}
 	text := string(data)
 	old, repl := in.OldText, in.NewText
@@ -319,21 +373,32 @@ func (r *registry) editFile(_ context.Context, in editIn) (string, error) {
 	case count > 1 && !in.ReplaceAll:
 		return "", fmt.Errorf("old_text occurs %d times in %s: include more surrounding text to make it unique, or set replace_all", count, path)
 	}
+	// Check the size before building the result: replace_all can make it
+	// many times larger than the file.
+	n := int64(1)
+	if in.ReplaceAll {
+		n = int64(count)
+	}
+	if size := int64(len(text)) + n*(int64(len(repl))-int64(len(old))); size > maxEditSize {
+		return "", fmt.Errorf("the edit would make %s %s; edit_file handles files up to %s (use bash)", path, humanSize(size), humanSize(maxEditSize))
+	}
 	line := strings.Count(text[:strings.Index(text, old)], "\n") + 1
 	edited := strings.Replace(text, old, repl, 1)
 	if in.ReplaceAll {
 		edited = strings.ReplaceAll(text, old, repl)
 	}
-	verb := "replaced"
+	verb, note := "replaced", ""
 	if in.DryRun {
 		verb = "dry run, nothing written: would replace"
-	} else if err := os.WriteFile(path, []byte(edited), st.Mode().Perm()); err != nil {
-		// WriteFile truncates the existing file, which keeps its mode and owner.
-		return "", pathErr(err)
+	} else if note, err = saveFile(ctx, path, target, []byte(edited), writeOpts{expect: st, orig: data}); err != nil {
+		return "", err
 	}
 	summary := fmt.Sprintf("%s 1 occurrence in %s (line %d)", verb, path, line)
 	if count > 1 {
 		summary = fmt.Sprintf("%s %d occurrences in %s (first at line %d)", verb, count, path, line)
+	}
+	if note != "" {
+		summary += " (" + note + ")"
 	}
 	return summary + "\n\n" + unifiedDiff(path, text, edited, r.cfg.MaxOutput/2), nil
 }
@@ -352,11 +417,21 @@ func unifiedDiff(path, before, after string, max int) string {
 }
 
 func (r *registry) listDirectory(ctx context.Context, in listIn) (string, error) {
-	path := expandPath(in.Path)
+	path, err := filePath(in.Path)
+	if err != nil {
+		return "", err
+	}
+	private := r.private()
+	if err := private.check(path); err != nil {
+		return "", err
+	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
 		return "", pathErr(err)
 	}
+	entries = slices.DeleteFunc(entries, func(e fs.DirEntry) bool {
+		return private.skip(filepath.Join(path, e.Name()), e.Name())
+	})
 	limit := in.Limit
 	if limit <= 0 {
 		limit = 1000
@@ -406,27 +481,51 @@ func (r *registry) listDirectory(ctx context.Context, in listIn) (string, error)
 }
 
 func (r *registry) fileInfo(ctx context.Context, in infoIn) (string, error) {
-	path := expandPath(in.Path)
+	path, err := r.toolPath(in.Path)
+	if err != nil {
+		return "", err
+	}
 	st, err := os.Lstat(path)
 	if err != nil {
 		return "", pathErr(err)
 	}
 	var b strings.Builder
 	field := func(k, v string) { fmt.Fprintf(&b, "%-9s %s\n", k+":", v) }
+	// A regular file is opened before its type is shown, and what the
+	// open file is shown: on Windows, Stat calls a named pipe a file, and
+	// elsewhere a pipe can take the place of a file after the Stat.
+	var f *os.File
+	var openErr error
+	open := func() {
+		if !st.Mode().IsRegular() {
+			return
+		}
+		var ost fs.FileInfo
+		if f, ost, openErr = openRegular(path, os.O_RDONLY, 0); ost != nil {
+			st = ost
+		}
+	}
 	field("path", path)
-	field("type", fileType(st.Mode()))
-	if st.Mode()&fs.ModeSymlink != 0 {
+	if st.Mode()&fs.ModeSymlink == 0 {
+		open()
+		field("type", fileType(st.Mode()))
+	} else {
+		field("type", fileType(st.Mode()))
 		t, _ := os.Readlink(path)
 		field("target", t)
 		if resolved, err := filepath.EvalSymlinks(path); err == nil {
 			field("resolves", resolved)
 			if s2, err := os.Stat(resolved); err == nil {
 				st = s2
-				field("type", fileType(s2.Mode())+" (target)")
+				open()
+				field("type", fileType(st.Mode())+" (target)")
 			}
 		} else {
 			field("resolves", "broken link: "+err.Error())
 		}
+	}
+	if f != nil {
+		defer f.Close()
 	}
 	field("size", fmt.Sprintf("%s (%d bytes)", humanSize(st.Size()), st.Size()))
 	field("mode", fmt.Sprintf("%s (%04o)", st.Mode().String(), st.Mode().Perm()|setBits(st.Mode())))
@@ -440,13 +539,9 @@ func (r *registry) fileInfo(ctx context.Context, in infoIn) (string, error) {
 		if entries, err := os.ReadDir(path); err == nil {
 			field("entries", strconv.Itoa(len(entries)))
 		}
-	case st.Mode().IsRegular():
-		f, err := os.Open(path)
-		if err != nil {
-			field("content", "unreadable: "+pathErr(err).Error())
-			break
-		}
-		defer f.Close()
+	case openErr != nil:
+		field("content", "unreadable: "+openErr.Error())
+	case f != nil:
 		head := make([]byte, 8000)
 		k, _ := io.ReadFull(f, head)
 		head = head[:k]

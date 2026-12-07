@@ -5,6 +5,11 @@
 // compared in constant time. /healthz answers "ok" without a token, for
 // load balancers and monitoring. An optional Host allow-list guards
 // against DNS rebinding.
+//
+// The server is stateless: a tool call runs in the request that carries
+// it and is cancelled when that request ends. A client stops a call by
+// closing the request; a notifications/cancelled sent in another request
+// has no effect.
 package serve
 
 import (
@@ -53,14 +58,15 @@ func Handler(s *mcp.Server, o HTTPOptions) (http.Handler, error) {
 		o.Logger = slog.New(slog.DiscardHandler)
 	}
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s },
-		&mcp.StreamableHTTPOptions{Stateless: true, Logger: o.Logger})
+		&mcp.StreamableHTTPOptions{Stateless: true, Logger: o.Logger, PropagateRequestCancellation: true})
 
 	mux := http.NewServeMux()
 	// The client address reaches the audit log through a header that only
-	// the transport sets.
+	// the transport sets. A tool call ends with its request (the client
+	// aborted it or went away), whatever the protocol version.
 	withRemote := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set(tools.RemoteHeader, r.RemoteAddr)
-		mcpHandler.ServeHTTP(w, r)
+		mcpHandler.ServeHTTP(w, r.WithContext(tools.WithRequest(r.Context())))
 	})
 	mux.Handle("/mcp", bearer(o.Token, o.Logger, withRemote))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -88,7 +94,7 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
-		// No write timeout: a bash call may run for up to an hour.
+		// No write timeout: a bash call may run for up to a day (--max-timeout).
 	}
 	scheme := "http"
 	if o.TLSCert != "" {

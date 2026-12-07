@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"syscall"
+	"time"
 )
 
 func setProcessGroup(*exec.Cmd) {}
@@ -18,6 +19,12 @@ func killProcessGroup(cmd *exec.Cmd) error {
 		return nil
 	}
 	return killTree(cmd.Process.Pid)
+}
+
+// stopProcessGroup kills the command and what it started at once:
+// Windows has no SIGTERM to ask first. release has nothing to cancel.
+func stopProcessGroup(cmd *exec.Cmd, _ time.Duration) (release func(), err error) {
+	return func() {}, killProcessGroup(cmd)
 }
 
 // killTree ends pid and its descendants with taskkill /T, falling back to
@@ -39,6 +46,9 @@ func isRoot() bool { return false }
 
 // signalGroup can only kill on Windows: every signal ends the process tree.
 func signalGroup(pid int, _ string) error { return killTree(pid) }
+
+// groupAlive is false: signalGroup has already ended the whole tree.
+func groupAlive(int) bool { return false }
 
 // processQueryLimited is PROCESS_QUERY_LIMITED_INFORMATION.
 const processQueryLimited = 0x1000

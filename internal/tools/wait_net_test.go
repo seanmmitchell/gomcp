@@ -1,0 +1,741 @@
+package tools
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// testNames stands in for DNS in the policy tests.
+var testNames = map[string]string{
+	"app.example.com":      "127.0.0.1",
+	"other.example.com":    "127.0.0.1",
+	"metadata.example.com": "169.254.169.254",
+	"mixed.example.com":    "169.254.169.254,127.0.0.1",
+	"dual.example.com":     "192.0.2.10,127.0.0.1",
+}
+
+// blackhole stands for addresses that do not answer in the policy tests.
+var blackhole = netip.MustParsePrefix("192.0.2.0/24")
+
+// testPolicy is the policy for hosts, resolving names with testNames. With
+// remote, nothing counts as this host, so a test server on 127.0.0.1
+// stands in for a remote destination and only the rules decide. Its
+// connections never leave this host, even if the policy lets through what
+// it should not: loopback is dialed, an address in blackhole does not
+// answer, and dialing any other address fails the test.
+func testPolicy(t *testing.T, hosts []string, remote bool) *netPolicy {
+	t.Helper()
+	p, err := newNetPolicy(hosts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if remote {
+		p.local = func(netip.Addr) bool { return false }
+	}
+	p.lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+		a, ok := testNames[normName(host)]
+		if !ok {
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+		var out []netip.Addr
+		for _, s := range strings.Split(a, ",") {
+			out = append(out, netip.MustParseAddr(s))
+		}
+		return out, nil
+	}
+	p.connect = func(ctx context.Context, d *net.Dialer, network, addr string) (net.Conn, error) {
+		ap, err := netip.ParseAddrPort(addr)
+		switch {
+		case err != nil:
+			t.Errorf("dial %q: not an address", addr)
+		case ap.Addr().Unmap().IsLoopback():
+			return d.DialContext(ctx, network, addr)
+		case blackhole.Contains(ap.Addr().Unmap()):
+			<-ctx.Done()
+			return nil, &net.OpError{Op: "dial", Net: network, Err: ctx.Err()}
+		default:
+			t.Errorf("dialed %s, which is not allowed", addr)
+		}
+		return nil, errors.New("not dialed in tests")
+	}
+	return p
+}
+
+// ownAddr returns a non-loopback IPv4 address of this host, if it has one.
+func ownAddr(t *testing.T) netip.Addr {
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok {
+			if ip, ok := netip.AddrFromSlice(n.IP); ok && ip.Unmap().Is4() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+				return ip.Unmap()
+			}
+		}
+	}
+	t.Skip("no non-loopback IPv4 address")
+	return netip.Addr{}
+}
+
+func TestWaitHostsParse(t *testing.T) {
+	for _, h := range []string{"192.0.2.10", "192.0.2.0/24", "2001:db8::/32", "[2001:db8::1]", "::ffff:198.51.100.0/120",
+		"db.example.com", "DB.Example.com.", "*", " web_1.example.com ", "localhost", ""} {
+		if err := CheckWaitHosts([]string{h}); err != nil {
+			t.Errorf("%q: %v", h, err)
+		}
+	}
+	for _, h := range []string{"db.example.com:5432", "192.0.2.0/33", "*.example.com", "http://example.com", "-db.example.com", "a..b", "a b", "fe80::%eth0/10"} {
+		if err := CheckWaitHosts([]string{"192.0.2.1", h}); err == nil || !strings.Contains(err.Error(), "--wait-hosts") {
+			t.Errorf("%q: accepted (%v)", h, err)
+		}
+	}
+	// A rule matches an address on every interface, so one with a zone
+	// would allow more than it says: refused, naming the zone.
+	for _, h := range []string{"fe80::1%eth0", "[fe80::1%2]", "::ffff:192.0.2.1%eth0"} {
+		if err := CheckWaitHosts([]string{h}); err == nil || !strings.Contains(err.Error(), "--wait-hosts") || !strings.Contains(err.Error(), "zone") {
+			t.Errorf("%q: %v, want refused for its zone", h, err)
+		}
+	}
+}
+
+func TestNetPolicyAllowedIP(t *testing.T) {
+	for _, c := range []struct {
+		hosts []string
+		ip    string
+		want  bool
+	}{
+		{nil, "127.0.0.1", true},
+		{nil, "127.8.9.10", true},
+		{nil, "::1", true},
+		{nil, "::ffff:127.0.0.1", true},
+		{nil, "0.0.0.0", true},
+		{nil, "169.254.169.254", false},
+		{nil, "::ffff:169.254.169.254", false},
+		{nil, "fd00:ec2::254", false},
+		{nil, "192.0.2.10", false},
+		{[]string{"192.0.2.0/24"}, "192.0.2.10", true},
+		{[]string{"192.0.2.0/24"}, "::ffff:192.0.2.10", true},
+		{[]string{"192.0.2.0/24"}, "192.0.3.10", false},
+		{[]string{"198.51.100.7"}, "198.51.100.7", true},
+		{[]string{"198.51.100.7"}, "198.51.100.8", false},
+		{[]string{"::ffff:198.51.100.0/120"}, "198.51.100.200", true},
+		{[]string{"2001:db8::/32"}, "2001:db8::5", true},
+		{[]string{"2001:db8::/32"}, "2001:db9::5", false},
+		{[]string{"[2001:db8::1]"}, "2001:db8::1", true},
+		{[]string{"*"}, "169.254.169.254", true},
+		{[]string{"metadata.example.com"}, "169.254.169.254", false}, // a name allows the name, not an address
+	} {
+		p, err := newNetPolicy(c.hosts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := p.allowedIP(netip.MustParseAddr(c.ip)); got != c.want {
+			t.Errorf("%v: allowedIP(%s) = %v, want %v", c.hosts, c.ip, got, c.want)
+		}
+	}
+	// This host's own addresses are allowed by default.
+	own := ownAddr(t)
+	if p, _ := newNetPolicy(nil); !p.allowedIP(own) {
+		t.Errorf("own address %s is not allowed", own)
+	}
+}
+
+func TestNetPolicyOpenWorld(t *testing.T) {
+	for _, c := range []struct {
+		hosts []string
+		want  bool
+	}{
+		{nil, false},
+		{[]string{"127.0.0.0/8", "::1", "localhost"}, false},
+		{[]string{"127.0.0.0/7"}, true},
+		{[]string{"192.0.2.0/24"}, true},
+		{[]string{"db.example.com"}, true},
+		{[]string{"*"}, true},
+		{[]string{"0.0.0.0/0"}, true},
+	} {
+		p, err := newNetPolicy(c.hosts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := p.openWorld(); got != c.want {
+			t.Errorf("%v: openWorld = %v, want %v", c.hosts, got, c.want)
+		}
+	}
+}
+
+// TestWaitForAnnotations: wait_for is read-only, and open world only when
+// --wait-hosts lets it reach more than this host.
+func TestWaitForAnnotations(t *testing.T) {
+	for _, c := range []struct {
+		hosts []string
+		open  bool
+		desc  string
+	}{
+		{nil, false, "connect only to this host"},
+		{[]string{"127.0.0.0/8"}, false, "and to 127.0.0.0/8"},
+		{[]string{"192.0.2.0/24", "db.example.com"}, true, "and to 192.0.2.0/24, db.example.com"},
+		{[]string{"198.51.100.7"}, true, "and to 198.51.100.7;"},
+		{[]string{"*"}, true, "may connect to any host"},
+	} {
+		res, err := connect(t, Config{WaitHosts: c.hosts}).ListTools(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tool *mcp.Tool
+		for _, x := range res.Tools {
+			if x.Name == "wait_for" {
+				tool = x
+			}
+		}
+		if tool == nil || tool.Annotations == nil {
+			t.Fatalf("%v: wait_for or its annotations missing", c.hosts)
+		}
+		a := tool.Annotations
+		if !a.ReadOnlyHint || a.OpenWorldHint == nil || *a.OpenWorldHint != c.open {
+			t.Errorf("%v: annotations %+v, want read-only and open world %v", c.hosts, a, c.open)
+		}
+		if !strings.Contains(tool.Description, c.desc) {
+			t.Errorf("%v: description lacks %q: %s", c.hosts, c.desc, tool.Description)
+		}
+	}
+}
+
+// TestWaitForBlocksOtherHosts: by default port and url refuse anything but
+// this host, at once and naming --wait-hosts. Only documentation addresses
+// are used here, as these calls would really connect if the check failed.
+func TestWaitForBlocksOtherHosts(t *testing.T) {
+	cs := connect(t, Config{})
+	start := time.Now()
+	for _, args := range []map[string]any{
+		{"url": "http://192.0.2.10/latest/meta-data/iam/security-credentials/", "contains": "a"},
+		{"url": "http://[::ffff:192.0.2.10]/latest/meta-data/"},
+		{"url": "https://198.51.100.7/", "insecure": true},
+		{"url": "http://[2001:db8::1]:8080/"},
+		{"port": "192.0.2.10:22"},
+		{"port": "[::ffff:c000:20a]:80", "closed": true},
+		{"port": "[2001:db8::1]:443"},
+	} {
+		args["timeout"] = 5
+		out, isErr := call(t, cs, "wait_for", args)
+		if !isErr || !strings.Contains(out, "is not an allowed destination") || !strings.Contains(out, "--wait-hosts") {
+			t.Errorf("wait_for(%v) = %q (error %v), want refused naming --wait-hosts", args, out, isErr)
+		}
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("blocked waits took %s, want an error at once", d)
+	}
+	// A redirect to a destination that is not allowed fails the same way.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://192.0.2.10/latest/meta-data/", http.StatusFound)
+	}))
+	defer srv.Close()
+	start = time.Now()
+	fails(t, cs, "wait_for", map[string]any{"url": srv.URL, "timeout": 5}, "192.0.2.10 is not an allowed destination")
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("blocked redirect took %s, want an error at once", d)
+	}
+}
+
+// TestWaitBlocksMetadata: by default port and url refuse the cloud
+// metadata address in each of its forms, without a connection attempt
+// (testPolicy fails the test on one). Redirects to it are covered by
+// TestWaitURLRedirectPolicy.
+func TestWaitBlocksMetadata(t *testing.T) {
+	pol := testPolicy(t, nil, false)
+	for _, in := range []waitIn{
+		{URL: "http://169.254.169.254/latest/meta-data/iam/security-credentials/", Contains: "a"},
+		{URL: "http://[::ffff:169.254.169.254]/latest/meta-data/"},
+		{URL: "http://[::ffff:a9fe:a9fe]/latest/meta-data/"},
+		{URL: "https://169.254.169.254/", Insecure: true},
+		{URL: "http://metadata.example.com/latest/meta-data/"},
+		{Port: "169.254.169.254:80"},
+		{Port: "[::ffff:169.254.169.254]:80", Closed: true},
+		{Port: "[fd00:ec2::254]:80"},
+		{Port: "metadata.example.com:80"},
+	} {
+		check := portOrURL(t, in, pol)
+		got, seen, err := check(context.Background())
+		if got || asBlocked(err) == nil || !strings.Contains(err.Error(), "--wait-hosts") {
+			t.Errorf("%+v: %v, %q, %v; want refused naming --wait-hosts", in, got, seen, err)
+		}
+	}
+}
+
+// portOrURL returns the port or url check for in.
+func portOrURL(t *testing.T, in waitIn, pol *netPolicy) waitCheck {
+	t.Helper()
+	check, _, err := waitURL(in, pol)
+	if in.Port != "" {
+		check, _, err = waitPort(in, pol)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return check
+}
+
+// TestNetPolicyControl: the address a socket connects to is checked again,
+// just before it connects.
+func TestNetPolicyControl(t *testing.T) {
+	for _, c := range []struct {
+		hosts         []string
+		network, addr string
+		ok            bool
+	}{
+		{nil, "tcp4", "127.0.0.1:80", true},
+		{nil, "tcp6", "[::1]:80", true},
+		{nil, "tcp6", "[::ffff:127.0.0.1]:80", true},
+		{nil, "tcp4", "169.254.169.254:80", false},
+		{nil, "tcp6", "[::ffff:a9fe:a9fe]:80", false},
+		{nil, "tcp6", "[fd00:ec2::254]:80", false},
+		{nil, "tcp4", "192.0.2.10:22", false},
+		{nil, "tcp4", "not an address", false},
+		{[]string{"192.0.2.0/24"}, "tcp4", "192.0.2.10:22", true},
+		{[]string{"*"}, "tcp4", "169.254.169.254:80", true},
+	} {
+		err := testPolicy(t, c.hosts, false).control(c.network, c.addr, nil)
+		if c.ok && err != nil || !c.ok && asBlocked(err) == nil {
+			t.Errorf("%v: control(%s, %s) = %v, want allowed %v", c.hosts, c.network, c.addr, err, c.ok)
+		}
+	}
+	// dial uses it: an address allowed when it was looked at but not when
+	// the socket connects (as if it changed in between) is refused.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	p := testPolicy(t, nil, false)
+	var looks atomic.Int32
+	p.local = func(netip.Addr) bool { return looks.Add(1) == 1 }
+	c, err := p.dial(context.Background(), "tcp", ln.Addr().String(), 2*time.Second)
+	if err == nil {
+		c.Close()
+	}
+	if asBlocked(err) == nil || looks.Load() != 2 {
+		t.Errorf("dial with the address refused on the socket: %v (%d checks), want refused", err, looks.Load())
+	}
+}
+
+// zoneHost stands in for hostAddrs on a host with fe80::1 on docker0
+// (index 3) and fe80::2 on eth0 (index 2), where the router is fe80::1 too.
+func zoneHost(zone string) ([]netip.Addr, error) {
+	a, ok := map[string]string{
+		"":        "127.0.0.1,::1,192.0.2.5,fe80::2,fe80::1",
+		"lo":      "127.0.0.1,::1",
+		"1":       "127.0.0.1,::1",
+		"eth0":    "192.0.2.5,fe80::2",
+		"2":       "192.0.2.5,fe80::2",
+		"docker0": "fe80::1",
+		"3":       "fe80::1",
+	}[zone]
+	if !ok {
+		return nil, errors.New("no such interface")
+	}
+	var out []netip.Addr
+	for _, s := range strings.Split(a, ",") {
+		out = append(out, netip.MustParseAddr(s))
+	}
+	return out, nil
+}
+
+// TestNetPolicyZone: an address with an IPv6 zone is this host only if
+// the interface the zone names, by name or index, has it. The zone goes
+// through to the dial and to the check on the socket.
+func TestNetPolicyZone(t *testing.T) {
+	for _, c := range []struct {
+		hosts []string
+		addr  string
+		ok    bool
+		dial  string // the address dialed, if not addr
+	}{
+		{nil, "[fe80::1%eth0]:22", false, ""}, // the router
+		{nil, "[fe80::1%2]:22", false, ""},
+		{nil, "[fe80::1%docker0]:22", true, ""},
+		{nil, "[fe80::1%3]:22", true, ""},
+		{nil, "[fe80::2%eth0]:22", true, ""},
+		{nil, "[fe80::2%docker0]:22", false, ""},
+		{nil, "[fe80::1%wlan9]:22", false, ""},
+		{nil, "[fe80::1]:22", true, ""}, // no zone: an address of any interface
+		{nil, "[::1%lo]:22", true, ""},
+		{nil, "[::1%eth0]:22", false, ""},
+		{nil, "[::ffff:127.0.0.1%eth0]:22", true, "127.0.0.1:22"}, // IPv4 has no zone
+		{[]string{"fe80::1"}, "[fe80::1%eth0]:22", true, ""},
+		{[]string{"fe80::/10"}, "[fe80::1%2]:22", true, ""},
+	} {
+		p := testPolicy(t, c.hosts, false)
+		p.local = func(ip netip.Addr) bool { return localAddr(ip, zoneHost) }
+		if err := p.control("tcp6", c.addr, nil); c.ok && err != nil || !c.ok && asBlocked(err) == nil {
+			t.Errorf("%v: control(%s) = %v, want allowed %v", c.hosts, c.addr, err, c.ok)
+		}
+		want := c.addr
+		if c.dial != "" {
+			want = c.dial
+		}
+		var dialed []string
+		p.connect = func(_ context.Context, d *net.Dialer, network, addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			if d.Control == nil {
+				t.Errorf("%s: dialed without the check on the socket", addr)
+			} else if err := d.Control(network, addr, nil); err != nil {
+				return nil, err
+			}
+			return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
+		}
+		for _, in := range []waitIn{
+			{Port: c.addr},
+			{URL: "http://" + strings.Replace(c.addr, "%", "%25", 1) + "/"},
+		} {
+			dialed = nil
+			_, seen, err := portOrURL(t, in, p)(context.Background())
+			switch dest := in.Port + in.URL; {
+			case !c.ok && (asBlocked(err) == nil || len(dialed) > 0):
+				t.Errorf("%v %s: %q, %v, dialed %v; want refused without a dial", c.hosts, dest, seen, err, dialed)
+			case c.ok && (err != nil || len(dialed) == 0 || slices.ContainsFunc(dialed, func(a string) bool { return a != want })):
+				t.Errorf("%v %s: %q, %v, dialed %v; want %s dialed", c.hosts, dest, seen, err, dialed, want)
+			}
+		}
+	}
+	// A rule for a link-local address matches it on every link, so it
+	// reaches other machines even if the address is also this host's.
+	for _, c := range []struct {
+		hosts []string
+		open  bool
+	}{
+		{[]string{"192.0.2.5"}, false},
+		{[]string{"fe80::1"}, true},
+	} {
+		p := testPolicy(t, c.hosts, false)
+		p.local = func(ip netip.Addr) bool { return localAddr(ip, zoneHost) }
+		if got := p.openWorld(); got != c.open {
+			t.Errorf("%v: openWorld = %v, want %v", c.hosts, got, c.open)
+		}
+	}
+}
+
+// TestWaitForOwnZonedAddress: with this host's interfaces, an IPv6 address
+// with a zone is allowed on the interface that has it, named or by index,
+// and refused on another one.
+func TestWaitForOwnZonedAddress(t *testing.T) {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		t.Skip(err)
+	}
+	addrsOf := func(ifi net.Interface) []netip.Addr {
+		as, _ := ifi.Addrs()
+		var out []netip.Addr
+		for _, a := range as {
+			if n, ok := a.(*net.IPNet); ok {
+				if ip, ok := netip.AddrFromSlice(n.IP); ok && ip.Is6() && !ip.Is4In6() {
+					out = append(out, ip)
+				}
+			}
+		}
+		return out
+	}
+	// An IPv6 address of an interface, link-local if there is one, and an
+	// interface without it.
+	var own netip.Addr
+	var on, other *net.Interface
+	for i := range ifs {
+		for _, a := range addrsOf(ifs[i]) {
+			if !own.IsValid() || a.IsLinkLocalUnicast() && !own.IsLinkLocalUnicast() {
+				own, on = a, &ifs[i]
+			}
+		}
+	}
+	if on == nil {
+		t.Skip("no IPv6 address")
+	}
+	for i := range ifs {
+		if ifs[i].Index != on.Index && !slices.Contains(addrsOf(ifs[i]), own) {
+			other = &ifs[i]
+		}
+	}
+	zoned := func(zone string) netip.Addr { return own.WithZone(zone) }
+	for zone, want := range map[string]bool{on.Name: true, strconv.Itoa(on.Index): true, "gomcp-no-such-interface": false} {
+		if got := isLocalAddr(zoned(zone)); got != want {
+			t.Errorf("isLocalAddr(%s) = %v, want %v", zoned(zone), got, want)
+		}
+	}
+	if other != nil {
+		for _, zone := range []string{other.Name, strconv.Itoa(other.Index)} {
+			if isLocalAddr(zoned(zone)) {
+				t.Errorf("isLocalAddr(%s) = true, but %s has %s", zoned(zone), on.Name, own)
+			}
+		}
+	}
+	// The dial and the check on its socket get the zone.
+	ln, err := net.Listen("tcp", net.JoinHostPort(zoned(on.Name).String(), "0"))
+	if err != nil {
+		t.Skip(err)
+	}
+	defer ln.Close()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	cs := connect(t, Config{})
+	addr := net.JoinHostPort(zoned(strconv.Itoa(on.Index)).String(), port)
+	contains(t, ok(t, cs, "wait_for", map[string]any{"port": addr, "timeout": 5}), "open: yes")
+	if other != nil {
+		addr := net.JoinHostPort(zoned(strconv.Itoa(other.Index)).String(), port)
+		fails(t, cs, "wait_for", map[string]any{"port": addr, "timeout": 5}, "is not an allowed destination")
+	}
+}
+
+// TestNetPolicyDialShare: when a name has several allowed addresses, one
+// that does not answer leaves time for the next.
+func TestNetPolicyDialShare(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	// dual.example.com is 192.0.2.10, which does not answer, then 127.0.0.1.
+	pol := testPolicy(t, []string{"192.0.2.0/24", "127.0.0.1"}, true)
+	check := portOrURL(t, waitIn{Port: "dual.example.com:" + port}, pol)
+	if got, seen, err := check(context.Background()); !got || err != nil {
+		t.Errorf("port on the second address: %v, %q, %v; want connected", got, seen, err)
+	}
+
+	for _, c := range []struct {
+		left time.Duration
+		n    int
+		want time.Duration
+	}{
+		{2 * time.Second, 1, 2 * time.Second},
+		{2 * time.Second, 2, time.Second},
+		{2 * time.Second, 8, minDialShare},
+		{10 * time.Second, 4, 2500 * time.Millisecond},
+		{300 * time.Millisecond, 3, 300 * time.Millisecond},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), c.left)
+		sctx, scancel := dialShare(ctx, c.n)
+		end, _ := sctx.Deadline()
+		if got := time.Until(end); got > c.want || got < c.want-250*time.Millisecond {
+			t.Errorf("share of %s for %d addresses = %s, want %s", c.left, c.n, got, c.want)
+		}
+		scancel()
+		cancel()
+	}
+}
+
+// TestWaitForPortWithoutHost: ":port", as servers log a listen address,
+// means this host, as a bare port does.
+func TestWaitForPortWithoutHost(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	out := ok(t, connect(t, Config{}), "wait_for", map[string]any{"port": ":" + port, "timeout": 5})
+	contains(t, out, "port 127.0.0.1:"+port+" open: yes")
+}
+
+// TestWaitForOwnAddress: the addresses of this host's interfaces are
+// allowed by default.
+func TestWaitForOwnAddress(t *testing.T) {
+	own := ownAddr(t)
+	ln, err := net.Listen("tcp", net.JoinHostPort(own.String(), "0"))
+	if err != nil {
+		t.Skip(err)
+	}
+	defer ln.Close()
+	contains(t, ok(t, connect(t, Config{}), "wait_for", map[string]any{"port": ln.Addr().String(), "timeout": 5}), "open: yes")
+}
+
+// TestNetPolicyRules runs port and url checks against a server on
+// 127.0.0.1 that only the rules may allow.
+func TestNetPolicyRules(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("hello")) }))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	port := u.Port()
+	for _, c := range []struct {
+		hosts []string
+		host  string
+		want  bool
+	}{
+		{nil, "127.0.0.1", false},
+		{[]string{"127.0.0.1"}, "127.0.0.1", true},
+		{[]string{"127.0.0.0/8"}, "127.0.0.1", true},
+		{[]string{"::ffff:127.0.0.0/104"}, "127.0.0.1", true},
+		{[]string{"192.0.2.0/24"}, "127.0.0.1", false},
+		{[]string{"*"}, "127.0.0.1", true},
+		{[]string{"*"}, "app.example.com", true},
+		{[]string{"app.example.com"}, "app.example.com", true},
+		{[]string{"App.Example.COM"}, "app.example.com.", true},
+		{[]string{"app.example.com"}, "127.0.0.1", false},
+		// A name that is not allowed must resolve to an allowed address.
+		{[]string{"app.example.com"}, "other.example.com", false},
+		{[]string{"127.0.0.1"}, "other.example.com", true},
+		{[]string{"127.0.0.1"}, "metadata.example.com", false},
+		// Of a name's addresses only the allowed ones are dialed.
+		{[]string{"127.0.0.1"}, "mixed.example.com", true},
+	} {
+		pol := testPolicy(t, c.hosts, true)
+		addr := net.JoinHostPort(c.host, port)
+		portCheck, _, err := waitPort(waitIn{Port: addr}, pol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		urlCheck, _, err := waitURL(waitIn{URL: "http://" + addr + "/", Contains: "hello"}, pol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for mode, check := range map[string]waitCheck{"port": portCheck, "url": urlCheck} {
+			got, seen, err := check(context.Background())
+			switch {
+			case c.want && (!got || err != nil):
+				t.Errorf("%v %s %s: %v, %q, %v; want allowed", c.hosts, mode, c.host, got, seen, err)
+			case !c.want && asBlocked(err) == nil:
+				t.Errorf("%v %s %s: %v, %q, %v; want blocked", c.hosts, mode, c.host, got, seen, err)
+			case !c.want && strings.Contains(err.Error(), "169.254"):
+				t.Errorf("%v %s %s: %v tells what the name resolves to", c.hosts, mode, c.host, err)
+			}
+		}
+	}
+}
+
+// TestWaitURLRedirectPolicy: every redirect hop is checked.
+func TestWaitURLRedirectPolicy(t *testing.T) {
+	var target atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/go" {
+			http.Redirect(w, r, target.Load().(string), http.StatusFound)
+			return
+		}
+		if r.URL.Path == "/loop" {
+			http.Redirect(w, r, "/loop", http.StatusFound)
+			return
+		}
+		w.Write([]byte("landed"))
+	}))
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	pol := testPolicy(t, nil, false) // this host only
+	run := func(u string) (bool, string, error) {
+		check, _, err := waitURL(waitIn{URL: u}, pol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return check(context.Background())
+	}
+	for _, c := range []struct {
+		target  string
+		blocked string // the error, or "" for allowed
+	}{
+		{"http://metadata.example.com/latest/meta-data/", "metadata.example.com is not an allowed destination"},
+		{"http://169.254.169.254/", "169.254.169.254 is not an allowed destination"},
+		{"http://[::ffff:169.254.169.254]/", "is not an allowed destination"},
+		{"http://app.example.com:" + port + "/landed", ""}, // resolves to loopback
+	} {
+		target.Store(c.target)
+		got, seen, err := run(srv.URL + "/go")
+		if c.blocked == "" {
+			if !got || err != nil {
+				t.Errorf("redirect to %s: %v, %q, %v; want followed", c.target, got, seen, err)
+			}
+			continue
+		}
+		if asBlocked(err) == nil || !strings.Contains(err.Error(), c.blocked) {
+			t.Errorf("redirect to %s: %v, %q, %v; want %q", c.target, got, seen, err, c.blocked)
+		}
+	}
+	target.Store("ftp://127.0.0.1/")
+	if _, seen, err := run(srv.URL + "/go"); err != nil || seen != "request: "+errRedirectScheme.Error() {
+		t.Errorf("redirect to ftp: %q, %v", seen, err)
+	}
+	if _, seen, err := run(srv.URL + "/loop"); err != nil || seen != "request: "+errTooManyRedirects.Error() {
+		t.Errorf("redirect loop: %q, %v", seen, err)
+	}
+}
+
+// serveRaw answers each connection on a local listener with reply after
+// reading the request, then closes it.
+func serveRaw(t *testing.T, reply string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.SetDeadline(time.Now().Add(5 * time.Second))
+			c.Read(make([]byte, 4096))
+			c.Write([]byte(reply))
+			c.Close()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// TestWaitURLDoesNotEchoResponse: what a service that does not speak HTTP
+// sends never reaches the result, nor a reason phrase of the server's.
+func TestWaitURLDoesNotEchoResponse(t *testing.T) {
+	pol := testPolicy(t, nil, false)
+	for _, c := range []struct {
+		scheme, reply, want string
+	}{
+		// Go's errors quote the whole line, the status code or the version.
+		{"http", "SECRET-1-no-space\r\n\r\n", "request: not a valid HTTP response"},
+		{"http", "+OK SECRET-2 rest\r\n\r\n", "request: not a valid HTTP response"},
+		{"http", "SECRET-3 200 OK\r\n\r\n", "request: not a valid HTTP response"},
+		{"http", "HTTP/1.1 503 SECRET-4\r\nContent-Length: 0\r\n\r\n", "status 503 Service Unavailable, 0 body bytes"},
+		{"http", "HTTP/1.1 799 SECRET-5\r\nContent-Length: 0\r\n\r\n", "status 799, 0 body bytes"},
+		{"https", "SECRET-6 not tls\r\n\r\n", "request: TLS handshake failed"},
+	} {
+		check, _, err := waitURL(waitIn{URL: c.scheme + "://" + serveRaw(t, c.reply) + "/"}, pol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, seen, err := check(context.Background())
+		if err != nil || seen != c.want && !strings.HasPrefix(seen, c.want) || strings.Contains(seen, "SECRET") {
+			t.Errorf("%q: seen %q, %v; want %q", c.reply, seen, err, c.want)
+		}
+	}
+	// Through the tool, as the timeout's "last seen".
+	addr := serveRaw(t, "SECRET-7-redis-like\r\n")
+	out, isErr := call(t, connect(t, Config{}), "wait_for", map[string]any{"url": "http://" + addr + "/", "timeout": 1})
+	if !isErr || !strings.Contains(out, "last seen: request: not a valid HTTP response") || strings.Contains(out, "SECRET") {
+		t.Errorf("wait_for on a non-HTTP service: %q", out)
+	}
+}
+
+func TestWaitPortFailures(t *testing.T) {
+	pol := testPolicy(t, nil, false)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	check, _, err := waitPort(waitIn{Port: addr, Closed: true}, pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, seen, err := check(context.Background()); !got || seen != "connect: connection refused" || err != nil {
+		t.Errorf("closed port: %v, %q, %v", got, seen, err)
+	}
+	check, _, _ = waitPort(waitIn{Port: "nowhere.example.com:22"}, pol)
+	if got, seen, err := check(context.Background()); got || seen != "connect: DNS lookup failed: no such host" || err != nil {
+		t.Errorf("unknown name: %v, %q, %v", got, seen, err)
+	}
+}

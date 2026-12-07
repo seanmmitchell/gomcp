@@ -19,6 +19,14 @@ import (
 // maxSearchFileSize: search_text skips larger files.
 const maxSearchFileSize = 32 << 20
 
+// maxSearchResults caps limit and max_results. The output limit usually
+// stops a search first.
+const maxSearchResults = 100_000
+
+// resultBudget is how much of a tool's output a list of results may fill,
+// leaving room for the summary after it.
+func resultBudget(maxOutput int) int { return max(maxOutput-300, maxOutput/2) }
+
 // pseudoFS are skipped when a walk passes through them: they are huge,
 // synthetic or block on read.
 var pseudoFS = map[string]bool{"/proc": true, "/sys": true, "/dev": true}
@@ -29,7 +37,7 @@ type findIn struct {
 	Type       string `json:"type,omitempty" jsonschema:"only entries of this type: file, dir or symlink"`
 	MaxDepth   int    `json:"max_depth,omitempty" jsonschema:"how many directory levels below path to descend (default: unlimited)"`
 	IgnoreCase bool   `json:"ignore_case,omitempty" jsonschema:"match name case-insensitively"`
-	Limit      int    `json:"limit,omitempty" jsonschema:"most results to return (default 500)"`
+	Limit      int    `json:"limit,omitempty" jsonschema:"most results to return (default 500, at most 100000)"`
 }
 
 type searchIn struct {
@@ -38,7 +46,7 @@ type searchIn struct {
 	Glob       string `json:"glob,omitempty" jsonschema:"only search files whose base name matches this glob, e.g. *.py"`
 	IgnoreCase bool   `json:"ignore_case,omitempty" jsonschema:"case-insensitive match"`
 	Literal    bool   `json:"literal,omitempty" jsonschema:"treat pattern as plain text, not a regular expression"`
-	MaxResults int    `json:"max_results,omitempty" jsonschema:"most matching lines to return (default 200)"`
+	MaxResults int    `json:"max_results,omitempty" jsonschema:"most matching lines to return (default 200, at most 100000)"`
 }
 
 func (r *registry) addSearch() {
@@ -46,21 +54,24 @@ func (r *registry) addSearch() {
 		Name:  "find_files",
 		Title: "Find files",
 		Description: "Find files and directories under a path by name glob, type and depth, like find(1). " +
-			"/proc, /sys and /dev are skipped. Unreadable directories are counted, not fatal.",
+			"/proc, /sys and /dev are skipped. Unreadable directories are counted, not fatal. The list " +
+			"stops at limit, or when it fills the output.",
 	}, false, r.findFiles)
 
 	add(r, &mcp.Tool{
 		Name:  "search_text",
 		Title: "Search file contents",
 		Description: "Search the lines of a file, or of every text file under a directory, for a regular " +
-			"expression, like grep -rn. Returns path:line: text. Binary files, files over 32 MiB and " +
-			"/proc, /sys and /dev are skipped.",
+			"expression, like grep -rn. Returns path:line: text, and stops at max_results or when the " +
+			"matches fill the output. Binary files, files over 32 MiB and /proc, /sys and /dev are " +
+			"skipped; a single file over 32 MiB is refused (use bash with grep).",
 	}, false, r.searchText)
 }
 
 // walk calls fn for every entry under root, depth 0 being root itself. It
-// skips the pseudo file systems and counts unreadable directories.
-func walk(ctx context.Context, root string, maxDepth int, fn func(path string, d fs.DirEntry, depth int) error) (denied int, err error) {
+// skips the pseudo file systems and gomcp's private state (see
+// privateState), and counts unreadable directories.
+func walk(ctx context.Context, root string, maxDepth int, private privateState, fn func(path string, d fs.DirEntry, depth int) error) (denied int, err error) {
 	sep := string(filepath.Separator)
 	base := strings.Count(strings.TrimRight(filepath.Clean(root), sep), sep)
 	// WalkDir does not follow a root that is a symlink (/bin on merged-/usr
@@ -92,6 +103,12 @@ func walk(ctx context.Context, root string, maxDepth int, fn func(path string, d
 		if d.IsDir() && path != root && pseudoFS[path] {
 			return fs.SkipDir
 		}
+		if path != root && private.skip(path, d.Name()) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		if err := fn(path, d, depth); err != nil {
 			return err
 		}
@@ -106,7 +123,14 @@ func walk(ctx context.Context, root string, maxDepth int, fn func(path string, d
 var errEnough = errors.New("enough results")
 
 func (r *registry) findFiles(ctx context.Context, in findIn) (string, error) {
-	root := expandPath(in.Path)
+	root, err := filePath(in.Path)
+	if err != nil {
+		return "", err
+	}
+	private := r.private()
+	if err := private.check(root); err != nil {
+		return "", err
+	}
 	pattern := in.Name
 	if in.IgnoreCase {
 		pattern = strings.ToLower(pattern)
@@ -127,10 +151,12 @@ func (r *registry) findFiles(ctx context.Context, in findIn) (string, error) {
 	if limit <= 0 {
 		limit = 500
 	}
+	limit = min(limit, maxSearchResults)
+	budget := resultBudget(r.cfg.MaxOutput)
 
 	var b strings.Builder
-	found := 0
-	denied, err := walk(ctx, root, in.MaxDepth, func(path string, d fs.DirEntry, depth int) error {
+	found, full := 0, false
+	denied, err := walk(ctx, root, in.MaxDepth, private, func(path string, d fs.DirEntry, depth int) error {
 		if depth == 0 {
 			return nil
 		}
@@ -157,24 +183,35 @@ func (r *registry) findFiles(ctx context.Context, in findIn) (string, error) {
 				return nil
 			}
 		}
-		found++
-		if found > limit {
+		entry := path + "\n"
+		if d.IsDir() {
+			entry = path + string(filepath.Separator) + "\n"
+		}
+		if found == limit {
 			return errEnough
 		}
-		b.WriteString(path)
-		if d.IsDir() {
-			b.WriteString(string(filepath.Separator))
+		if b.Len()+len(entry) > budget && found > 0 {
+			full = true
+			return errEnough
 		}
-		b.WriteByte('\n')
+		found++
+		b.WriteString(entry)
 		return nil
 	})
 	if err != nil && !errors.Is(err, errEnough) {
 		return "", err
 	}
 	var notes []string
-	if errors.Is(err, errEnough) {
-		notes = append(notes, fmt.Sprintf("stopped at %d results; narrow the search or raise limit", limit))
-	} else {
+	switch {
+	case full:
+		notes = append(notes, fmt.Sprintf("stopped at %d results, when the output was full; narrow the search", found))
+	case errors.Is(err, errEnough):
+		hint := "narrow the search or raise limit"
+		if limit == maxSearchResults {
+			hint = "narrow the search" // limit is as high as it goes
+		}
+		notes = append(notes, fmt.Sprintf("stopped at %d results; %s", limit, hint))
+	default:
 		notes = append(notes, fmt.Sprintf("%d found", found))
 	}
 	if denied > 0 {
@@ -207,18 +244,37 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 	if maxResults <= 0 {
 		maxResults = 200
 	}
-	root := expandPath(in.Path)
+	maxResults = min(maxResults, maxSearchResults)
+	root, err := filePath(in.Path)
+	if err != nil {
+		return "", err
+	}
+	private := r.private()
+	if err := private.check(root); err != nil {
+		return "", err
+	}
+	// Results stop when they fill the output: the rest would be clipped
+	// away, and keeping them could take more memory than the server has.
+	budget := resultBudget(r.cfg.MaxOutput)
 
 	var b strings.Builder
-	matches, files, searched, skipped := 0, 0, 0, 0
+	matches, files, searched, skipped, cut := 0, 0, 0, 0, 0
+	full := false
 	searchFile := func(path string) error {
-		f, err := os.Open(path)
+		f, st, err := openRegular(path, os.O_RDONLY, 0)
 		if err != nil {
 			skipped++
 			return nil
 		}
 		defer f.Close()
-		br := bufio.NewReaderSize(f, 64<<10)
+		if st.Size() > maxSearchFileSize { // it grew since the walk saw it
+			skipped++
+			return nil
+		}
+		// Cancelling the call stops the read, also within one large file,
+		// and files that claim a size of 0 (/proc) are read only so far.
+		lr := &io.LimitedReader{R: ctxReader{ctx, f}, N: maxSearchFileSize + 1}
+		br := bufio.NewReaderSize(lr, 64<<10)
 		if head, _ := br.Peek(8000); bytes.IndexByte(head, 0) >= 0 {
 			skipped++
 			return nil
@@ -231,19 +287,29 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 			if !re.Match(sc.Bytes()) {
 				continue
 			}
+			if matches == maxResults {
+				return errEnough
+			}
+			line := strings.ToValidUTF8(strings.TrimRight(sc.Text(), "\r"), "�")
+			entry := fmt.Sprintf("%s:%d: %s\n", path, n, clipLine(line, 300))
+			if b.Len()+len(entry) > budget && matches > 0 {
+				full = true
+				return errEnough
+			}
 			if !hit {
 				hit = true
 				files++
 			}
 			matches++
-			if matches > maxResults {
-				return errEnough
-			}
-			line := strings.ToValidUTF8(strings.TrimRight(sc.Text(), "\r"), "�")
-			fmt.Fprintf(&b, "%s:%d: %s\n", path, n, clipLine(line, 300))
+			b.WriteString(entry)
 		}
-		if err := sc.Err(); err != nil && !errors.Is(err, io.EOF) {
+		if err := sc.Err(); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			skipped++ // a line over 1 MiB: not a text file worth searching
+		} else if lr.N == 0 {
+			cut++ // it was larger than it said
 		}
 		return nil
 	}
@@ -257,10 +323,12 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 	case !st.IsDir() && !st.Mode().IsRegular():
 		// Opening a named pipe would block until a writer comes.
 		return "", fmt.Errorf("%s is a %s, not a regular file", root, fileType(st.Mode()))
+	case !st.IsDir() && st.Size() > maxSearchFileSize:
+		return "", fmt.Errorf("%s is %s; search_text reads files up to %s: use bash with grep", root, humanSize(st.Size()), humanSize(maxSearchFileSize))
 	case !st.IsDir():
 		err = searchFile(root)
 	default:
-		denied, err = walk(ctx, root, 0, func(path string, d fs.DirEntry, _ int) error {
+		denied, err = walk(ctx, root, 0, private, func(path string, d fs.DirEntry, _ int) error {
 			if !d.Type().IsRegular() {
 				return nil
 			}
@@ -279,16 +347,26 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 	if err != nil && !errors.Is(err, errEnough) {
 		return "", err
 	}
-	summary := fmt.Sprintf("%d matches in %d files (%d files searched", min(matches, maxResults), files, searched)
+	summary := fmt.Sprintf("%d matches in %d files (%d files searched", matches, files, searched)
 	if skipped > 0 {
 		summary += fmt.Sprintf(", %d binary, large or unreadable skipped", skipped)
+	}
+	if cut > 0 {
+		summary += fmt.Sprintf(", %d read only to %s", cut, humanSize(maxSearchFileSize))
 	}
 	if denied > 0 {
 		summary += fmt.Sprintf(", %d unreadable directories", denied)
 	}
 	summary += ")"
-	if errors.Is(err, errEnough) {
-		summary = fmt.Sprintf("stopped at %d matches; narrow path, glob or pattern, or raise max_results", maxResults)
+	switch {
+	case full:
+		summary = fmt.Sprintf("stopped at %d matches, when the output was full; narrow path, glob or pattern", matches)
+	case errors.Is(err, errEnough):
+		hint := "narrow path, glob or pattern, or raise max_results"
+		if maxResults == maxSearchResults {
+			hint = "narrow path, glob or pattern" // max_results is as high as it goes
+		}
+		summary = fmt.Sprintf("stopped at %d matches; %s", maxResults, hint)
 	}
 	return b.String() + "[" + summary + "]", nil
 }

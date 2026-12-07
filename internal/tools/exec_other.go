@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 )
 
 func setProcessGroup(*exec.Cmd) {}
@@ -16,6 +17,12 @@ func killProcessGroup(cmd *exec.Cmd) error {
 		return nil
 	}
 	return cmd.Process.Kill()
+}
+
+// stopProcessGroup kills the command at once: there is no SIGTERM to ask
+// first. release has nothing to cancel.
+func stopProcessGroup(cmd *exec.Cmd, _ time.Duration) (release func(), err error) {
+	return func() {}, killProcessGroup(cmd)
 }
 
 func owner(any) string { return "" }
@@ -30,6 +37,9 @@ func signalGroup(pid int, _ string) error {
 	}
 	return p.Kill()
 }
+
+// groupAlive is false: there are no process groups to outlive a leader.
+func groupAlive(int) bool { return false }
 
 // processAlive reports whether pid exists.
 func processAlive(pid int) bool {

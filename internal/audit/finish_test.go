@@ -1,0 +1,289 @@
+package audit
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"gorm.io/gorm"
+
+	"github.com/seanmmitchell/gomcp/internal/tools"
+)
+
+// hookResults runs hook before each write of a result to st (Finish and
+// its retries); the write fails with the error hook returns.
+func hookResults(t *testing.T, st *Store, hook func() error) {
+	t.Helper()
+	err := st.db.Callback().Update().Before("gorm:update").Register("test:results", func(db *gorm.DB) {
+		if err := hook(); err != nil {
+			db.AddError(err)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setRetries sets the pauses between the retries of results for a test.
+// Call it before opening the stores, so their Close runs first.
+func setRetries(t *testing.T, first, longest time.Duration) {
+	t.Helper()
+	f, l := retryFirst, retryMax
+	retryFirst, retryMax = first, longest
+	t.Cleanup(func() { retryFirst, retryMax = f, l })
+}
+
+// keptStores opens a store that records the calls of host kali, logging
+// to logs, and another store on the same file, as another gomcp process
+// would.
+func keptStores(t *testing.T, logs *bytes.Buffer) (st, other *Store) {
+	t.Helper()
+	path := filepath.Join(privateDir(t), "audit.db")
+	st = open(t, Options{Driver: "sqlite", DSN: path, Host: "kali", MaxOutput: -1, MaxArgs: -1, Logger: slog.New(slog.NewTextHandler(logs, nil))})
+	other = open(t, Options{Driver: "sqlite", DSN: path, Host: "kali"})
+	return st, other
+}
+
+// get returns record id as st shows it.
+func get(t *testing.T, st *Store, id int64) tools.CallRecord {
+	t.Helper()
+	recs, err := st.Query(context.Background(), tools.AuditQuery{ID: id})
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("record %d: %+v (%v)", id, recs, err)
+	}
+	return recs[0]
+}
+
+// beginCall records the start of a call of this process.
+func beginCall(t *testing.T, st *Store, command string) int64 {
+	t.Helper()
+	id, err := st.Begin(context.Background(), tools.CallRecord{Started: time.Now(), Host: "kali", Tool: "bash", Args: `{"command":"` + command + `"}`, PID: os.Getpid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// A result the database did not take when the call ended is stored by a
+// later try, with the real outcome of the call.
+func TestFinishRetried(t *testing.T) {
+	setRetries(t, 10*time.Millisecond, 40*time.Millisecond)
+	var logs bytes.Buffer
+	st, other := keptStores(t, &logs)
+	var failures atomic.Int32
+	failures.Store(4) // Finish's and three retries
+	hookResults(t, st, func() error {
+		if failures.Add(-1) >= 0 {
+			return errors.New("database is locked")
+		}
+		return nil
+	})
+
+	id := beginCall(t, st, "make")
+	err := st.Finish(context.Background(), id, tools.CallRecord{Tool: "bash", Duration: 1500 * time.Millisecond, Error: "exit status 2", Output: "make: *** [all] Error 2"})
+	if err == nil || !strings.Contains(err.Error(), "database is locked") || !strings.Contains(err.Error(), "kept") {
+		t.Errorf("Finish with the database locked: %v", err)
+	}
+	var r tools.CallRecord
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if r = get(t, other, id); r.State == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the result was not stored: %+v (%d failures left)", r, failures.Load())
+		}
+	}
+	if r.OK || r.Error != "exit status 2" || r.Output != "make: *** [all] Error 2" || r.Duration != 1500*time.Millisecond {
+		t.Errorf("the stored record: %+v", r)
+	}
+	if n := failures.Load(); n != -1 {
+		t.Errorf("failures left: %d, want -1 (four writes that failed, then one that worked)", n)
+	}
+	st.Close()
+	if !strings.Contains(logs.String(), "stored the result of a call after trying again") {
+		t.Errorf("log:\n%s", logs.String())
+	}
+}
+
+// Close stores the results that wait to be stored. Until then the process
+// that ran the call shows its result.
+func TestCloseStoresKeptResults(t *testing.T) {
+	setRetries(t, time.Hour, time.Hour)
+	var logs bytes.Buffer
+	st, other := keptStores(t, &logs)
+	var down atomic.Bool
+	down.Store(true)
+	hookResults(t, st, func() error {
+		if down.Load() {
+			return errors.New("connection refused")
+		}
+		return nil
+	})
+
+	id := beginCall(t, st, "make")
+	if err := st.Finish(context.Background(), id, tools.CallRecord{Tool: "bash", Duration: time.Second, OK: true, Output: "built"}); err == nil {
+		t.Fatal("Finish with the database down succeeded")
+	}
+	if r := get(t, st, id); r.State != "" || !r.OK || r.Output != "built" || r.Duration != time.Second {
+		t.Errorf("the call in the process that ran it: %+v", r)
+	}
+	if recs, err := st.Query(context.Background(), tools.AuditQuery{Failed: true}); err != nil || len(recs) != 0 {
+		t.Errorf("failed calls: %+v (%v)", recs, err)
+	}
+	if r := get(t, other, id); r.State == "" {
+		t.Errorf("the call in another process: %+v, want no result yet", r)
+	}
+
+	down.Store(false)
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if r := get(t, other, id); r.State != "" || !r.OK || r.Output != "built" || r.Duration != time.Second {
+		t.Errorf("after Close: %+v", r)
+	}
+	if strings.Contains(logs.String(), "could not be stored") {
+		t.Errorf("log:\n%s", logs.String())
+	}
+}
+
+// In the process that ran them, the calls whose results wait to be stored
+// are searched by those results, and the limit counts only the calls a
+// search lets through.
+func TestQueryKeptResults(t *testing.T) {
+	setRetries(t, time.Hour, time.Hour)
+	var logs bytes.Buffer
+	st, _ := keptStores(t, &logs)
+	hookResults(t, st, func() error { return errors.New("connection refused") })
+	ctx := context.Background()
+	if err := st.Record(ctx, tools.CallRecord{Started: time.Now(), Host: "kali", Tool: "bash", Args: `{"command":"false"}`, Error: "exit status 1"}); err != nil {
+		t.Fatal(err)
+	}
+	failed := beginCall(t, st, "make check")
+	st.Finish(ctx, failed, tools.CallRecord{Tool: "bash", Error: "exit status 2", Output: "FAIL: TestKept"})
+	built := make([]int64, 3)
+	for i := range built {
+		built[i] = beginCall(t, st, "make "+strconv.Itoa(i))
+		st.Finish(ctx, built[i], tools.CallRecord{Tool: "bash", OK: true, Output: "Built target " + strconv.Itoa(i)})
+	}
+
+	ids := func(q tools.AuditQuery) []int64 {
+		t.Helper()
+		recs, err := st.Query(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []int64
+		for _, r := range recs {
+			ids = append(ids, r.ID)
+		}
+		return ids
+	}
+	if got := ids(tools.AuditQuery{Failed: true, Limit: 2}); len(got) != 2 || got[0] != failed {
+		t.Errorf("the last 2 failed calls: %v, want %d and the call of false", got, failed)
+	}
+	if got := ids(tools.AuditQuery{Contains: "built TARGET 1"}); !slices.Equal(got, built[1:2]) {
+		t.Errorf("calls with built target 1 in them: %v, want %v", got, built[1:2])
+	}
+	if got := ids(tools.AuditQuery{Contains: "exit status 2", Failed: true}); !slices.Equal(got, []int64{failed}) {
+		t.Errorf("failed calls with exit status 2: %v, want %d", got, failed)
+	}
+	if got := ids(tools.AuditQuery{Contains: "built", Failed: true}); len(got) != 0 {
+		t.Errorf("failed calls with built in them: %v, want none", got)
+	}
+}
+
+// At most maxKept results wait to be stored: past that the oldest is
+// dropped, with a warning.
+func TestKeptResultsBound(t *testing.T) {
+	setRetries(t, time.Hour, time.Hour)
+	defer func(n int) { maxKept = n }(maxKept)
+	maxKept = 2
+	var logs bytes.Buffer
+	st, other := keptStores(t, &logs)
+	var down atomic.Bool
+	down.Store(true)
+	hookResults(t, st, func() error {
+		if down.Load() {
+			return errors.New("connection refused")
+		}
+		return nil
+	})
+
+	var ids []int64
+	for i := range 3 {
+		id := beginCall(t, st, "echo "+strconv.Itoa(i))
+		ids = append(ids, id)
+		for range 2 { // as the tools try twice
+			if err := st.Finish(context.Background(), id, tools.CallRecord{Tool: "bash", OK: true, Output: strconv.Itoa(i)}); err == nil {
+				t.Fatal("Finish with the database down succeeded")
+			}
+		}
+	}
+	st.mu.Lock()
+	kept := len(st.kept)
+	st.mu.Unlock()
+	if kept != 2 {
+		t.Errorf("%d results kept, want 2", kept)
+	}
+	if r := get(t, st, ids[0]); r.State != tools.StateUnfinished {
+		t.Errorf("the dropped result: %+v, want unfinished", r)
+	}
+
+	down.Store(false)
+	st.Close()
+	if r := get(t, other, ids[0]); r.State == "" {
+		t.Errorf("the dropped result was stored: %+v", r)
+	}
+	for i, id := range ids[1:] {
+		if r := get(t, other, id); r.State != "" || !r.OK || r.Output != strconv.Itoa(i+1) {
+			t.Errorf("record %d: %+v", id, r)
+		}
+	}
+	l := logs.String()
+	if strings.Count(l, "dropping the oldest") != 1 || !strings.Contains(l, "record="+strconv.FormatInt(ids[0], 10)) {
+		t.Errorf("log:\n%s", l)
+	}
+}
+
+// Close gives up on a database that does not answer, after closeTimeout,
+// and says which results were not stored.
+func TestCloseDoesNotHang(t *testing.T) {
+	setRetries(t, time.Hour, time.Hour)
+	defer func(d time.Duration) { closeTimeout = d }(closeTimeout)
+	closeTimeout = 200 * time.Millisecond
+	var logs bytes.Buffer
+	st, _ := keptStores(t, &logs)
+	var hang atomic.Bool
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	hookResults(t, st, func() error {
+		if hang.Load() {
+			<-release // as SQLite waits for a lock, whatever the context
+		}
+		return errors.New("database is locked")
+	})
+
+	id := beginCall(t, st, "make")
+	if err := st.Finish(context.Background(), id, tools.CallRecord{Tool: "bash", OK: true}); err == nil {
+		t.Fatal("Finish with the database locked succeeded")
+	}
+	hang.Store(true)
+	start := time.Now()
+	st.Close()
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("Close took %s", took)
+	}
+	l := logs.String()
+	if !strings.Contains(l, "could not be stored") || !strings.Contains(l, "records=["+strconv.FormatInt(id, 10)+"]") {
+		t.Errorf("log:\n%s", l)
+	}
+}
