@@ -153,25 +153,46 @@ func exerciseRetentionDuringCompletionFailure(t *testing.T, worker, front *Store
 		}
 		return nil
 	})
-	if err := worker.Finish(ctx, id, tools.CallRecord{Duration: time.Since(start), OK: true, Output: "original result"}); err == nil {
+	// The retry must persist the original wall time, even when it differs
+	// from the tool runtime or the time of the retry.
+	finished := time.Now().Add(-15 * time.Minute).UTC().Truncate(time.Microsecond)
+	if err := worker.Finish(ctx, id, tools.CallRecord{Finished: finished, Duration: time.Millisecond, OK: true, Output: "original result"}); err == nil {
 		t.Fatal("completion unexpectedly succeeded")
 	}
 	// The owner process is still live while its result awaits a retry.
 	checkActivity(0, 1)
+	if r := get(t, worker, id); !r.Finished.Equal(finished) {
+		t.Fatalf("queued completion time = %v, want %v", r.Finished, finished)
+	}
 	checkPrune()
 	down.Store(false)
 	if err := worker.storeKept(ctx); err != nil {
 		t.Fatal(err)
 	}
 	longStart := time.Now().Add(-48 * time.Hour)
-	if err := worker.Record(ctx, tools.CallRecord{Started: longStart, Duration: time.Since(longStart), Host: "kali", Tool: "bash", OK: true}); err != nil {
+	// A queued call can start long before its handler runs.
+	if err := worker.Record(ctx, tools.CallRecord{Started: longStart, Finished: time.Now(), Duration: time.Millisecond, Host: "kali", Tool: "bash", OK: true}); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := front.Prune(ctx, time.Hour); n != 0 || err != nil {
 		t.Fatalf("pruned a recently completed result: %d, %v", n, err)
 	}
-	if r := get(t, front, id); r.State != "" || r.Output != "original result" {
+	if r := get(t, front, id); r.State != "" || r.Output != "original result" || !r.Finished.Equal(finished) {
 		t.Fatalf("recovered receipt: %+v", r)
+	}
+	if n, err := front.Prune(ctx, 10*time.Minute); n != 1 || err != nil {
+		t.Fatalf("expected only the retried result to have expired, deleted %d: %v", n, err)
+	}
+
+	// A host with an older binary can write such rows after migration.
+	for _, runtime := range []time.Duration{time.Second, 48 * time.Hour} {
+		row := toolCall{StartedAt: longStart.UTC(), DurationMs: runtime.Milliseconds(), Finished: true, Host: "kali", Tool: "bash"}
+		if err := worker.db.Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := front.Prune(ctx, time.Hour); n != 1 || err != nil {
+		t.Fatalf("legacy retention deleted %d: %v", n, err)
 	}
 }
 

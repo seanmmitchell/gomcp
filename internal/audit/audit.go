@@ -75,7 +75,6 @@ type Store struct {
 	// takes its own connection from the pool anyway.
 	read      *gorm.DB
 	driver    string
-	file      string // the SQLite database ("" for PostgreSQL)
 	dialect   goose.Dialect
 	host      string
 	maxOutput int
@@ -84,16 +83,15 @@ type Store struct {
 	log       *slog.Logger
 	bg        context.Context // ends when Close is called, and with it retry
 	stopBg    context.CancelFunc
-	retries   sync.WaitGroup // retry
 
 	mu          sync.Mutex
 	activityDir string
 	running     map[int64]*flock.Flock // the calls Begin recorded that Finish has not completed yet
 	// kept holds, oldest first, the results Finish could not store. retry
 	// stores them in the background, and Close a last time.
-	kept     []keptResult
-	retrying bool // retry runs
-	closed   bool
+	kept      []keptResult
+	retryDone chan struct{} // closed when the current background retry loop exits
+	closed    bool
 }
 
 // keptResult is the result of a call that Finish could not store.
@@ -105,6 +103,7 @@ type keptResult struct {
 
 // result is what Finish stores of a call: its result columns.
 type result struct {
+	finishedAt  time.Time
 	durationMs  int64
 	ok          bool
 	err, output string // limited, as stored
@@ -133,22 +132,23 @@ var processStart = time.Now()
 
 // toolCall is a row of tool_calls (schema: migrations/*/00001_tool_calls.sql).
 type toolCall struct {
-	ID          int64     `gorm:"column:id;primaryKey"`
-	StartedAt   time.Time `gorm:"column:started_at"`
-	Finished    bool      `gorm:"column:finished"` // false from the start of a call until its end (00002)
-	PID         int64     `gorm:"column:pid"`      // the gomcp process that ran it (00002)
-	DurationMs  int64     `gorm:"column:duration_ms"`
-	Host        string    `gorm:"column:host"`
-	Tool        string    `gorm:"column:tool"`
-	Args        string    `gorm:"column:args"`
-	OK          bool      `gorm:"column:ok"`
-	Error       string    `gorm:"column:error"`
-	Output      string    `gorm:"column:output"`
-	OutputBytes int64     `gorm:"column:output_bytes"`
-	Client      string    `gorm:"column:client"`
-	SessionID   string    `gorm:"column:session_id"`
-	RemoteAddr  string    `gorm:"column:remote_addr"`
-	Transport   string    `gorm:"column:transport"`
+	ID          int64      `gorm:"column:id;primaryKey"`
+	StartedAt   time.Time  `gorm:"column:started_at"`
+	FinishedAt  *time.Time `gorm:"column:finished_at"` // nil while running and on pre-v4 records
+	Finished    bool       `gorm:"column:finished"`    // false from the start of a call until its end (00002)
+	PID         int64      `gorm:"column:pid"`         // the gomcp process that ran it (00002)
+	DurationMs  int64      `gorm:"column:duration_ms"`
+	Host        string     `gorm:"column:host"`
+	Tool        string     `gorm:"column:tool"`
+	Args        string     `gorm:"column:args"`
+	OK          bool       `gorm:"column:ok"`
+	Error       string     `gorm:"column:error"`
+	Output      string     `gorm:"column:output"`
+	OutputBytes int64      `gorm:"column:output_bytes"`
+	Client      string     `gorm:"column:client"`
+	SessionID   string     `gorm:"column:session_id"`
+	RemoteAddr  string     `gorm:"column:remote_addr"`
+	Transport   string     `gorm:"column:transport"`
 	// AgentSession is the gomcp session (stateful mode) the call was made
 	// in (00003).
 	AgentSession string `gorm:"column:agent_session"`
@@ -211,11 +211,8 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 	}
 	st := &Store{db: db, read: db, driver: o.Driver, dialect: dialect, host: o.Host,
 		maxOutput: o.MaxOutput, maxArgs: o.MaxArgs, migrated: applied, log: o.Logger, running: make(map[int64]*flock.Flock)}
-	if o.Driver == "sqlite" {
-		st.file = o.DSN
-		if o.DataDir == "" {
-			o.DataDir = filepath.Dir(o.DSN)
-		}
+	if o.Driver == "sqlite" && o.DataDir == "" {
+		o.DataDir = filepath.Dir(o.DSN)
 	}
 	if o.DataDir != "" {
 		st.activityDir = filepath.Join(o.DataDir, "active-calls")
@@ -239,7 +236,8 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 // connect opens the database and migrates it, or with migrate false checks
 // that it needs no migration. It returns the migrations it applied.
 func connect(ctx context.Context, dialector gorm.Dialector, dialect goose.Dialect, driver string, migrate bool) (*gorm.DB, []int64, error) {
-	db, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Discard, SkipDefaultTransaction: true})
+	// Ping below with the caller's deadline, including the first connection.
+	db, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Discard, SkipDefaultTransaction: true, DisableAutomaticPing: true})
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening the %s audit database: %w", driver, err)
 	}
@@ -270,7 +268,7 @@ func connect(ctx context.Context, dialector gorm.Dialector, dialect goose.Dialec
 // openReader opens the connections queries use on a SQLite file that
 // connect has opened (and migrated) already.
 func openReader(ctx context.Context, dsn string) (*gorm.DB, error) {
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Discard, SkipDefaultTransaction: true})
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Discard, SkipDefaultTransaction: true, DisableAutomaticPing: true})
 	if err != nil {
 		return nil, fmt.Errorf("opening the sqlite audit database for queries: %w", err)
 	}
@@ -418,11 +416,27 @@ func (s *Store) Migrated(ctx context.Context) (applied []int64, version int64, e
 	return s.migrated, version, err
 }
 
+// WaitForResults keeps a disconnected worker alive until its accepted results
+// have been stored, or the worker itself is asked to shut down. Call it after
+// the last writer returns, before Close cancels background retries.
+func (s *Store) WaitForResults(ctx context.Context) {
+	s.mu.Lock()
+	done := s.retryDone
+	s.mu.Unlock()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
 // Close stores the results Finish could not store, giving up after
 // closeTimeout, and closes the database.
 func (s *Store) Close() error {
 	s.mu.Lock()
-	again, busy := s.closed, s.retrying || len(s.kept) > 0
+	again, busy := s.closed, s.retryDone != nil || len(s.kept) > 0
 	s.closed = true
 	for id, lock := range s.running {
 		releaseActivity(lock)
@@ -452,7 +466,7 @@ func (s *Store) flush() {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		s.retries.Wait() // for a retry under way
+		s.WaitForResults(context.Background()) // for a retry under way
 		done <- s.storeKept(ctx)
 	}()
 	var err error
@@ -495,9 +509,20 @@ func (s *Store) row(c tools.CallRecord) toolCall {
 	}
 }
 
+// Callers that submit a result directly may omit its timestamp. Take the
+// wall clock before the write, so a store retry keeps the same finish time.
+func completionTime(c tools.CallRecord) time.Time {
+	if c.Finished.IsZero() {
+		return time.Now().UTC()
+	}
+	return c.Finished.UTC()
+}
+
 // Record stores one call that has ended.
 func (s *Store) Record(ctx context.Context, c tools.CallRecord) error {
 	row := s.row(c)
+	finished := completionTime(c)
+	row.FinishedAt = &finished
 	return s.db.WithContext(ctx).Create(&row).Error
 }
 
@@ -568,7 +593,7 @@ func (s *Store) hasActivityLock(r toolCall) bool {
 
 // Finish completes the record Begin made with the call's result. It
 // changes only the result columns: duration_ms, ok, error, output,
-// output_bytes and finished. A result it cannot store (the database is
+// output_bytes, finished and finished_at. A result it cannot store (the database is
 // down or locked) is kept, up to maxKept, and tried again in the
 // background with growing pauses, and a last time by Close. Until then
 // this process shows the retained result and other processes see an unfinished record.
@@ -582,6 +607,7 @@ func (s *Store) Finish(ctx context.Context, id int64, c tools.CallRecord) error 
 		s.mu.Unlock()
 	}()
 	res := result{
+		finishedAt:  completionTime(c),
 		durationMs:  c.Duration.Milliseconds(),
 		ok:          c.OK,
 		err:         text(limitMiddle(c.Error, s.maxArgs)),
@@ -608,6 +634,7 @@ func (s *Store) complete(ctx context.Context, id int64, r result) error {
 		"output":       r.output,
 		"output_bytes": r.outputBytes,
 		"finished":     true,
+		"finished_at":  r.finishedAt,
 	})
 	if res.Error != nil {
 		return res.Error
@@ -637,10 +664,9 @@ func (s *Store) keep(k keptResult) bool {
 		}
 		s.kept = append(s.kept, k)
 	}
-	if !s.retrying {
-		s.retrying = true
-		s.retries.Add(1)
-		go s.retry()
+	if s.retryDone == nil {
+		s.retryDone = make(chan struct{})
+		go s.retry(s.retryDone)
 	}
 	s.mu.Unlock()
 	if dropped != nil {
@@ -685,8 +711,8 @@ func (s *Store) keptIDs(match func(result) bool) []int64 {
 // retry stores the kept results in the background, with a pause before
 // each try that doubles while the database stays down, until none is
 // left or Close is called.
-func (s *Store) retry() {
-	defer s.retries.Done()
+func (s *Store) retry(done chan struct{}) {
+	defer close(done)
 	for delay := retryFirst; ; {
 		select {
 		case <-s.bg.Done():
@@ -696,7 +722,7 @@ func (s *Store) retry() {
 		err := s.storeKept(s.bg)
 		s.mu.Lock()
 		if len(s.kept) == 0 {
-			s.retrying = false
+			s.retryDone = nil
 			s.mu.Unlock()
 			return
 		}
@@ -865,10 +891,14 @@ func (s *Store) Query(ctx context.Context, q tools.AuditQuery) ([]tools.CallReco
 
 			AgentSession: r.AgentSession,
 		}
+		if r.FinishedAt != nil {
+			c.Finished = *r.FinishedAt
+		}
 		if !r.Finished {
 			if res, ok := s.keptFor(r.ID); ok {
 				// The call ended in this process; its result waits to be
 				// stored (see Finish).
+				c.Finished = res.finishedAt
 				c.Duration = time.Duration(res.durationMs) * time.Millisecond
 				c.OK, c.Error, c.Output = res.ok, res.err, res.output
 				if q.Failed && c.OK { // kept since the query was built
@@ -960,14 +990,24 @@ func escapeLike(s string) string {
 // Process visibility and wall clocks cannot authorize deleting that receipt.
 func (s *Store) Prune(ctx context.Context, age time.Duration) (int64, error) {
 	cutoff := time.Now().Add(-age).UTC()
-	tx := s.read.WithContext(ctx).Select("id", "started_at", "duration_ms").
-		Where("finished = ? AND started_at < ?", true, cutoff)
+	// Older writers can still finish calls after migration. Only their NULL
+	// timestamps need the historical start-plus-duration approximation.
+	write := s.db.WithContext(ctx).Where("finished = ?", true)
+	legacy := s.read.WithContext(ctx).Select("id", "started_at", "duration_ms").
+		Where("finished = ? AND finished_at IS NULL AND started_at < ?", true, cutoff)
 	if s.Shared() {
-		tx = tx.Where("host = ?", text(s.host))
+		write = write.Where("host = ?", text(s.host))
+		legacy = legacy.Where("host = ?", text(s.host))
+	}
+	// Use independent sessions for each deletion's predicates.
+	write = write.Session(&gorm.Session{})
+	res := write.Where("finished_at < ?", cutoff).Delete(&toolCall{})
+	count := res.RowsAffected
+	if res.Error != nil {
+		return count, res.Error
 	}
 	var rows []toolCall
-	var count int64
-	err := tx.FindInBatches(&rows, 256, func(_ *gorm.DB, _ int) error {
+	err := legacy.FindInBatches(&rows, 256, func(_ *gorm.DB, _ int) error {
 		var expired []int64
 		for _, r := range rows {
 			if r.StartedAt.Add(time.Duration(r.DurationMs) * time.Millisecond).Before(cutoff) {
@@ -977,7 +1017,7 @@ func (s *Store) Prune(ctx context.Context, age time.Duration) (int64, error) {
 		if len(expired) == 0 {
 			return nil
 		}
-		res := s.db.WithContext(ctx).Where("finished = ? AND id IN ?", true, expired).Delete(&toolCall{})
+		res := write.Where("finished_at IS NULL AND id IN ?", expired).Delete(&toolCall{})
 		count += res.RowsAffected
 		return res.Error
 	}).Error
@@ -988,15 +1028,6 @@ func (s *Store) Prune(ctx context.Context, age time.Duration) (int64, error) {
 // PostgreSQL database may be shared, a SQLite file is this machine's. It
 // implements tools.SharedAudit.
 func (s *Store) Shared() bool { return s.driver == "postgres" }
-
-// Files returns the files of a SQLite database: the database and its
-// -wal, -shm and -journal files. PostgreSQL has none.
-func (s *Store) Files() []string {
-	if s.file == "" {
-		return nil
-	}
-	return []string{s.file, s.file + "-wal", s.file + "-shm", s.file + "-journal"}
-}
 
 // Host is the name of this host's calls.
 func (s *Store) Host() string { return s.host }

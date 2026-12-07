@@ -86,7 +86,7 @@ func TestJobsTmux(t *testing.T) {
 
 	// An interactive prompt: wait for it, answer it, read the screen.
 	got := ok(t, cs, "bash", map[string]any{"command": "read -p 'name? ' n; echo hi $n; sleep 60", "background": true})
-	contains(t, got, "tmux -L "+socket+" attach -t '=gomcp-")
+	contains(t, got, "tmux -L "+shellQuote(socket)+" attach -t '=gomcp-")
 	id := jobID(t, got)
 	contains(t, ok(t, cs, "job_output", map[string]any{"id": id, "offset": 0, "wait_for": `name\? $`, "wait": 10}), "name? ", "wait_for matched")
 	contains(t, ok(t, cs, "job_input", map[string]any{"id": id, "input": "bob", "wait_for": "hi bob"}), "hi bob")
@@ -95,7 +95,7 @@ func TestJobsTmux(t *testing.T) {
 	ok(t, cs, "job_input", map[string]any{"id": id, "keys": []string{"C-c"}, "no_enter": true})
 	contains(t, ok(t, cs, "wait_for", map[string]any{"job": id, "timeout": 10}), "yes")
 	fails(t, cs, "job_input", map[string]any{"id": id, "keys": []string{"rm -rf"}}, "not a key name")
-	contains(t, ok(t, cs, "job_list", nil), "attach -t '=gomcp-<id>'` as ")
+	contains(t, ok(t, cs, "job_list", nil), fmt.Sprintf("tmux -L %s attach -t '=gomcp-%d'", shellQuote(socket), id))
 
 	// tmux takes an argument that ends in ";" for the end of a command: a
 	// command or input that ends in one must reach the job whole.

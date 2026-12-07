@@ -111,7 +111,7 @@ func TestMigrateFromVersion1(t *testing.T) {
 	if _, err := p.UpTo(ctx, 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`INSERT INTO tool_calls (started_at, duration_ms, host, tool, args, ok) VALUES (?, 5, 'kali', 'bash', '{"command":"ls"}', TRUE)`, time.Now().UTC()).Error; err != nil {
+	if err := db.Exec(`INSERT INTO tool_calls (started_at, duration_ms, host, tool, args, ok) VALUES (?, 5, 'kali', 'bash', '{"command":"ls"}', TRUE)`, time.Now().Add(-48*time.Hour).UTC()).Error; err != nil {
 		t.Fatal(err)
 	}
 	sqlDB.Close()
@@ -124,11 +124,11 @@ func TestMigrateFromVersion1(t *testing.T) {
 	}
 
 	st := open(t, Options{Driver: "sqlite", DSN: path, Host: "kali"})
-	if applied, version, err := st.Migrated(ctx); err != nil || len(applied) != 2 || applied[0] != 2 || applied[1] != 3 || version != 3 {
-		t.Errorf("migrating: applied %v, version %d (%v); want [2 3], 3", applied, version, err)
+	if applied, version, err := st.Migrated(ctx); err != nil || len(applied) != 3 || applied[0] != 2 || applied[1] != 3 || applied[2] != 4 || version != 4 {
+		t.Errorf("migrating: applied %v, version %d (%v); want [2 3 4], 4", applied, version, err)
 	}
 	recs, err := st.Query(ctx, tools.AuditQuery{})
-	if err != nil || len(recs) != 1 || recs[0].State != "" || !recs[0].OK || recs[0].Args != `{"command":"ls"}` {
+	if err != nil || len(recs) != 1 || recs[0].State != "" || !recs[0].Finished.IsZero() || !recs[0].OK || recs[0].Args != `{"command":"ls"}` {
 		t.Errorf("a record from version 1: %+v (%v)", recs, err)
 	}
 	st.Close()
@@ -137,6 +137,9 @@ func TestMigrateFromVersion1(t *testing.T) {
 	st = open(t, Options{Driver: "sqlite", DSN: path, NoMigrate: true})
 	if recs, err := st.Query(ctx, tools.AuditQuery{}); err != nil || len(recs) != 1 {
 		t.Errorf("without migrating: %d records (%v)", len(recs), err)
+	}
+	if n, err := st.Prune(ctx, 24*time.Hour); err != nil || n != 1 {
+		t.Fatalf("pruning the pre-migration result deleted %d: %v", n, err)
 	}
 }
 

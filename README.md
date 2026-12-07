@@ -152,7 +152,8 @@ but nothing stops them while no `gomcp serve` is running.
 With the default audit database, ordinary foreground shell commands, file or journal waits and
 other tool calls run in an execution process. The original call owns its timeout, file position,
 session lock and audit ID. If the MCP transport dies, that call can finish while the client is
-disconnected. No per-call flag or named script is needed.
+disconnected. Closing the MCP client's stdio connection also leaves an accepted call running.
+An explicit MCP cancellation still stops the call.
 
 1. Reconnect to the same host, data directory and audit database. Call `guest_health` to see
    open sessions, live calls, the number of processes executing them, and running background jobs.
@@ -265,8 +266,9 @@ every call but `audit_log` whose start cannot be recorded is refused instead; `a
 reads the log, is recorded when it ends and runs even when that fails. A call cancelled while its
 start is being recorded (gomcp is stopping, or the client went away) does not run either, and is
 recorded as not run. A result that cannot be stored when its call ends (the database is down or
-locked) is kept in memory, up to 1000 of them, and tried again in the background and once more when
-gomcp stops (for up to 3 seconds). Until it is stored, the gomcp process that ran the call
+locked) is kept in memory, up to 1000 results per execution process. A disconnected worker stays
+alive to retry those writes. When the worker itself shuts down, it makes a final attempt of up to
+3 seconds. Until it is stored, the gomcp process that ran the call
 shows its result, and other gomcp processes show the call without one (`RUNNING`, or `UNFINISHED`
 where that cannot be told). A result that is never stored (too many wait, or the database is still
 down when gomcp stops) gets an error in the log, and its call stays without a result, as if gomcp
@@ -336,7 +338,9 @@ gomcp serve --audit-db postgres --audit-dsn-file /etc/gomcp/audit-dsn
 
 The schema is created and migrated on start (with [goose](https://github.com/pressly/goose)).
 `--audit-retention 90d` keeps results for 90 days after completion and preserves outstanding calls.
-Unfinished receipts, including interrupted calls, stay available for inspection. Each PostgreSQL host prunes its own completed records. `--audit-db off` turns the log off.
+Unfinished receipts, including interrupted calls, stay available for inspection. Results recorded by
+older binaries use the original estimate of start time plus tool runtime. Each PostgreSQL host prunes
+its own completed records. `--audit-db off` turns the log off.
 Search it from a shell, as the same user and with the same `--audit-*` settings:
 
 ```sh
@@ -380,11 +384,13 @@ CREATE ROLE gomcp_web01 LOGIN PASSWORD '...';
 GRANT CONNECT ON DATABASE gomcp TO gomcp_web01;
 GRANT SELECT ON goose_db_version TO gomcp_web01;      -- check the schema version
 GRANT INSERT, SELECT ON tool_calls TO gomcp_web01;    -- record calls, read them
-GRANT UPDATE (duration_ms, ok, error, output, output_bytes, finished) ON tool_calls TO gomcp_web01;
+GRANT UPDATE (duration_ms, ok, error, output, output_bytes, finished, finished_at) ON tool_calls TO gomcp_web01;
 GRANT USAGE ON SEQUENCE tool_calls_id_seq TO gomcp_web01;
 ```
 
-Run each host with its own DSN and `--audit-migrate=false`, so it never needs to change the schema.
+When upgrading an existing host role to schema version 4, grant `UPDATE (finished_at)` on
+`tool_calls` to that role after migration. Run each host with its own DSN and
+`--audit-migrate=false`, so it never needs to change the schema.
 What these rights allow:
 
 - `INSERT` adds records, also ones that name another host, unless row-level security ties each role
@@ -392,11 +398,19 @@ What these rights allow:
 - `SELECT` is needed to record (gomcp reads back the new record's id, and finds it again to complete
   it); it also lets the role read every host's records, arguments and output.
 - `UPDATE` on the result columns completes a call's record when the call ends. It lets the role change
-  a recorded result (output, error, success), but not what ran: tool, arguments, host and time. Without
-  row-level security that holds for every host's records.
+  the output, error, success and completion time of a recorded result. The tool, arguments, host and
+  start time stay fixed. Without row-level security that holds for every host's records.
 - `DELETE` is needed only for `--audit-retention` on the host, and lets the role delete records (every
-  host's, without row-level security). Leave it out and prune as the owner instead, e.g.
-  `DELETE FROM tool_calls WHERE started_at < now() - interval '90 days';`
+  host's, without row-level security). The database owner can use the following query to prune
+  completed results across hosts.
+
+  ```sql
+  DELETE FROM tool_calls
+  WHERE finished
+    AND COALESCE(finished_at, started_at + duration_ms * interval '1 millisecond')
+          < now() - interval '90 days';
+  ```
+
 - The role owns nothing, so it cannot alter or drop the tables.
 
 Row-level security can also limit each role to its own host's records, by the host name gomcp

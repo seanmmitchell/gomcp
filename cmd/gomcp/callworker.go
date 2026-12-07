@@ -257,6 +257,12 @@ func (c *callClient) run(ctx context.Context, call tools.Invocation) (string, er
 		if c.server.Err() != nil {
 			return "", c.server.Err()
 		}
+		// On stdio the SDK propagates the read/write error (typically EOF)
+		// on disconnect. A notifications/cancelled cause wraps context.Canceled.
+		cause := context.Cause(ctx)
+		if c.cfg.Config.Transport == "stdio" && !errors.Is(cause, context.Canceled) && !errors.Is(cause, context.DeadlineExceeded) {
+			return "", fmt.Errorf("stdio transport disconnected: %w (check audit_log for this call)", cause)
+		}
 		// A cancellation has its own delivery budget because ctx already ended.
 		wait, cancel := context.WithTimeout(c.server, frameTimeout)
 		defer cancel()
@@ -323,21 +329,22 @@ func runCallWorker(ctx context.Context, input io.Reader, output io.Writer) error
 		return err
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
-	store, err := openAudit(ctx, state{dataDir: cfg.Config.DataDir, auditDB: cfg.AuditDB, auditDSN: cfg.AuditDSN}, cfg.AuditOutput, log)
-	if err != nil {
-		return enc.Encode(workerReply{Error: err.Error()})
-	}
-	if store == nil {
+	settings := state{dataDir: cfg.Config.DataDir, auditDB: cfg.AuditDB, auditDSN: cfg.AuditDSN}
+	if settings.auditOff() {
 		return enc.Encode(workerReply{Error: "call recovery needs an audit database"})
 	}
-	defer store.Close()
+	store := newWorkerAudit(settings, cfg.AuditOutput, log)
+	defer store.close()
 	cfg.Config.Audit, cfg.Config.Logger = store, log
 	executor := tools.NewExecutor(cfg.Config)
 	watch, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go tools.WatchJobs(watch, cfg.Config)
-	err = serveCalls(ctx, cfg, executor, dec, enc)
+	err := serveCalls(ctx, cfg, executor, dec, enc)
 	executor.DrainJobs(ctx)
+	if store.db != nil {
+		store.db.WaitForResults(ctx)
+	}
 	return err
 }
 

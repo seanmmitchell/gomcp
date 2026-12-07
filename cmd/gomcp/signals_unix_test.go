@@ -146,11 +146,11 @@ func (c *stdioChild) exit(t *testing.T, wantErr string) {
 	}
 }
 
-func TestStdioClientGoneMidCall(t *testing.T) {
-	// sshd closes stdin, stdout and stderr together when the client goes
-	// away. The log line of the cancelled call must not kill gomcp with
-	// SIGPIPE before the call is recorded.
+func TestStdioCancelThenDisconnect(t *testing.T) {
+	// An explicit cancel still reaches the worker if the client then
+	// disconnects immediately and gomcp loses all three standard streams.
 	c := startStdio(t, "exec sleep 30")
+	c.send(t, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}`)
 	c.in.Close()
 	c.out.Close()
 	c.errPipe.Close()

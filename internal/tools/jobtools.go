@@ -167,27 +167,39 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	// The SESSION column, once a gomcp in stateful mode has started a job.
 	// Every session sees, and may stop, every job.
 	sessions := slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.AgentSession != "" })
+	tmuxJobs := slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.Backend == "tmux" })
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+	header := "ID\tSTATE\tAGE\tLIMIT"
 	if sessions {
-		fmt.Fprintln(tw, "ID\tSTATE\tAGE\tLIMIT\tSESSION\tCWD\tCOMMAND")
-	} else {
-		fmt.Fprintln(tw, "ID\tSTATE\tAGE\tLIMIT\tCWD\tCOMMAND")
+		header += "\tSESSION"
 	}
+	if tmuxJobs {
+		header += "\tATTACH"
+	}
+	fmt.Fprintln(tw, header+"\tCWD\tCOMMAND")
 	for _, j := range jobs {
-		st := r.jobs.recordedState(ctx, j)
-		cwd := j.Cwd
+		st := r.jobs.state(ctx, j)
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st))
 		if sessions {
-			cwd = orDash(j.AgentSession) + "\t" + cwd
+			fmt.Fprintf(tw, "\t%s", orDash(j.AgentSession))
 		}
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st), cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
+		if tmuxJobs {
+			hint := ""
+			if j.TmuxSocket != "" || st.Running {
+				hint = r.jobs.attachHint(j)
+			}
+			fmt.Fprintf(tw, "\t%s", orDash(hint))
+		}
+		fmt.Fprintf(tw, "\t%s\t%s\n", j.Cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
 	}
 	tw.Flush()
-	backend := "tmux: watch a job with `tmux -L " + r.jobs.socket + " attach -t '=gomcp-<id>'` as " + currentUser()
-	if !r.jobs.tmux {
-		backend = "no tmux: jobs are plain processes; install tmux for attachable, interactive jobs"
+	if tmuxJobs {
+		fmt.Fprintf(&b, "[attach as %s]", currentUser())
+	} else if !r.jobs.tmux {
+		b.WriteString("[no tmux: jobs are plain processes; install tmux for attachable, interactive jobs]")
 	}
-	return b.String() + "[" + backend + "]", nil
+	return strings.TrimRight(b.String(), "\n"), nil
 }
 
 // limitText is a job's time limit for job_list: what is left while it

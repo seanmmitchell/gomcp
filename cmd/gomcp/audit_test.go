@@ -51,10 +51,10 @@ func TestAuditMigrateCommand(t *testing.T) {
 	if _, _, errOut := runArgs("audit", "-h"); !strings.Contains(errOut, "false only checks") {
 		t.Errorf("audit -h: %q", errOut)
 	}
-	if code, out, errOut := runArgs("audit", "migrate", "--audit-migrate=true"); code != 0 || !strings.Contains(out, "applied 3 migration(s); the audit schema is at version 3") {
+	if code, out, errOut := runArgs("audit", "migrate", "--audit-migrate=true"); code != 0 || !strings.Contains(out, "applied 4 migration(s); the audit schema is at version 4") {
 		t.Errorf("audit migrate: %d %q %q", code, out, errOut)
 	}
-	if code, out, errOut := runArgs("audit", "migrate", "--audit-migrate"); code != 0 || !strings.Contains(out, "up to date (version 3)") {
+	if code, out, errOut := runArgs("audit", "migrate", "--audit-migrate"); code != 0 || !strings.Contains(out, "up to date (version 4)") {
 		t.Errorf("audit migrate again: %d %q %q", code, out, errOut)
 	}
 	if code, out, errOut := runArgs("audit"); code != 0 || !strings.Contains(out, "no tool calls") {

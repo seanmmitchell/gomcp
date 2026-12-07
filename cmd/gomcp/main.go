@@ -415,39 +415,41 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	if err != nil {
 		return err
 	}
-	store, err := openAudit(ctx, o.state, o.auditOutput, log)
-	if err != nil {
-		return err
+	if o.state.auditDB == "sqlite" && o.auditDSN != "" {
+		// Protect external SQLite state even before a worker can connect.
+		file := o.auditDSN
+		cfg.PrivatePaths = []string{file, file + "-wal", file + "-shm", file + "-journal"}
 	}
-	if store == nil && o.auditRequired {
+	if o.auditOff() && o.auditRequired {
 		return errors.New("--audit-required needs the audit log, which --audit-db turns off")
-	}
-	if store != nil {
-		defer store.Close()
-		cfg.Audit = store
-		if !o.defaultAuditDB() {
-			// A SQLite file given by --audit-dsn is gomcp's private
-			// state like the data directory (tools.Config.PrivatePaths).
-			cfg.PrivatePaths = store.Files()
-		}
-		if !workerService {
-			if err := startRetention(ctx, store, o.auditRetain, log); err != nil {
-				return err
-			}
-		}
 	}
 	if workerService {
 		if os.Getenv("GOMCP_CALL_SOCKET") == "auto" && callSocket(ctx, "auto", log) == "" {
 			return errors.New("custom systemd settings require explicit configuration of both call units")
 		}
-		if store == nil {
+		if o.auditOff() {
 			return errors.New("call-service needs the audit database")
 		}
+		store := newWorkerAudit(o.state, o.auditOutput, log)
+		defer store.close()
+		cfg.Audit = store
 		if _, err := tools.Register(nil, cfg); err != nil {
 			return err
 		}
 		client := newCallClient(ctx, cfg, o.state, "", level)
+		defer client.close()
 		return runCallService(ctx, client.cfg)
+	}
+	store, err := openAudit(ctx, o.state, o.auditOutput, log)
+	if err != nil {
+		return err
+	}
+	if store != nil {
+		defer store.Close()
+		cfg.Audit = store
+		if err := startRetention(ctx, store, o.auditRetain, log); err != nil {
+			return err
+		}
 	}
 	// Drain local handlers and transport waiters before closing their audit
 	// connection. Accepted work has its own process and audit connection.
