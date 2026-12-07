@@ -1,7 +1,9 @@
 package tools
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -62,6 +64,10 @@ type jobMeta struct {
 	// Deadline is when the job is stopped if it is still running; nil for
 	// no limit (and in jobs started by versions without time limits).
 	Deadline *time.Time `json:"deadline,omitempty"`
+	// EndMark is what a tmux job's wrapper prints after the command ends
+	// (see startTmux): once it is in the log, so is all the command's
+	// output. Empty for pipe jobs and in jobs started by older versions.
+	EndMark string `json:"end_mark,omitempty"`
 	// AgentSession is the gomcp session (stateful mode) that started the job.
 	AgentSession string `json:"agent_session,omitempty"`
 
@@ -363,17 +369,30 @@ func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit tim
 // leader, gets HUP, and its death passes HUP on to the job. job_kill sends
 // HUP past the wrapper instead (see signal). The wrapper also keeps the
 // terminal open for a job that redirects all its input and output.
+//
+// Once the command has ended, the wrapper prints the job's EndMark and
+// waits (up to about 5s) for it to reach the log before it records the
+// exit code and ends. When the pane's process exits, tmux closes the
+// terminal as soon as it has nothing left to read, and on Linux output
+// the kernel has not yet handed over does not count: the command's last
+// lines would be lost. The mark is an OSC sequence that tmux ignores (it
+// does not start with a digit) and cleanTerminal removes.
 func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 	j.Backend, j.Session = "tmux", fmt.Sprintf("gomcp-%d", j.ID)
+	j.EndMark = "gomcp-end-" + rand.Text()
 	channel := fmt.Sprintf("gomcp-go-%d", j.ID)
-	script := `tmux wait-for "$1"; exitf="$2"; cd -- "$3" || { echo 1 > "$exitf"; exit 1; }; shift 3; trap : INT TERM QUIT USR1 USR2; "$@"; echo $? > "$exitf"`
+	script := `tmux wait-for "$1"; exitf=$2 logf=$3 endm=$4; ` +
+		`if cd -- "$5"; then shift 5; trap : INT TERM QUIT USR1 USR2; "$@"; rc=$?; else rc=1; fi; ` +
+		`printf '\033]%s\007' "$endm"; n=0; ` +
+		`until tail -c 65536 "$logf" 2>/dev/null | grep -qF -- "$endm" || [ "$n" -ge 100 ]; do sleep 0.05; n=$((n+1)); done; ` +
+		`echo "$rc" > "$exitf"`
 	args := []string{
 		"-f", os.DevNull, "start-server", ";",
 		"set-option", "-g", "remain-on-exit", "on", ";",
 		"set-option", "-g", "history-limit", "100000", ";",
 		"new-session", "-d", "-s", j.Session, "-x", "200", "-y", "50",
 	}
-	cmd := []string{"sh", "-c", script, "sh", channel, m.path(j.ID, ".exit"), j.Cwd}
+	cmd := []string{"sh", "-c", script, "sh", channel, m.path(j.ID, ".exit"), m.path(j.ID, ".log"), j.EndMark, j.Cwd}
 	cmd = append(cmd, j.commandLine(m.shell)...)
 	for _, a := range cmd {
 		args = append(args, tmuxArg(a))
@@ -868,11 +887,13 @@ func writeAtomic(path string, data []byte) error {
 }
 
 // settleLog waits until a finished tmux job's last output is in its log.
-// The wrapper writes the exit file as soon as the command exits, but the
-// output it printed last still travels from the pane through the tmux
-// server to the pipe-pane process that appends it to the log. Once both
-// files have been quiet for a moment, it has arrived. A job that ended a
-// while ago costs nothing.
+// That output travels from the pane through the tmux server to the
+// pipe-pane process that appends it to the log. Once the job's EndMark is
+// in the log, it has arrived. Without the mark there (the wrapper was
+// killed or gave up waiting for it, or the job is from an older version,
+// whose wrapper wrote the exit file as soon as the command exited), the
+// log is taken as complete once both files have been quiet for a moment.
+// A job that ended a while ago costs nothing.
 func (m *jobManager) settleLog(ctx context.Context, j jobMeta) {
 	const quiet = 300 * time.Millisecond
 	deadline := time.Now().Add(3 * time.Second)
@@ -885,6 +906,11 @@ func (m *jobManager) settleLog(ctx context.Context, j jobMeta) {
 		}
 		if settled {
 			return
+		}
+		if j.EndMark != "" {
+			if tail, _, _, err := readFrom(m.path(j.ID, ".log"), 0, 64<<10); err == nil && bytes.Contains(tail, []byte(j.EndMark)) {
+				return
+			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
