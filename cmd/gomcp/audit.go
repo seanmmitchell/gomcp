@@ -170,6 +170,9 @@ func cmdAudit(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 		fmt.Fprintf(stderr, "gomcp audit: unexpected argument %q (the migrate command comes first: gomcp audit migrate [flags])\n", fs.Arg(0))
 		return errUsage
 	}
+	if err := s.checkEnv(fs); err != nil {
+		return err
+	}
 	if err := pickSecret(fs, "audit-dsn", &s.auditDSN, &s.auditDSNFile, ""); err != nil {
 		return err
 	}
@@ -223,6 +226,8 @@ func cmdAuditMigrate(ctx context.Context, args []string, stdout, stderr io.Write
 	fs := flag.NewFlagSet("gomcp audit migrate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	addStateFlags(fs, &s)
+	// This command refuses false (below), so its help says so.
+	fs.Lookup("audit-migrate").Usage = "must stay true: audit migrate always migrates; run gomcp audit --audit-migrate=false to only check the schema (GOMCP_AUDIT_MIGRATE)"
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return err
@@ -233,13 +238,24 @@ func cmdAuditMigrate(ctx context.Context, args []string, stdout, stderr io.Write
 		fmt.Fprintf(stderr, "gomcp audit migrate: unexpected argument %q\n", fs.Arg(0))
 		return errUsage
 	}
+	if err := s.checkEnv(fs); err != nil {
+		return err
+	}
 	if err := pickSecret(fs, "audit-dsn", &s.auditDSN, &s.auditDSNFile, ""); err != nil {
 		return err
 	}
 	if s.auditOff() {
 		return errors.New("the audit log is off (--audit-db)")
 	}
-	s.auditMigrate = true
+	if !s.auditMigrate {
+		what := "GOMCP_AUDIT_MIGRATE=" + strings.TrimSpace(os.Getenv("GOMCP_AUDIT_MIGRATE"))
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "audit-migrate" {
+				what = "--audit-migrate=false"
+			}
+		})
+		return fmt.Errorf("gomcp audit migrate always migrates, and %s says not to: leave it out to migrate, or run gomcp audit --audit-migrate=false to only check the schema", what)
+	}
 	st, err := openAudit(ctx, s, -1, nil)
 	if err != nil {
 		return err
@@ -255,16 +271,4 @@ func cmdAuditMigrate(ctx context.Context, args []string, stdout, stderr io.Write
 	}
 	fmt.Fprintf(stdout, "applied %d migration(s); the audit schema is at version %d\n", len(applied), version)
 	return nil
-}
-
-// envBoolOr is envBool with a default for a variable that is unset, empty
-// or neither true nor false (1, t, true, yes, on; 0, f, false, no, off).
-func envBoolOr(key string, def bool) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
-	case "1", "t", "true", "yes", "on":
-		return true
-	case "0", "f", "false", "no", "off":
-		return false
-	}
-	return def
 }

@@ -243,16 +243,55 @@ func TestBash(t *testing.T) {
 	}
 }
 
+// stubBashAsRoot makes the bash tool registered next behave as if gomcp
+// ran as root or not.
+func stubBashAsRoot(t *testing.T, root bool) {
+	old := bashAsRoot
+	bashAsRoot = func() bool { return root }
+	t.Cleanup(func() { bashAsRoot = old })
+}
+
 func TestBashTimeoutKillsGroup(t *testing.T) {
 	if runtime.GOOS == "windows" || !have("bash") {
 		t.Skip("needs bash and process groups")
 	}
-	cs := connect(t, Config{})
-	start := time.Now()
-	got := ok(t, cs, "bash", map[string]any{"command": "sleep 30 & sleep 30; echo never", "timeout": 1})
-	contains(t, got, "[killed after 1s timeout]")
-	if el := time.Since(start); el > 10*time.Second {
-		t.Fatalf("timeout took %s", el)
+	for _, root := range []bool{false, true} {
+		t.Run(fmt.Sprintf("root=%v", root), func(t *testing.T) {
+			stubBashAsRoot(t, root)
+			cs := connect(t, Config{})
+			start := time.Now()
+			got := ok(t, cs, "bash", map[string]any{"command": "sleep 30 & sleep 30; echo never", "timeout": 1})
+			contains(t, got, "[stopped after 1s timeout")
+			// Stopped, not killed: unless gomcp is root, a root process
+			// that sudo started may outlive the stop.
+			if note := strings.Contains(got, "root processes started with sudo may still be running"); note == root {
+				t.Errorf("the reply notes root processes: %v:\n%s", note, got)
+			}
+			if el := time.Since(start); el > 10*time.Second {
+				t.Fatalf("timeout took %s", el)
+			}
+		})
+	}
+}
+
+// The bash description says root processes may outlive a timeout only when
+// gomcp is not root: as root, its signals reach them too.
+func TestBashRootCaveat(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no signals on Windows")
+	}
+	for _, root := range []bool{false, true} {
+		t.Run(fmt.Sprintf("root=%v", root), func(t *testing.T) {
+			stubBashAsRoot(t, root)
+			desc := toolDescription(t, connect(t, Config{}), "bash")
+			contains(t, desc, "gets SIGTERM, then SIGKILL 2s later")
+			if caveat := strings.Contains(desc, "Root processes get neither"); caveat == root {
+				t.Errorf("the description has the root caveat: %v:\n%s", caveat, desc)
+			}
+			if advice := strings.Contains(desc, "sudo timeout -k"); advice && root {
+				t.Errorf("as root, the description advises sudo timeout:\n%s", desc)
+			}
+		})
 	}
 }
 

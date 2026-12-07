@@ -3,6 +3,7 @@
 package tools
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -505,5 +506,235 @@ func TestWriteFileKeepsACLAndMode(t *testing.T) {
 	ok(t, cs, "write_file", map[string]any{"path": path, "content": "newer\n", "mode": "0600"})
 	if st, _ := os.Stat(path); st.Mode() != 0o600 {
 		t.Errorf("mode %v, want 0600", st.Mode())
+	}
+}
+
+// holdLease takes a read lease on path (as NFSv4 delegations and Samba's
+// oplocks are) and lets go of it 20 ms after a break begins, or after
+// never, until the test ends. It reports whether a break began.
+func holdLease(t *testing.T, path string, never bool) (broken func() bool) {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd := f.Fd()
+	if _, _, e := syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_SETLEASE, syscall.F_RDLCK); e != 0 {
+		f.Close()
+		t.Skipf("no lease: %v", e)
+	}
+	stop, done := make(chan struct{}), make(chan bool, 1)
+	go func() {
+		defer f.Close()
+		seen := false
+		for {
+			select {
+			case <-stop:
+				done <- seen
+				return
+			case <-time.After(time.Millisecond):
+			}
+			if l, _, _ := syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_GETLEASE, 0); l != syscall.F_RDLCK && !seen {
+				seen = true // a break began: F_GETLEASE gives what it breaks to
+				if !never {
+					time.Sleep(20 * time.Millisecond)
+					syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_SETLEASE, syscall.F_UNLCK)
+				}
+			}
+		}
+	}()
+	var once bool
+	stopped := func() bool {
+		if !once {
+			once = true
+			close(stop)
+		}
+		return <-done
+	}
+	t.Cleanup(func() {
+		if !once {
+			stopped()
+		}
+	})
+	return stopped
+}
+
+// An open for writing breaks a lease on the file and, with O_NONBLOCK,
+// fails until the holder lets go: write_file and edit_file wait for that,
+// as an open without O_NONBLOCK does, while their call lasts.
+func TestWriteLeasedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "leased")
+	cs := connect(t, Config{})
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+		want string
+	}{
+		{"write_file", map[string]any{"content": "new\n"}, "new\n"},
+		{"write_file", map[string]any{"content": "more\n", "append": true}, "old\nmore\n"},
+		{"edit_file", map[string]any{"old_text": "old", "new_text": "new"}, "new\n"},
+	} {
+		os.WriteFile(path, []byte("old\n"), 0o644)
+		broken := holdLease(t, path, false)
+		c.args["path"] = path
+		ok(t, cs, c.tool, c.args)
+		if !broken() {
+			t.Errorf("%s %v: the lease was not broken", c.tool, c.args)
+		}
+		if got := readString(t, path); got != c.want {
+			t.Errorf("%s %v: file = %q", c.tool, c.args, got)
+		}
+	}
+	// A holder that does not let go: the error says why, once the call ends.
+	os.WriteFile(path, []byte("old\n"), 0o644)
+	holdLease(t, path, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	was, _ := os.Lstat(path)
+	if _, err := rewriteFile(ctx, path, path, was, []byte("new\n"), writeOpts{perm: 0o644}); err == nil || !strings.Contains(err.Error(), "a lease or delegation holder") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// A symlink with .. in its target, in a directory reached through a magic
+// link such as /proc/<pid>/root or cwd (a container's files), is written
+// where the kernel leads, which is not where the magic link's text does.
+// Here that text names a directory this user cannot search, so only the
+// kernel gets there.
+func TestWriteThroughMagicLinkDotDot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root searches any directory")
+	}
+	locked := filepath.Join(t.TempDir(), "locked")
+	dir := filepath.Join(locked, "dir")
+	os.MkdirAll(filepath.Join(dir, "sub"), 0o755)
+	os.WriteFile(filepath.Join(dir, "x"), []byte("old\n"), 0o644)
+	os.Symlink("../x", filepath.Join(dir, "sub", "link"))
+	os.Symlink("../new", filepath.Join(dir, "sub", "dangling"))
+	d, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	t.Chdir(dir)
+	cs := connect(t, Config{})
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	for _, via := range []string{"/proc/self/fd/" + strconv.Itoa(int(d.Fd())), "/proc/self/cwd"} {
+		ok(t, cs, "write_file", map[string]any{"path": via + "/sub/link", "content": via + "\n"})
+		ok(t, cs, "edit_file", map[string]any{"path": via + "/sub/link", "old_text": "\n", "new_text": " edited\n"})
+		ok(t, cs, "write_file", map[string]any{"path": via + "/sub/dangling", "content": via + "\n"})
+		os.Chmod(locked, 0o755)
+		if got := readString(t, filepath.Join(dir, "x")); got != via+" edited\n" {
+			t.Errorf("%s: x = %q", via, got)
+		}
+		if got := readString(t, filepath.Join(dir, "new")); got != via+"\n" {
+			t.Errorf("%s: new = %q", via, got)
+		}
+		os.Remove(filepath.Join(dir, "new"))
+		os.Chmod(locked, 0)
+	}
+}
+
+// A holder that does not let go is waited for at most a little over the
+// time after which the kernel ends its lease (leaseWait), not for as long
+// as the call lasts, which write_file and edit_file do not limit.
+func TestWriteLeaseWaitEnds(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "leased")
+	os.WriteFile(path, []byte("old\n"), 0o644)
+	holdLease(t, path, true)
+	was := leaseWait
+	t.Cleanup(func() { leaseWait = was })
+	leaseWait = func() time.Duration { return 200 * time.Millisecond }
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	st, _ := os.Lstat(path)
+	_, err := rewriteFile(ctx, path, path, st, []byte("new\n"), writeOpts{perm: 0o644})
+	if err == nil || !strings.Contains(err.Error(), "a lease or delegation holder") || ctx.Err() != nil {
+		t.Errorf("err = %v, with the call's context %v", err, ctx.Err())
+	}
+}
+
+// Through /proc/<pid>/cwd of a process in another mount namespace (a
+// container), a symlink with .. in its target is written where that
+// process sees it. The host has the same directories at that path, with
+// another file in them, which the magic link's text names.
+func TestWriteThroughMagicLinkOtherNamespace(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to make a mount namespace")
+	}
+	unshare, err := exec.LookPath("unshare")
+	if err != nil {
+		t.Skip("no unshare")
+	}
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "etc"), 0o755)
+	os.MkdirAll(filepath.Join(dir, "usr"), 0o755)
+	os.WriteFile(filepath.Join(dir, "usr", "x"), []byte("host\n"), 0o644)
+	const script = `mount -t tmpfs none "$1" && cd "$1" && mkdir etc usr && echo ns > usr/x &&
+ln -s ../usr/x etc/link && ln -s ../usr/new etc/dangling && echo ready && exec sleep 600`
+	cmd := exec.Command(unshare, "-m", "--propagation", "private", "sh", "-c", script, "sh", dir)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Skip(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	if line, _ := bufio.NewReader(out).ReadString('\n'); line != "ready\n" {
+		t.Skipf("no mount namespace: %s", stderr.String())
+	}
+	cwd := "/proc/" + strconv.Itoa(cmd.Process.Pid) + "/cwd"
+	cs := connect(t, Config{})
+	ok(t, cs, "write_file", map[string]any{"path": cwd + "/etc/link", "content": "new\n"})
+	ok(t, cs, "edit_file", map[string]any{"path": cwd + "/etc/link", "old_text": "new", "new_text": "edited"})
+	ok(t, cs, "write_file", map[string]any{"path": cwd + "/etc/dangling", "content": "made\n"})
+	if got := readString(t, cwd+"/usr/x"); got != "edited\n" {
+		t.Errorf("x = %q", got)
+	}
+	if got := readString(t, cwd+"/usr/new"); got != "made\n" {
+		t.Errorf("new = %q", got)
+	}
+	if got := readString(t, filepath.Join(dir, "usr", "x")); got != "host\n" {
+		t.Errorf("the host's x = %q", got)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "usr", "new")); err == nil {
+		t.Error("the host got a new file")
+	}
+}
+
+// The opens of one call (leaseCall) share one leaseWait: once it is over,
+// a later open a lease holder refuses fails at once instead of waiting as
+// long again. Only lower bounds hold on a loaded machine, so the first
+// open waits all of leaseWait, and the second not even half of it.
+func TestWriteLeaseWaitIsPerCall(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "leased")
+	os.WriteFile(path, []byte("old\n"), 0o644)
+	holdLease(t, path, true)
+	was := leaseWait
+	t.Cleanup(func() { leaseWait = was })
+	const wait = time.Second
+	leaseWait = func() time.Duration { return wait }
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ctx = leaseCall(ctx)
+	for i := range 2 {
+		start := time.Now()
+		_, err := openFile(ctx, path, os.O_WRONLY|openNonblock, 0)
+		took := time.Since(start)
+		if err == nil || !strings.Contains(err.Error(), "a lease or delegation holder") {
+			t.Fatalf("open %d: err = %v", i, err)
+		}
+		if i == 0 && took < wait {
+			t.Errorf("the first open waited %v, want %v", took, wait)
+		}
+		if i == 1 && took >= wait/2 {
+			t.Errorf("the second open waited %v: the call's wait was over", took)
+		}
 	}
 }

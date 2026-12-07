@@ -100,14 +100,16 @@ func (m *jobManager) ownerMark(id int) string {
 
 // noHash rewrites a shell command passed to tmux where tmux expands it as a
 // format (pipe-pane): "#" starts a format there, so a path with
-// "C#Projects" would become "C0rojects". Every "#" in cmd must be inside
-// single quotes (shellQuote); each is produced by printf instead, which
-// works on every tmux version, unlike doubling it.
+// "C#Projects" would become "C0rojects", and strftime then rewrites "%"
+// sequences ("100%data" loses "%d"). Every "#" and "%" in cmd must be
+// inside single quotes (shellQuote); each is produced by printf instead,
+// which works on every tmux version, unlike doubling it.
 func noHash(cmd string) string {
-	if !strings.Contains(cmd, "#") {
+	if !strings.ContainsAny(cmd, "#%") {
 		return cmd
 	}
-	return `h=$(printf '\043'); ` + strings.ReplaceAll(cmd, "#", `'"$h"'`)
+	return `h=$(printf '\043'); p=$(printf '\045'); ` +
+		strings.NewReplacer("#", `'"$h"'`, "%", `'"$p"'`).Replace(cmd)
 }
 
 // tmuxArg protects an argument from tmux's command parser, which takes a
@@ -338,13 +340,22 @@ func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.
 // tmux channel, so pipe-pane is recording before the command prints
 // anything; the wrapper then changes to the job's directory (in the shell,
 // not with new-session -c, which tmux expands as a format: "#" in a path
-// would change it), runs the command and records its exit code.
+// would change it), runs the command and records its exit code. The log
+// and the exit file are written under umask 077, so they are 0600 whatever
+// the tmux server's umask; the command itself keeps that umask.
 //
 // The wrapper leads the job's process group, so job_kill's signals and C-c
 // reach it too. It handles them with ":" (not "", which the command would
-// inherit as ignored) and so outlives the command. Were it to die, tmux
-// would close the pane and hang up a job that shuts down gracefully or goes
-// on (a reload), and the exit code would be lost. HUP is left alone: when
+// inherit as ignored) and so outlives them. Were it to die, tmux would
+// close the pane and hang up a job that shuts down gracefully or goes on (a
+// reload), and the exit code would be lost. That keeps a job going only if
+// the signal is handled by the job's shell itself (a trap in the command)
+// or by a program that shell execs in its place. bash execs a lone simple
+// command that has no redirections ("server", not "server 2>&1" or
+// "server > log"), and from 5.1 on also the last of a list if it has none;
+// other shells, such as dash, may fork even a lone one. Otherwise the
+// shell dies of TERM, HUP, QUIT, USR1 or USR2: the wrapper then exits, and
+// as session leader its exit hangs up the program. HUP is left alone: when
 // the terminal hangs up (tmux kill-session) only the wrapper, as session
 // leader, gets HUP, and its death passes HUP on to the job. job_kill sends
 // HUP past the wrapper instead (see signal). The wrapper also keeps the
@@ -365,7 +376,7 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 		`if cd -- "$5"; then shift 5; trap : INT TERM QUIT USR1 USR2; "$@"; rc=$?; else rc=1; fi; ` +
 		`printf '\033]%s\007' "$endm"; n=0; ` +
 		`until tail -c 65536 "$logf" 2>/dev/null | grep -qF -- "$endm" || [ "$n" -ge 100 ]; do sleep 0.05; n=$((n+1)); done; ` +
-		`echo "$rc" > "$exitf"`
+		`umask 077; echo "$rc" > "$exitf"`
 	args := []string{
 		"-f", os.DevNull, "start-server", ";",
 		"set-option", "-g", "remain-on-exit", "on", ";",
@@ -422,7 +433,7 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 		}
 		return fmt.Errorf("finding the job's pane: %w", err)
 	}
-	logCmd := noHash("cat >> " + shellQuote(m.path(j.ID, ".log")))
+	logCmd := noHash("umask 077; cat >> " + shellQuote(m.path(j.ID, ".log")))
 	if _, err := m.tmuxCmd(ctx, "pipe-pane", "-o", "-t", j.Pane, logCmd); err != nil {
 		abandon()
 		return fmt.Errorf("recording output: %w", err)
@@ -568,6 +579,9 @@ func (m *jobManager) liveState(ctx context.Context, j jobMeta) jobState {
 				return jobState{Text: "gone (its tmux session no longer exists)"}
 			}
 			return jobState{Unknown: true, Text: fmt.Sprintf("unknown (asking tmux failed: %v)", err)}
+		case !p.owned && ctx.Err() != nil:
+			// tmux may have been stopped before it answered.
+			return jobState{Unknown: true, Text: fmt.Sprintf("unknown (asking tmux failed: %v)", ctx.Err())}
 		case !p.owned:
 			return jobState{Text: "gone (its tmux session no longer exists)"}
 		case p.dead:
@@ -631,28 +645,35 @@ func (m *jobManager) pane(ctx context.Context, j jobMeta) (paneInfo, error) {
 		if p.pid != j.PID {
 			return paneInfo{}, nil
 		}
-	} else if mark, ok := m.sessionMark(ctx, j); ok && mark != m.ownerMark(j.ID) {
+	} else {
 		// Recorded before pane ids were kept: matched by name, unless the
-		// session is marked as another job's.
-		return paneInfo{}, nil
+		// session is marked as another job's. A mark tmux gave no answer
+		// for (a timeout or a cancelled request) may be another job's.
+		mark, err := m.sessionMark(ctx, j)
+		switch {
+		case err != nil && (ctx.Err() != nil || errors.Is(err, errTimedOut)):
+			return paneInfo{}, err
+		case err == nil && mark != m.ownerMark(j.ID):
+			return paneInfo{}, nil
+		}
 	}
 	p.owned = true
 	return p, nil
 }
 
-// sessionMark returns the tmuxOwner mark of the job's session; ok is false
-// when it cannot be read (no such session, or a session that is unmarked:
-// one started by an older gomcp).
-func (m *jobManager) sessionMark(ctx context.Context, j jobMeta) (mark string, ok bool) {
+// sessionMark returns the tmuxOwner mark of the job's session. It fails
+// when tmux gives no answer, when there is no such session, and when the
+// session is unmarked (one started by an older gomcp).
+func (m *jobManager) sessionMark(ctx context.Context, j jobMeta) (string, error) {
 	out, err := m.tmuxCmd(ctx, "show-options", "-v", "-t", tmuxPane(j.Session), tmuxOwner)
-	return strings.TrimRight(out, "\r\n"), err == nil
+	return strings.TrimRight(out, "\r\n"), err
 }
 
 // ownSession reports whether the job's session exists and is marked as
 // this job's.
 func (m *jobManager) ownSession(ctx context.Context, j jobMeta) bool {
-	mark, ok := m.sessionMark(ctx, j)
-	return ok && mark == m.ownerMark(j.ID)
+	mark, err := m.sessionMark(ctx, j)
+	return err == nil && mark == m.ownerMark(j.ID)
 }
 
 // ownPane checks that the job's pane still exists and is the job's.
@@ -905,6 +926,11 @@ func readFrom(path string, offset, limit int64) ([]byte, int64, int64, error) {
 		return nil, 0, 0, err
 	}
 	defer f.Close()
+	return readOpen(f, offset, limit)
+}
+
+// readOpen is readFrom on the open file f.
+func readOpen(f *os.File, offset, limit int64) ([]byte, int64, int64, error) {
 	st, err := f.Stat()
 	if err != nil {
 		return nil, 0, 0, err
@@ -1069,7 +1095,8 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 // job_kill: the job may handle HUP (a reload) and go on, but the wrapper
 // would die, and the job would be taken for ended and lose its terminal.
 // HUP goes to the rest of the group instead; sent is false if the group
-// held nothing else.
+// held nothing else. As startTmux says, this keeps a job going only when
+// its shell handles HUP or execs the program that does.
 func (m *jobManager) signal(ctx context.Context, j jobMeta, pid int, sig string) (sent bool, err error) {
 	if j.Backend != "tmux" || sig != "HUP" {
 		return true, signalGroup(pid, sig)

@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -153,7 +157,7 @@ func TestSaveFileRefusesChangedFile(t *testing.T) {
 	ctx := context.Background()
 
 	// Rewritten since it was read.
-	data, st, err := readRegular(path, 0, maxEditSize)
+	data, st, err := readRegular(ctx, path, 0, maxEditSize, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +167,7 @@ func TestSaveFileRefusesChangedFile(t *testing.T) {
 	}
 	// Changed in place to the same size, and its time set back: only its
 	// content tells.
-	data, st, _ = readRegular(path, 0, maxEditSize)
+	data, st, _ = readRegular(ctx, path, 0, maxEditSize, nil)
 	f, _ := os.OpenFile(path, os.O_WRONLY, 0)
 	f.WriteAt([]byte("ONE"), 0)
 	f.Close()
@@ -175,7 +179,7 @@ func TestSaveFileRefusesChangedFile(t *testing.T) {
 		t.Errorf("file = %q", got)
 	}
 	// Replaced by another file of the same size and time.
-	data, st, _ = readRegular(path, 0, maxEditSize)
+	data, st, _ = readRegular(ctx, path, 0, maxEditSize, nil)
 	other := path + ".other"
 	os.WriteFile(other, []byte("one, CHANGED\n"), 0o644)
 	os.Chtimes(other, st.ModTime(), st.ModTime())
@@ -189,7 +193,7 @@ func TestSaveFileRefusesChangedFile(t *testing.T) {
 		t.Errorf("file = %q", got)
 	}
 	// Removed.
-	data, st, _ = readRegular(path, 0, maxEditSize)
+	data, st, _ = readRegular(ctx, path, 0, maxEditSize, nil)
 	os.Remove(path)
 	if _, err := saveFile(ctx, path, path, []byte("two\n"), writeOpts{expect: st, orig: data}); err == nil {
 		t.Error("a removed file was written again")
@@ -503,7 +507,7 @@ func TestSearchTextStopsWhenOutputIsFull(t *testing.T) {
 	path := filepath.Join(dir, "big.log")
 	os.WriteFile(path, []byte(strings.Repeat("match this line\n", 5000)), 0o644)
 	cs := connect(t, Config{MaxOutput: 2000})
-	out := ok(t, cs, "search_text", map[string]any{"path": path, "pattern": "match", "max_results": 1_000_000_000_000})
+	out := ok(t, cs, "search_text", map[string]any{"path": path, "pattern": "match", "max_results": 2_000_000_000})
 	contains(t, out, "when the output was full")
 	if len(out) > 2000 || strings.Contains(out, "elided") {
 		t.Errorf("%d bytes, clipped: %q", len(out), out)
@@ -529,7 +533,7 @@ func TestFindFilesStopsWhenOutputIsFull(t *testing.T) {
 		os.WriteFile(filepath.Join(dir, fmt.Sprintf("file-with-a-longish-name-%03d.txt", i)), nil, 0o644)
 	}
 	cs := connect(t, Config{MaxOutput: 2000})
-	out := ok(t, cs, "find_files", map[string]any{"path": dir, "limit": 1_000_000_000_000})
+	out := ok(t, cs, "find_files", map[string]any{"path": dir, "limit": 2_000_000_000})
 	contains(t, out, "when the output was full")
 	if len(out) > 2000 || strings.Contains(out, "elided") {
 		t.Errorf("%d bytes, clipped: %q", len(out), out)
@@ -559,5 +563,307 @@ func TestSearchTextRefusesLargeFile(t *testing.T) {
 	f.Truncate(maxSearchFileSize + 1) // sparse where the file system allows
 	f.Close()
 	cs := connect(t, Config{})
-	fails(t, cs, "search_text", map[string]any{"path": path, "pattern": "x"}, "search_text reads files up to 32M")
+	fails(t, cs, "search_text", map[string]any{"path": path, "pattern": "x"}, "search_text reads files up to 32M: use bash with grep")
+	// A server without bash points to read_file instead.
+	cs = connect(t, Config{ReadOnly: true})
+	fails(t, cs, "search_text", map[string]any{"path": path, "pattern": "x"}, "search_text reads files up to 32M: read it with read_file")
+	desc := toolDescription(t, cs, "search_text")
+	contains(t, desc, "refused (read it with read_file")
+	lacks(t, desc, "bash")
+}
+
+// Each file has its own lock: a write that holds one (stuck in the kernel,
+// say) does not hold up writes to other files, not even one that shared a
+// lock with it when there were 64, picked by a hash of the path.
+func TestWriteLockIsPerFile(t *testing.T) {
+	dir := t.TempDir()
+	bucket := func(p string) uint32 {
+		h := fnv.New32a()
+		h.Write([]byte(strings.ToLower(p)))
+		return h.Sum32() % 64
+	}
+	seen := map[uint32]string{}
+	var a, b string
+	for i := 0; b == ""; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("f%d", i))
+		if q, ok := seen[bucket(p)]; ok {
+			a, b = q, p
+		}
+		seen[bucket(p)] = p
+	}
+	unlock, err := lockPath(context.Background(), a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newRegistry(nil, Config{DataDir: t.TempDir()})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := r.writeFile(ctx, writeIn{Path: b, Content: "b\n"}); err != nil {
+		t.Errorf("write_file %s waits for the lock of %s: %v", b, a, err)
+	}
+	short, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelShort()
+	if _, err := lockPath(short, a); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("the lock of %s was taken twice: %v", a, err)
+	}
+	// Names that differ in case only can be one file (a case-insensitive
+	// mount), on any system: they share a lock.
+	short, cancelShort = context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelShort()
+	if _, err := lockPath(short, strings.ToUpper(a)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("the lock of %s was taken by another case of its name: %v", a, err)
+	}
+	unlock()
+	pathLocks.Lock()
+	defer pathLocks.Unlock()
+	for _, p := range []string{a, b, strings.ToLower(a), strings.ToLower(b)} {
+		if pathLocks.m[p] != nil {
+			t.Errorf("the lock of %s is left with no call holding it", p)
+		}
+	}
+}
+
+// refusingWriter refuses every write, as a FUSE file system does that takes
+// only a file opened with O_TRUNC and written from the start, and every
+// truncate too if cut is set.
+type refusingWriter struct {
+	fileWriter
+	err error
+	cut bool
+}
+
+func (w refusingWriter) WriteAt([]byte, int64) (int, error) { return 0, w.err }
+
+func (w refusingWriter) Truncate(size int64) error {
+	if w.cut {
+		return w.err
+	}
+	return w.fileWriter.Truncate(size)
+}
+
+// A file on FUSE that refuses to be written in place before any old byte
+// changes is opened with O_TRUNC and written at once, keeping its mode;
+// elsewhere such a failure stays one. A write that wrote nothing has
+// nothing to cut off, so a file system that refuses truncates too (cut)
+// does not matter.
+func TestWriteFuseTruncates(t *testing.T) {
+	wasFuse, wasWriter := onFuse, writerOf
+	t.Cleanup(func() { onFuse, writerOf = wasFuse, wasWriter })
+	const old = "one\ntwo\nthree\n"
+	cs := connect(t, Config{})
+	for _, fuse := range []bool{false, true} {
+		onFuse = func(string, *os.File) bool { return fuse }
+		for _, w := range []refusingWriter{{err: syscall.EBADF}, {err: syscall.ESPIPE}, {err: syscall.EPERM}, {err: syscall.EBADF, cut: true}} {
+			writerOf = func(f *os.File) fileWriter { w.fileWriter = seekWriter{f}; return w }
+			for _, c := range []struct {
+				tool string
+				args map[string]any
+				want string
+			}{
+				{"write_file", map[string]any{"content": "a longer content than the old one\n"}, "a longer content than the old one\n"},
+				{"write_file", map[string]any{"content": "x\n"}, "x\n"},
+				{"write_file", map[string]any{"content": "x\n", "mode": "0600"}, "x\n"},
+				{"edit_file", map[string]any{"old_text": "two", "new_text": "2"}, "one\n2\nthree\n"},
+			} {
+				name := fmt.Sprintf("fuse=%v %v cut=%v %s %v", fuse, w.err, w.cut, c.tool, c.args)
+				path := filepath.Join(t.TempDir(), "f")
+				os.WriteFile(path, []byte(old), 0o640)
+				os.Chmod(path, 0o640)
+				st, _ := os.Stat(path)
+				c.args["path"] = path
+				if !fuse {
+					fails(t, cs, c.tool, c.args, "the file was not changed")
+					if got := readString(t, path); got != old {
+						t.Errorf("%s: file = %q", name, got)
+					}
+					continue
+				}
+				ok(t, cs, c.tool, c.args)
+				if got := readString(t, path); got != c.want {
+					t.Errorf("%s: file = %q", name, got)
+				}
+				sameFile(t, path, st)
+				want := fs.FileMode(0o640)
+				if c.args["mode"] != nil {
+					want = 0o600
+				}
+				if now, _ := os.Stat(path); runtime.GOOS != "windows" && now.Mode().Perm() != want {
+					t.Errorf("%s: mode %v", name, now.Mode())
+				}
+			}
+		}
+	}
+}
+
+// readFailer fails every read with err.
+type readFailer struct{ err error }
+
+func (r readFailer) ReadAt([]byte, int64) (int, error) { return 0, r.err }
+
+// A FUSE file system can refuse the in-place write as the file opens, or as
+// its old content is read, too: the file is then written with O_TRUNC as
+// well. An open that EACCES refuses (no permission, or
+// fs.protected_regular) is not got around that way.
+func TestWriteFuseTruncatesAfterOpenOrRead(t *testing.T) {
+	wasFuse, wasOpen, wasReader := onFuse, openInPlace, readerOf
+	t.Cleanup(func() { onFuse, openInPlace, readerOf = wasFuse, wasOpen, wasReader })
+	onFuse = func(string, *os.File) bool { return true }
+	const old = "one\ntwo\nthree\n"
+	cs := connect(t, Config{})
+	for _, c := range []struct {
+		name  string
+		errno syscall.Errno
+		open  bool // the open fails, else the read
+		ok    bool
+	}{
+		{"open EPERM", syscall.EPERM, true, true},
+		{"open EIO", syscall.EIO, true, true},
+		{"open ENOTSUP", syscall.ENOTSUP, true, true},
+		{"open EACCES", syscall.EACCES, true, false},
+		{"read EINVAL", syscall.EINVAL, false, true},
+		{"read EPERM", syscall.EPERM, false, true},
+		// A FUSE file system that writes in place (sshfs, gocryptfs)
+		// fails a read so: that is no refusal to write in place.
+		{"read EIO", syscall.EIO, false, false},
+	} {
+		openInPlace, readerOf = wasOpen, wasReader
+		if c.open {
+			openInPlace = func(_ context.Context, path string, _ int, _ fs.FileMode) (*os.File, fs.FileInfo, error) {
+				return nil, nil, &fs.PathError{Op: "open", Path: path, Err: c.errno}
+			}
+		} else {
+			readerOf = func(*os.File) io.ReaderAt { return readFailer{c.errno} }
+		}
+		for _, args := range []map[string]any{
+			{"content": "x\n"},
+			{"old_text": "two", "new_text": "2"},
+		} {
+			tool, want := "write_file", "x\n"
+			if args["old_text"] != nil {
+				tool, want = "edit_file", "one\n2\nthree\n"
+			}
+			path := filepath.Join(t.TempDir(), "f")
+			os.WriteFile(path, []byte(old), 0o644)
+			st, _ := os.Stat(path)
+			args["path"] = path
+			if !c.ok {
+				fails(t, cs, tool, args, c.errno.Error())
+				want = old
+			} else {
+				ok(t, cs, tool, args)
+			}
+			if got := readString(t, path); got != want {
+				t.Errorf("%s %s: file = %q", c.name, tool, got)
+			}
+			sameFile(t, path, st)
+		}
+	}
+}
+
+// partialWriter writes the first half of what it is given, then fails with
+// err.
+type partialWriter struct {
+	fileWriter
+	err error
+}
+
+func (w partialWriter) WriteAt(b []byte, off int64) (int, error) {
+	n, err := w.fileWriter.WriteAt(b[:len(b)/2], off)
+	if err == nil {
+		err = w.err
+	}
+	return n, err
+}
+
+// A file system that wrote part of the content in place takes in-place
+// writes, so a refusal after that is a failure, written with O_TRUNC
+// neither on FUSE nor elsewhere: the error is the write's, not one of the
+// checks the O_TRUNC write makes (the cut-off part changed the file's
+// modification time, which edit_file's check would take for a change by
+// someone else).
+func TestWriteFuseNotAfterPartialWrite(t *testing.T) {
+	wasFuse, wasWriter := onFuse, writerOf
+	t.Cleanup(func() { onFuse, writerOf = wasFuse, wasWriter })
+	writerOf = func(f *os.File) fileWriter { return partialWriter{seekWriter{f}, syscall.EBADF} }
+	const old = "one\ntwo\nthree\n"
+	longer := strings.Repeat("a longer line\n", 4)
+	cs := connect(t, Config{})
+	for _, fuse := range []bool{false, true} {
+		onFuse = func(string, *os.File) bool { return fuse }
+		for _, args := range []map[string]any{
+			{"content": longer},
+			{"old_text": "two", "new_text": longer},
+		} {
+			tool := "write_file"
+			if args["old_text"] != nil {
+				tool = "edit_file"
+			}
+			path := filepath.Join(t.TempDir(), "f")
+			os.WriteFile(path, []byte(old), 0o644)
+			// An old modification time, which the write past the end and
+			// its cutting off are sure to change.
+			os.Chtimes(path, time.Unix(1_000_000, 0), time.Unix(1_000_000, 0))
+			st, _ := os.Stat(path)
+			args["path"] = path
+			fails(t, cs, tool, args, syscall.EBADF.Error()+"; the file was not changed")
+			if got := readString(t, path); got != old {
+				t.Errorf("fuse=%v %s: file = %q", fuse, tool, got)
+			}
+			sameFile(t, path, st)
+		}
+	}
+}
+
+// cancellingWriter cancels the call's context, then refuses the write.
+type cancellingWriter struct {
+	fileWriter
+	cancel context.CancelFunc
+}
+
+func (w cancellingWriter) WriteAt([]byte, int64) (int, error) {
+	w.cancel()
+	return 0, syscall.EBADF
+}
+
+// Off FUSE a write refused in place fails with its own error, which no
+// step of the O_TRUNC fallback (here the check that the call is still
+// live) puts another in place of.
+func TestWriteRefusedOffFuseKeepsError(t *testing.T) {
+	wasFuse, wasWriter := onFuse, writerOf
+	t.Cleanup(func() { onFuse, writerOf = wasFuse, wasWriter })
+	onFuse = func(string, *os.File) bool { return false }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	writerOf = func(f *os.File) fileWriter { return cancellingWriter{seekWriter{f}, cancel} }
+	path := filepath.Join(t.TempDir(), "f")
+	os.WriteFile(path, []byte("old\n"), 0o644)
+	r := newRegistry(nil, Config{DataDir: t.TempDir()})
+	_, err := r.writeFile(ctx, writeIn{Path: path, Content: "new\n"})
+	if err == nil || !errors.Is(err, syscall.EBADF) || !errors.Is(err, errUnchanged) {
+		t.Errorf("err = %v", err)
+	}
+	if got := readString(t, path); got != "old\n" {
+		t.Errorf("file = %q", got)
+	}
+}
+
+// The opens of one write_file or edit_file call share one wait for a lease
+// holder (see TestWriteLeaseWaitIsPerCall): edit_file opens the file twice.
+func TestWriteLeaseWaitIsShared(t *testing.T) {
+	wasOpen := openInPlace
+	t.Cleanup(func() { openInPlace = wasOpen })
+	var shared []bool
+	openInPlace = func(ctx context.Context, path string, flag int, perm fs.FileMode) (*os.File, fs.FileInfo, error) {
+		_, ok := ctx.Value(leaseEndKey{}).(*time.Time)
+		shared = append(shared, ok)
+		return wasOpen(ctx, path, flag, perm)
+	}
+	path := filepath.Join(t.TempDir(), "f")
+	os.WriteFile(path, []byte("old\n"), 0o644)
+	cs := connect(t, Config{})
+	ok(t, cs, "write_file", map[string]any{"path": path, "content": "new\n"})
+	ok(t, cs, "edit_file", map[string]any{"path": path, "old_text": "new", "new_text": "edited"})
+	if fmt.Sprint(shared) != "[true true]" {
+		t.Errorf("the opens had a call's lease wait: %v", shared)
+	}
 }
