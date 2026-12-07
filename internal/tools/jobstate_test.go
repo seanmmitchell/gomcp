@@ -207,7 +207,7 @@ func tmuxManager(t *testing.T, name string) (*jobManager, func(args ...string) (
 	if err := os.MkdirAll(m.dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return m, func(args ...string) (string, error) { return m.tmuxCmd(context.Background(), args...) }
+	return m, func(args ...string) (string, error) { return m.tmuxCmd(context.Background(), jobMeta{}, args...) }
 }
 
 // tmux matches a bare session name by prefix, so once gomcp-1 is gone a

@@ -72,7 +72,7 @@ Without tmux, or with `--job-backend pipe`, jobs run as plain processes with the
 file. They can still be read, killed and sent lines of input, but have no terminal and can't be
 attached to. Job state and logs live in `<data-dir>/jobs`, so jobs outlive the MCP session that
 started them. The 50 most recent finished jobs are kept. Under systemd, restarting or stopping
-the unit ends its running jobs, because they belong to the unit's cgroup.
+the unit ends its ordinary background jobs, because they belong to the unit's cgroup.
 
 A job runs for at most 7 days (`--job-timeout`). The `bash` call that starts it can set its own
 limit in seconds with `timeout`, or ask for none with `timeout: -1`, for something that should
@@ -81,6 +81,40 @@ that ask for no limit. A job past its limit gets SIGTERM, then SIGKILL 10 second
 `job_output` and `job_list` say it was stopped at its time limit. `gomcp serve` checks for such
 jobs every minute; jobs started by any gomcp process that shares the data directory are covered,
 but nothing stops them while no `gomcp serve` is running.
+
+#### Durable batch jobs
+
+On Unix, a separately supervised tmux server can keep batch jobs running during a
+gomcp restart or upgrade. Install each task as an executable in the directory set
+by `--durable-jobs-dir`. For example, install a script named `build-report`, then
+start it with the `bash` tool.
+
+```json
+{"command": "build-report", "durable": true}
+```
+
+The executable starts in the service user's home directory with standard input connected to `/dev/null`
+and the worker's environment. Put its arguments and working directory in the
+script. Use the returned ID with `job_list`, `job_output`, `wait_for` or
+`job_kill`. A replacement server using the same data directory sees the same ID,
+output offset and exit status, including when the job finished during downtime.
+Restarting the worker itself or rebooting the host ends running jobs. The usual
+job deadlines are checked again when gomcp is available.
+
+To enable durable jobs under systemd, configure both services to use the same data directory.
+
+1. Install `deploy/systemd/gomcp-jobs.service` under `/etc/systemd/system/`.
+   Set its `User=` to the account in `gomcp.service`.
+2. Set `GOMCP_DATA_DIR=/var/lib/gomcp` and `GOMCP_DURABLE_JOBS_DIR=/etc/gomcp/jobs.d`
+   in `/etc/gomcp/gomcp.env`. If the server already has job or audit history,
+   keep its current data directory and change the worker's socket path to
+   `<data-dir>/durable.sock`. Put executable task files in `/etc/gomcp/jobs.d`.
+3. Run `systemctl daemon-reload`, `systemctl enable --now gomcp-jobs` and
+   `systemctl restart gomcp`.
+
+With another supervisor, run `tmux -D -f /dev/null -S <data-dir>/durable.sock`
+as the same user in a separate service. Durable submission requires a running
+worker and a tmux version supporting `-D` and `-N`.
 
 ### wait_for
 
@@ -378,6 +412,7 @@ as that file (keep it 0600 root:root).
 | `--log-level` | `GOMCP_LOG_LEVEL` | info | logs go to stderr, one line per tool call |
 | `--data-dir` | `GOMCP_DATA_DIR` | `~/.local/state/gomcp` | background jobs and the SQLite audit database |
 | `--job-backend` | `GOMCP_JOB_BACKEND` | auto | `tmux`, `pipe`, or `auto` (tmux when installed) |
+| `--durable-jobs-dir` | `GOMCP_DURABLE_JOBS_DIR` | disabled | directory of named executables for durable batch jobs |
 | `--tmux-socket` | `GOMCP_TMUX_SOCKET` | gomcp | the tmux server (`tmux -L`) jobs run on |
 | `--audit-db` | `GOMCP_AUDIT_DB` | sqlite | `sqlite`, `postgres` or `off` |
 | `--audit-dsn-file` / `--audit-dsn` | `GOMCP_AUDIT_DSN_FILE` / `GOMCP_AUDIT_DSN` | `<data-dir>/audit.db` | SQLite file or PostgreSQL URL |

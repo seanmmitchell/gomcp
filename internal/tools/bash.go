@@ -14,6 +14,7 @@ type bashIn struct {
 	Command    string `json:"command" jsonschema:"the shell command to run"`
 	Timeout    int    `json:"timeout,omitempty" jsonschema:"seconds before the command is stopped. With background: the job's time limit, -1 for none"`
 	Cwd        string `json:"cwd,omitempty" jsonschema:"working directory (default: the server user's home)"`
+	Durable    bool   `json:"durable,omitempty" jsonschema:"start a named batch job that survives server restarts. command is the name of an executable in the configured durable jobs directory"`
 	Background bool   `json:"background,omitempty" jsonschema:"start the command as a background job and return its id at once: for long-running or interactive commands (servers, scans, REPLs, msfconsole, ssh)"`
 }
 
@@ -47,7 +48,7 @@ func (r *registry) addBash() {
 		if strings.TrimSpace(in.Command) == "" {
 			return "", errors.New("command is empty")
 		}
-		if in.Background {
+		if in.Background || in.Durable {
 			return r.startBackground(ctx, in)
 		}
 		timeout := timeoutFor(in.Timeout, r.cfg.DefaultTimeout, r.cfg.MaxTimeout)

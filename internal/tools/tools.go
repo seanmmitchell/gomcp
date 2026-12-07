@@ -81,6 +81,8 @@ type Config struct {
 	TmuxSocket string
 	// JobBackend is "tmux", "pipe" or "auto" (default: tmux when installed).
 	JobBackend string
+	// DurableJobsDir holds the executables that bash can start as named durable jobs.
+	DurableJobsDir string
 	// Audit records every tool call and serves audit_log. Nil records
 	// nothing and leaves audit_log out.
 	Audit Audit

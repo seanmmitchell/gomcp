@@ -1,0 +1,15 @@
+# Set User= to the account used by gomcp.service. Use the same data
+# directory for both services. The worker has its own cgroup and environment.
+[Unit]
+Description=gomcp durable job worker
+
+[Service]
+User=CHANGEME
+StateDirectory=gomcp
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/tmux -D -f /dev/null -S /var/lib/gomcp/durable.sock
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

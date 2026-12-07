@@ -50,7 +50,8 @@ type jobMeta struct {
 	ID      int    `json:"id"`
 	Command string `json:"command"`
 	Cwd     string `json:"cwd"`
-	Backend string `json:"backend"` // tmux or pipe
+	Backend string `json:"backend"`           // tmux or pipe
+	Durable bool   `json:"durable,omitempty"` // uses the independent tmux server in the data directory
 	Session string `json:"session,omitempty"`
 	// Pane is the tmux pane the job's command runs in (e.g. %3). A person
 	// may split the window or open more; the job is this pane, not the
@@ -234,7 +235,7 @@ func (m *jobManager) path(id int, ext string) string {
 
 // attachHint tells a person how to watch a tmux job.
 func (m *jobManager) attachHint(j jobMeta) string {
-	if j.Backend != "tmux" {
+	if j.Backend != "tmux" || j.Durable {
 		return ""
 	}
 	// Quoted: zsh (the default shell on Kali and macOS) expands a word
@@ -276,7 +277,7 @@ func (m *jobManager) allocate() (int, error) {
 
 func (m *jobManager) save(j jobMeta) error {
 	b, _ := json.MarshalIndent(j, "", "  ")
-	return os.WriteFile(m.path(j.ID, ".json"), b, 0o600)
+	return writeAtomic(m.path(j.ID, ".json"), b)
 }
 
 func (m *jobManager) load(id int) (jobMeta, error) {
@@ -294,13 +295,48 @@ func (m *jobManager) load(id int) (jobMeta, error) {
 	return j, nil
 }
 
-func (m *jobManager) tmuxCmd(ctx context.Context, args ...string) (string, error) {
-	return output(ctx, runOpts{Timeout: 10 * time.Second}, "tmux", append([]string{"-L", m.socket}, args...)...)
+func (m *jobManager) tmuxCmd(ctx context.Context, j jobMeta, args ...string) (string, error) {
+	socket := []string{"-L", m.socket}
+	if j.Durable {
+		// -N prevents a missing worker from being started inside the MCP service.
+		socket = []string{"-N", "-S", filepath.Join(filepath.Dir(m.dir), "durable.sock")}
+	}
+	return output(ctx, runOpts{Timeout: 10 * time.Second}, "tmux", append(socket, args...)...)
 }
 
 // start launches command in the background. A positive limit is the time
 // it may run before expire stops it; 0 is no limit.
 func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.Duration) (jobMeta, error) {
+	return m.launch(ctx, jobMeta{Command: command, Cwd: cwd}, append(append([]string{}, m.shell...), command), limit)
+}
+
+// startDurable runs a named executable on the external tmux server. Passing
+// its absolute path as argv keeps both the task name and directory out of shell syntax.
+func (m *jobManager) startDurable(ctx context.Context, dir, name string, limit time.Duration) (jobMeta, error) {
+	if dir == "" {
+		return jobMeta{}, errors.New("durable jobs are disabled (configure --durable-jobs-dir)")
+	}
+	if !durableName.MatchString(name) {
+		return jobMeta{}, errors.New("command must be one durable job name (letters, digits, underscores and hyphens)")
+	}
+	if runtime.GOOS == "windows" || !have("tmux") {
+		return jobMeta{}, errors.New("durable jobs require tmux on Unix")
+	}
+	path := filepath.Join(expandPath(dir), name)
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return jobMeta{}, fmt.Errorf("durable job %q: %w", name, err)
+	}
+	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+		return jobMeta{}, fmt.Errorf("durable job %q must be a regular executable file", name)
+	}
+	return m.launch(ctx, jobMeta{Command: name, Cwd: home(), Durable: true}, []string{path}, limit)
+}
+
+var durableName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+
+func (m *jobManager) launch(ctx context.Context, j jobMeta, argv []string, limit time.Duration) (jobMeta, error) {
+	cwd := j.Cwd
 	// Absolute, so a tmux job (which changes to it from its pane's own
 	// start directory) and a pipe job resolve it the same way.
 	if abs, err := filepath.Abs(cwd); err == nil {
@@ -313,13 +349,13 @@ func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.
 	if err != nil {
 		return jobMeta{}, fmt.Errorf("allocating a job: %w", err)
 	}
-	j := jobMeta{ID: id, Command: command, Cwd: cwd, Started: time.Now().UTC()}
+	j.ID, j.Cwd, j.Started = id, cwd, time.Now().UTC()
 	if limit > 0 {
 		d := j.Started.Add(limit)
 		j.Deadline = &d
 	}
-	if m.tmux {
-		err = m.startTmux(ctx, &j)
+	if m.tmux || j.Durable {
+		err = m.startTmux(ctx, &j, argv)
 	} else {
 		err = m.startPipe(&j)
 	}
@@ -327,8 +363,10 @@ func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.
 		m.removeFiles(id)
 		return jobMeta{}, err
 	}
-	if err := m.save(j); err != nil {
-		return j, err
+	if !j.Durable {
+		if err := m.save(j); err != nil {
+			return j, err
+		}
 	}
 	m.prune(ctx)
 	return j, nil
@@ -357,11 +395,19 @@ func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.
 // the kernel has not yet handed over does not count: the command's last
 // lines would be lost. The mark is an OSC sequence that tmux ignores (it
 // does not start with a digit) and cleanTerminal removes.
-func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
+func (m *jobManager) startTmux(ctx context.Context, j *jobMeta, argv []string) error {
 	j.Backend, j.Session = "tmux", fmt.Sprintf("gomcp-%d", j.ID)
 	j.EndMark = "gomcp-end-" + rand.Text()
 	channel := fmt.Sprintf("gomcp-go-%d", j.ID)
-	script := `tmux wait-for "$1"; exitf=$2 logf=$3 endm=$4; ` +
+	gate := `tmux wait-for "$1"; `
+	if j.Durable {
+		// Publication releases the job. If the launcher dies beforehand,
+		// discard its idle pane. No further MCP call is needed after publication.
+		channel = m.path(j.ID, ".json")
+		gate = `n=0; until grep -qF -- "$4" "$1" 2>/dev/null; do ` +
+			`n=$((n+1)); if [ "$n" -ge 600 ]; then tmux kill-pane -t "$TMUX_PANE"; exit 1; fi; sleep 0.1; done; exec </dev/null; `
+	}
+	script := gate + `exitf=$2 logf=$3 endm=$4; ` +
 		`if cd -- "$5"; then shift 5; trap : INT TERM QUIT USR1 USR2; "$@"; rc=$?; else rc=1; fi; ` +
 		`printf '\033]%s\007' "$endm"; n=0; ` +
 		`until tail -c 65536 "$logf" 2>/dev/null | grep -qF -- "$endm" || [ "$n" -ge 100 ]; do sleep 0.05; n=$((n+1)); done; ` +
@@ -373,7 +419,7 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 		"new-session", "-d", "-s", j.Session, "-x", "200", "-y", "50",
 	}
 	cmd := []string{"sh", "-c", script, "sh", channel, m.path(j.ID, ".exit"), m.path(j.ID, ".log"), j.EndMark, j.Cwd}
-	cmd = append(append(cmd, m.shell...), j.Command)
+	cmd = append(cmd, argv...)
 	for _, a := range cmd {
 		args = append(args, tmuxArg(a))
 	}
@@ -390,11 +436,11 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 	abandon := func() {
 		actx := context.WithoutCancel(ctx)
 		if m.ownSession(actx, *j) {
-			_, _ = m.tmuxCmd(actx, "kill-session", "-t", tmuxSession(j.Session))
+			_, _ = m.tmuxCmd(actx, *j, "kill-session", "-t", tmuxSession(j.Session))
 		}
 	}
 	for attempt := 1; ; attempt++ {
-		_, err := m.tmuxCmd(ctx, args...)
+		_, err := m.tmuxCmd(ctx, *j, args...)
 		if err == nil {
 			break
 		}
@@ -406,12 +452,15 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 			continue
 		}
 		abandon()
+		if j.Durable {
+			return fmt.Errorf("starting durable job (check the independent tmux worker at %s): %w", filepath.Join(filepath.Dir(m.dir), "durable.sock"), err)
+		}
 		return fmt.Errorf("starting tmux session: %w", err)
 	}
 	// The job's own pane, before anyone can add another to the session.
 	// Fields are separated by spaces: without a UTF-8 locale tmux prints a
 	// tab (as any control or non-ASCII byte) as "_".
-	ids, err := m.tmuxCmd(ctx, "display-message", "-p", "-t", tmuxPane(j.Session), "#{pane_id} #{pane_pid}")
+	ids, err := m.tmuxCmd(ctx, *j, "display-message", "-p", "-t", tmuxPane(j.Session), "#{pane_id} #{pane_pid}")
 	if f := strings.Fields(ids); err == nil && len(f) == 2 && strings.HasPrefix(f[0], "%") {
 		j.Pane = f[0]
 		j.PID, _ = strconv.Atoi(f[1])
@@ -423,11 +472,18 @@ func (m *jobManager) startTmux(ctx context.Context, j *jobMeta) error {
 		return fmt.Errorf("finding the job's pane: %w", err)
 	}
 	logCmd := noHash("cat >> " + shellQuote(m.path(j.ID, ".log")))
-	if _, err := m.tmuxCmd(ctx, "pipe-pane", "-o", "-t", j.Pane, logCmd); err != nil {
+	if _, err := m.tmuxCmd(ctx, *j, "pipe-pane", "-o", "-t", j.Pane, logCmd); err != nil {
 		abandon()
 		return fmt.Errorf("recording output: %w", err)
 	}
-	if _, err := m.tmuxCmd(ctx, "wait-for", "-S", channel); err != nil {
+	if j.Durable {
+		if err := m.save(*j); err != nil {
+			abandon()
+			return fmt.Errorf("publishing durable job: %w", err)
+		}
+		return nil
+	}
+	if _, err := m.tmuxCmd(ctx, *j, "wait-for", "-S", channel); err != nil {
 		abandon()
 		return fmt.Errorf("releasing the job: %w", err)
 	}
@@ -617,7 +673,7 @@ func (m *jobManager) pane(ctx context.Context, j jobMeta) (paneInfo, error) {
 	// Space-separated, as in startTmux: no field holds a space (a session
 	// name that did would not be the job's anyway). The signal has a
 	// prefix, as tmux leaves it (and formats it does not know) empty.
-	out, err := m.tmuxCmd(ctx, "display-message", "-p", "-t", j.paneTarget(), "#{session_name} #{pane_dead} #{pane_pid} g#{pane_dead_signal}")
+	out, err := m.tmuxCmd(ctx, j, "display-message", "-p", "-t", j.paneTarget(), "#{session_name} #{pane_dead} #{pane_pid} g#{pane_dead_signal}")
 	if err != nil {
 		return paneInfo{}, err
 	}
@@ -644,7 +700,7 @@ func (m *jobManager) pane(ctx context.Context, j jobMeta) (paneInfo, error) {
 // when it cannot be read (no such session, or a session that is unmarked:
 // one started by an older gomcp).
 func (m *jobManager) sessionMark(ctx context.Context, j jobMeta) (mark string, ok bool) {
-	out, err := m.tmuxCmd(ctx, "show-options", "-v", "-t", tmuxPane(j.Session), tmuxOwner)
+	out, err := m.tmuxCmd(ctx, j, "show-options", "-v", "-t", tmuxPane(j.Session), tmuxOwner)
 	return strings.TrimRight(out, "\r\n"), err == nil
 }
 
@@ -685,7 +741,7 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 		if err := m.ownPane(ctx, j); err != nil {
 			return "", err
 		}
-		scr, err := m.tmuxCmd(ctx, "capture-pane", "-p", "-J", "-t", j.paneTarget())
+		scr, err := m.tmuxCmd(ctx, j, "capture-pane", "-p", "-J", "-t", j.paneTarget())
 		if err != nil {
 			return "", err
 		}
@@ -931,6 +987,9 @@ var tmuxKey = regexp.MustCompile(`^([CMS]-)*[A-Za-z0-9]+$|^[[:punct:]]$`)
 
 // input types text into the job, optionally followed by Enter, then keys.
 func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bool, keys []string) error {
+	if j.Durable {
+		return errors.New("durable batch jobs do not accept input")
+	}
 	for _, k := range keys {
 		if !tmuxKey.MatchString(k) {
 			return fmt.Errorf("%q is not a key name such as C-c, C-d, Enter, Escape, Tab, Up or F1", k)
@@ -944,12 +1003,12 @@ func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bo
 	}
 	if j.Backend == "tmux" {
 		if text != "" {
-			if _, err := m.tmuxCmd(ctx, "send-keys", "-t", j.paneTarget(), "-l", "--", tmuxArg(text)); err != nil {
+			if _, err := m.tmuxCmd(ctx, j, "send-keys", "-t", j.paneTarget(), "-l", "--", tmuxArg(text)); err != nil {
 				return err
 			}
 		}
 		if enter {
-			if _, err := m.tmuxCmd(ctx, "send-keys", "-t", j.paneTarget(), "Enter"); err != nil {
+			if _, err := m.tmuxCmd(ctx, j, "send-keys", "-t", j.paneTarget(), "Enter"); err != nil {
 				return err
 			}
 		}
@@ -958,7 +1017,7 @@ func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bo
 			for _, k := range keys {
 				args = append(args, tmuxArg(k)) // the key ";"
 			}
-			if _, err := m.tmuxCmd(ctx, args...); err != nil {
+			if _, err := m.tmuxCmd(ctx, j, args...); err != nil {
 				return err
 			}
 		}
@@ -1138,7 +1197,7 @@ func (m *jobManager) removeJob(ctx context.Context, j jobMeta) {
 	// the job's pane was closed and a pane a person added remains; a job
 	// from before sessions were marked is matched by its pane.
 	if j.Backend == "tmux" && (m.ownSession(ctx, j) || m.ownPane(ctx, j) == nil) {
-		_, _ = m.tmuxCmd(ctx, "kill-session", "-t", tmuxSession(j.Session))
+		_, _ = m.tmuxCmd(ctx, j, "kill-session", "-t", tmuxSession(j.Session))
 	}
 	m.removeFiles(j.ID)
 }

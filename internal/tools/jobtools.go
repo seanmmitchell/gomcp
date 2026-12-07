@@ -165,11 +165,21 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tSTATE\tAGE\tLIMIT\tCWD\tCOMMAND")
+	hasOrdinary := false
 	for _, j := range jobs {
 		st := r.jobs.state(ctx, j)
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st), j.Cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
+		state := st.Text
+		if j.Durable {
+			state += " (durable)"
+		} else {
+			hasOrdinary = true
+		}
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n", j.ID, state, duration(time.Since(j.Started)), limitText(j, st), j.Cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
 	}
 	tw.Flush()
+	if !hasOrdinary {
+		return b.String(), nil
+	}
 	backend := "tmux: watch a job with `tmux -L " + r.jobs.socket + " attach -t '=gomcp-<id>'` as " + currentUser()
 	if !r.jobs.tmux {
 		backend = "no tmux: jobs are plain processes; install tmux for attachable, interactive jobs"
@@ -226,7 +236,16 @@ func (r *registry) jobLimit(sec int) (limit time.Duration, note string) {
 // startBackground is bash with background set.
 func (r *registry) startBackground(ctx context.Context, in bashIn) (string, error) {
 	limit, note := r.jobLimit(in.Timeout)
-	j, err := r.jobs.start(ctx, in.Command, expandPath(in.Cwd), limit)
+	var j jobMeta
+	var err error
+	if in.Durable {
+		if in.Cwd != "" {
+			return "", fmt.Errorf("durable jobs start in the service user's home directory; omit cwd")
+		}
+		j, err = r.jobs.startDurable(ctx, r.cfg.DurableJobsDir, in.Command, limit)
+	} else {
+		j, err = r.jobs.start(ctx, in.Command, expandPath(in.Cwd), limit)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -235,6 +254,9 @@ func (r *registry) startBackground(ctx context.Context, in bashIn) (string, erro
 		first = "(could not read output: " + err.Error() + ")"
 	}
 	msg := fmt.Sprintf("started background job %d (%s backend). Use job_output to read it, job_input to type into it and job_kill to stop it.", j.ID, j.Backend)
+	if j.Durable {
+		msg = fmt.Sprintf("started durable job %d (%s). Use job_output to read it and job_kill to stop it.", j.ID, j.Command)
+	}
 	if hint := r.jobs.attachHint(j); hint != "" {
 		msg += fmt.Sprintf(" A person can watch it with: %s (as %s)", hint, currentUser())
 	}
