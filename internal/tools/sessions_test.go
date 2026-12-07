@@ -484,7 +484,7 @@ func TestSessionTimeoutSaves(t *testing.T) {
 	cs := connect(t, statefulConfig(t))
 	id := startSession(t, cs, "timeout")
 	out := ok(t, cs, "bash", map[string]any{"session": id, "command": "cd / && export SLOW=1 && sleep 30", "timeout": 1})
-	contains(t, out, "killed after")
+	contains(t, out, "stopped after 1s timeout")
 	contains(t, ok(t, cs, "bash", map[string]any{"session": id, "command": `echo "$PWD slow=$SLOW"`}), "/ slow=1")
 }
 
