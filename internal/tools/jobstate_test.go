@@ -682,6 +682,9 @@ func TestTmuxSameNameOtherGomcp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := m.save(unmarked); err != nil {
+		t.Fatal(err)
+	}
 	if st := m.state(ctx, unmarked); !st.Running {
 		t.Errorf("older job in its original unmarked pane: %+v, want running", st)
 	}
