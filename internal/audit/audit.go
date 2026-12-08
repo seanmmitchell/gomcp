@@ -834,6 +834,9 @@ func (s *Store) Query(ctx context.Context, q tools.AuditQuery) ([]tools.CallReco
 	if q.ID != 0 {
 		tx = tx.Where("id = ?", q.ID)
 	}
+	if q.BeforeID > 0 {
+		tx = tx.Where("id < ?", q.BeforeID)
+	}
 	if q.Tool != "" {
 		tx = tx.Where("tool = ?", q.Tool)
 	}

@@ -60,6 +60,7 @@ type AuditQuery struct {
 	AgentSession string
 	Limit        int
 	ID           int64 // a single record
+	BeforeID     int64 // only records with a smaller ID (0 starts at the newest)
 }
 
 // Activity summarizes live work on this host, excluding health checks.
@@ -112,6 +113,7 @@ const (
 var auditWriteTimeout = 5 * time.Second
 
 type auditIn struct {
+	BeforeID *int64 `json:"before_id,omitempty" jsonschema:"list matching calls with IDs below this exclusive cursor; keep the same filters when requesting the next page"`
 	ID       int64  `json:"id,omitempty" jsonschema:"show one call in full: arguments, error and output"`
 	Tool     string `json:"tool,omitempty" jsonschema:"only calls of this tool"`
 	Since    string `json:"since,omitempty" jsonschema:"only calls this recent: 30m, 24h, 7d (default 7d)"`
@@ -120,7 +122,7 @@ type auditIn struct {
 	Host     string `json:"host,omitempty" jsonschema:"only calls on this host, in an audit database shared by several hosts (other hosts only if the server allows it)"`
 	// Not "session": in stateful mode that is the caller's own session.
 	InSession string `json:"in_session,omitempty" jsonschema:"only calls made in this gomcp session (an id like s1a2b3c4d5e6f, as the SESSION column shows)"`
-	Limit     int    `json:"limit,omitempty" jsonschema:"most calls to list (default 50)"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"most calls per page (default 50, max 1000)"`
 }
 
 // withheldArgsText lists withheldArgs for audit_log's description, without
@@ -239,6 +241,12 @@ func (r *registry) auditLog(ctx context.Context, in auditIn) (string, error) {
 		return "", errors.New("contains is not available on this server: it would search the output and arguments audit_log withholds here; list calls by tool and since instead")
 	}
 	q := AuditQuery{ID: in.ID, Tool: in.Tool, Host: in.Host, AgentSession: in.InSession, Failed: in.Failed, Contains: in.Contains, Limit: in.Limit}
+	if in.BeforeID != nil {
+		if *in.BeforeID < 1 || in.ID != 0 {
+			return "", errors.New("before_id must be positive and can only be used when listing calls without id")
+		}
+		q.BeforeID = *in.BeforeID
+	}
 	if !r.cfg.AuditAllHosts && r.sharedAudit() {
 		// In a database shared by several hosts, the other hosts' calls
 		// (their arguments and output) are not for this host's clients.
@@ -260,7 +268,7 @@ func (r *registry) auditLog(ctx context.Context, in auditIn) (string, error) {
 		if q.Limit <= 0 {
 			q.Limit = 50
 		}
-		q.Limit = min(q.Limit, 1000)
+		q.Limit = min(q.Limit, 1000) + 1 // one extra match tells us whether to offer a next page
 	}
 	qctx, cancel := context.WithTimeout(ctx, auditQueryTimeout)
 	defer cancel()
@@ -285,7 +293,18 @@ func (r *registry) auditLog(ctx context.Context, in auditIn) (string, error) {
 	if len(recs) == 0 {
 		return "no matching tool calls", nil
 	}
-	return FormatRecords(recs) + fmt.Sprintf("\n[%d calls, newest first; audit_log with id shows one in full]", len(recs)), nil
+	// Keep entire rows visible. The generic response cap elides the middle,
+	// which would otherwise skip rows when a client follows the cursor.
+	for n := min(len(recs), q.Limit-1); ; n = (n + 1) / 2 {
+		footer := fmt.Sprintf("\n[%d calls, newest first; audit_log with id shows one in full]", n)
+		if n < len(recs) {
+			footer += fmt.Sprintf("\n[next page with the same filters: before_id=%d]", recs[n-1].ID)
+		}
+		page := FormatRecords(recs[:n]) + footer
+		if len(page) <= r.cfg.MaxOutput || n == 1 {
+			return page, nil
+		}
+	}
 }
 
 // FormatRecords renders records as a table, one line each. Stored values

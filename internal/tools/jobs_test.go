@@ -40,6 +40,7 @@ func (m *memAudit) Query(_ context.Context, q AuditQuery) ([]CallRecord, error) 
 		c := m.recs[i]
 		switch {
 		case q.ID != 0 && c.ID != q.ID,
+			q.BeforeID > 0 && c.ID >= q.BeforeID,
 			q.Tool != "" && c.Tool != q.Tool,
 			q.AgentSession != "" && c.AgentSession != q.AgentSession,
 			q.Failed && c.OK,
