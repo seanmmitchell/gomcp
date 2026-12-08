@@ -59,3 +59,8 @@ jobs:
         run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
       - name: go test -race
         run: go test -race -count=1 ./...
+      - name: Test audit recovery against PostgreSQL
+        if: runner.os == 'Linux'
+        env:
+          GOMCP_TEST_POSTGRES_DSN: dbname=postgres sslmode=disable
+        run: pg_virtualenv go test -race -count=1 -v -run '^TestPostgres$' ./internal/audit

@@ -219,6 +219,20 @@ func TestKilledCallIsAudited(t *testing.T) {
 	if out := restartCall(t, ctx, cs, "guest_health", nil); !strings.Contains(out, "active calls=0") {
 		t.Fatal(out)
 	}
+	// A new forwarded call on the same live transport needs a new worker.
+	// Make the interrupted wait's condition true. It must never be replayed.
+	path := filepath.Join(dir, "never-created")
+	restartCall(t, ctx, cs, "write_file", map[string]any{"path": path, "content": "replacement worker", "append": true})
+	if b, err := os.ReadFile(path); err != nil || string(b) != "replacement worker" {
+		t.Fatalf("new worker output: %q, %v", b, err)
+	}
+	writes, err := st.Query(ctx, tools.AuditQuery{Tool: "write_file"})
+	if err != nil || len(writes) != 1 || !writes[0].OK || writes[0].PID == front.Process.Pid {
+		t.Fatalf("replacement worker receipt: %+v, %v", writes, err)
+	}
+	if rows, err := st.Query(ctx, query); err != nil || len(rows) != 1 || rows[0].ID != original.ID || rows[0].State != tools.StateInterrupted {
+		t.Fatalf("interrupted wait after worker replacement: %+v, %v", rows, err)
+	}
 	t.Setenv("GOMCP_DATA_DIR", dir)
 	if _, out, _ := runArgs("audit", "--id", strconv.FormatInt(original.ID, 10)); !strings.Contains(out, "INTERRUPTED") || !strings.Contains(out, "never-created") {
 		t.Fatal(out)

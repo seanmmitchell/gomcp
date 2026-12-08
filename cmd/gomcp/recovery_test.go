@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -59,6 +60,16 @@ func untilRestart(t *testing.T, fn func() bool) {
 	t.Fatal("timed out waiting for the recorded call")
 }
 
+func startRecoverySession(t *testing.T, ctx context.Context, c *mcp.ClientSession, topic string) string {
+	t.Helper()
+	out := restartCall(t, ctx, c, "session_start", map[string]any{"topic": topic})
+	id := regexp.MustCompile("s[0-9a-f]{12}").FindString(out)
+	if id == "" {
+		t.Fatalf("no session ID in %q", out)
+	}
+	return id
+}
+
 // Exercise real MCP processes, including discovery of IDs whose transport
 // replies were lost. Both calls are submitted only once, before the kill.
 func TestRecoverShellWaitAndSession(t *testing.T) {
@@ -86,10 +97,7 @@ func TestRecoverShellWaitAndSession(t *testing.T) {
 	if !strings.Contains(health, "0 open") || !strings.Contains(health, "active calls=0, execution processes=0, active sessions=0") {
 		t.Fatal(health)
 	}
-	id := regexp.MustCompile("s[0-9a-f]{12}").FindString(restartCall(t, ctx, submit, "session_start", map[string]any{"topic": "restart recovery"}))
-	if id == "" {
-		t.Fatal("no session ID")
-	}
+	id := startRecoverySession(t, ctx, submit, "restart recovery")
 	release := filepath.Join(work, id, "release")
 	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0600) })
 	for tool, input := range map[string]map[string]any{
@@ -176,6 +184,62 @@ func TestRecoverShellWaitAndSession(t *testing.T) {
 	}
 }
 
+// Both workers use the same session, and one worker owns a second session.
+// Each count changes independently as the disconnected worker finishes calls.
+func TestGuestHealthCountsWorkersAndSessions(t *testing.T) {
+	t.Setenv("GOMCP_CALL_SOCKET", "")
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	args := []string{"--data-dir", privateDir(t), "--mode", "stateful", "--read-only"}
+	first, proc := restartClient(t, ctx, args...)
+	second, _ := restartClient(t, ctx, args...)
+	shared := startRecoverySession(t, ctx, first, "shared work")
+	separate := startRecoverySession(t, ctx, first, "separate work")
+
+	work := t.TempDir()
+	startWait := func(client *mcp.ClientSession, session, name string) {
+		path := filepath.Join(work, name)
+		t.Cleanup(func() { _ = os.WriteFile(path, nil, 0600) })
+		go func() {
+			_, _ = client.CallTool(ctx, &mcp.CallToolParams{Name: "wait_for", Arguments: map[string]any{"session": session, "file": path, "timeout": 35}})
+		}()
+	}
+	startWait(first, shared, "first-shared")
+	startWait(first, separate, "first-separate")
+	startWait(second, shared, "second-shared")
+	check := func(calls, processes, sessions int) {
+		t.Helper()
+		want := fmt.Sprintf("active calls=%d, execution processes=%d, active sessions=%d", calls, processes, sessions)
+		var last string
+		defer func() {
+			if t.Failed() {
+				t.Logf("wanted %s; last health report:\n%s", want, last)
+			}
+		}()
+		untilRestart(t, func() bool {
+			last = restartCall(t, ctx, second, "guest_health", nil)
+			return strings.Contains(last, want+"\n") && strings.Contains(last, "2 open")
+		})
+	}
+	release := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(work, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(3, 2, 2)
+	if err := proc.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	check(3, 2, 2)
+	release("first-separate")
+	check(2, 2, 1)
+	release("first-shared")
+	check(1, 1, 1)
+	release("second-shared")
+	check(0, 0, 0)
+}
+
 func TestBackgroundJobHealthAfterRestart(t *testing.T) {
 	t.Setenv("GOMCP_CALL_SOCKET", "")
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
@@ -257,6 +321,96 @@ func TestCallHandoffAtDisconnect(t *testing.T) {
 				t.Fatalf("complete handoff: %q, %v, %v, %+v", b, err, rerr, rows)
 			}
 		}
+	}
+}
+
+// A retransmitted or older call ID ends that stream. The earlier accepted
+// call must run exactly once even when the second frame arrives immediately.
+func TestWorkerRejectsNonIncreasingCallIDs(t *testing.T) {
+	for _, next := range []uint64{7, 6} {
+		t.Run(fmt.Sprintf("7_then_%d", next), func(t *testing.T) {
+			cfg := workerConfig{Config: tools.Config{DataDir: privateDir(t)}}
+			policy, err := cfg.fingerprint()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire bytes.Buffer
+			enc := json.NewEncoder(&wire)
+			if err := enc.Encode(workerHello{Policy: policy}); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "output")
+			for i, id := range []uint64{7, next} {
+				args, err := json.Marshal(map[string]any{"path": path, "content": strconv.Itoa(i), "append": true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := enc.Encode(workerFrame{ID: id, Call: &tools.Invocation{Tool: "write_file", Arguments: args}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = serveCalls(t.Context(), cfg, tools.NewExecutor(cfg.Config), json.NewDecoder(&wire), json.NewEncoder(io.Discard))
+			if err == nil || !strings.Contains(err.Error(), "invalid call sequence") {
+				t.Fatalf("out-of-sequence handoff: %v", err)
+			}
+			if b, err := os.ReadFile(path); err != nil || string(b) != "0" {
+				t.Fatalf("expected only the first append, got %q, %v", b, err)
+			}
+		})
+	}
+}
+
+// Hold SQLite's writer lock across a complete handoff. The first receipt
+// cannot exist until after the transport disconnects.
+func TestWorkerDisconnectBeforeAuditBegin(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	dir := privateDir(t)
+	settings := state{dataDir: dir, auditDB: "sqlite", auditMigrate: true, auditOutput: 1024}
+	observer, err := openAudit(ctx, settings, settings.auditOutput, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Close()
+	lock, err := workerTestDB(t, dir).Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if _, err := lock.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer lock.ExecContext(context.Background(), "ROLLBACK")
+
+	cfg := tools.Config{DataDir: dir, Transport: "stdio", AuditRequired: true}
+	front := newCallClient(ctx, cfg, settings, "", slog.LevelError)
+	defer front.close()
+	path := filepath.Join(t.TempDir(), "output")
+	args, err := json.Marshal(map[string]any{"path": path, "content": "once", "append": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := tools.Invocation{Tool: "write_file", Client: "original-client", Arguments: args}
+	if _, _, err := front.send(ctx, workerFrame{Call: &call}, nil, make(chan workerReply, 1)); err != nil {
+		t.Fatal(err)
+	}
+	front.close()
+	query := tools.AuditQuery{Tool: call.Tool}
+	if rows, err := observer.Query(ctx, query); err != nil || len(rows) != 0 {
+		t.Fatalf("before releasing the write lock: receipts=%+v, err=%v", rows, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("call ran before its required receipt was written: stat error %v", err)
+	}
+	if _, err := lock.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	untilRestart(t, func() bool {
+		rows, err := observer.Query(ctx, query)
+		return err == nil && len(rows) == 1 && rows[0].OK && rows[0].Client == call.Client
+	})
+	if b, err := os.ReadFile(path); err != nil || string(b) != "once" {
+		t.Fatalf("expected one append from the disconnected client, got %q, %v", b, err)
 	}
 }
 
