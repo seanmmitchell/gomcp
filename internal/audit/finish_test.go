@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -111,6 +112,156 @@ func TestFinishRetried(t *testing.T) {
 	st.Close()
 	if !strings.Contains(logs.String(), "stored the result of a call after trying again") {
 		t.Errorf("log:\n%s", logs.String())
+	}
+}
+
+// Stopping one drain waiter must not cancel the background retry that
+// owns the results. A later waiter can still drain them all.
+func TestWaitForResultsAfterCanceledWait(t *testing.T) {
+	setRetries(t, 10*time.Millisecond, 20*time.Millisecond)
+	var logs bytes.Buffer
+	worker, observer := keptStores(t, &logs)
+	var recovering atomic.Bool
+	retrying := make(chan struct{})
+	firstRetry := sync.OnceFunc(func() { close(retrying) })
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	hookResults(t, worker, func() error {
+		if !recovering.Load() {
+			return errors.New("audit unavailable")
+		}
+		firstRetry()
+		<-release
+		return nil
+	})
+
+	results := []tools.CallRecord{{Tool: "wait_for", OK: true, Output: "ready"}, {Tool: "wait_for", Error: "timed out"}}
+	var ids []int64
+	for _, result := range results {
+		id, err := worker.Begin(t.Context(), tools.CallRecord{Started: time.Now(), Host: "kali", PID: os.Getpid(), Tool: result.Tool})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := worker.Finish(t.Context(), id, result); err == nil {
+			t.Fatal("completion succeeded while the database was unavailable")
+		}
+		ids = append(ids, id)
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	recovering.Store(true)
+	select {
+	case <-retrying:
+	case <-ctx.Done():
+		t.Fatal("retry did not start")
+	}
+	wait, cancel := context.WithCancel(ctx)
+	returned := make(chan struct{})
+	go func() { worker.WaitForResults(wait); close(returned) }()
+	cancel()
+	select {
+	case <-returned:
+	case <-ctx.Done():
+		t.Fatal("canceling a drain waiter left it blocked on the database")
+	}
+	for _, id := range ids {
+		if r := get(t, observer, id); r.State == "" {
+			t.Fatalf("receipt %d finished while its retry was blocked", id)
+		}
+	}
+	unblock()
+	worker.WaitForResults(ctx)
+	if err := ctx.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range ids {
+		r := get(t, observer, id)
+		if r.State != "" || r.OK != results[i].OK || r.Output != results[i].Output || r.Error != results[i].Error {
+			t.Fatalf("drained receipt %d: %+v, want %+v", id, r, results[i])
+		}
+	}
+}
+
+func TestRetentionAndActivityDuringCompletionFailure(t *testing.T) {
+	setRetries(t, time.Hour, time.Hour)
+	var logs bytes.Buffer
+	worker, front := keptStores(t, &logs)
+	exerciseRetentionDuringCompletionFailure(t, worker, front)
+}
+
+func exerciseRetentionDuringCompletionFailure(t *testing.T, worker, front *Store) {
+	t.Helper()
+	ctx := t.Context()
+	start := time.Now()
+	id, err := worker.Begin(ctx, tools.CallRecord{Started: start, Host: "kali", PID: os.Getpid(), Tool: "wait_for"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPrune := func() {
+		t.Helper()
+		if n, err := front.Prune(ctx, 20*time.Millisecond); n != 0 || err != nil {
+			t.Fatalf("pruning an outstanding or freshly completed call: deleted %d, %v", n, err)
+		}
+	}
+	checkActivity := func(calls, unknown int) {
+		t.Helper()
+		a, err := front.Activity(ctx)
+		if err != nil || a.Calls != calls || a.Processes != calls || a.Unverified != unknown {
+			t.Fatalf("calls=%d, unverified=%d: %+v, %v", calls, unknown, a, err)
+		}
+	}
+	time.Sleep(40 * time.Millisecond)
+	checkPrune()
+	checkActivity(1, 0)
+	var down atomic.Bool
+	down.Store(true)
+	hookResults(t, worker, func() error {
+		if down.Load() {
+			return errors.New("temporary completion failure")
+		}
+		return nil
+	})
+	// The retry must persist the original wall time, even when it differs
+	// from the tool runtime or the time of the retry.
+	finished := time.Now().Add(-15 * time.Minute).UTC().Truncate(time.Microsecond)
+	if err := worker.Finish(ctx, id, tools.CallRecord{Finished: finished, Duration: time.Millisecond, OK: true, Output: "original result"}); err == nil {
+		t.Fatal("completion unexpectedly succeeded")
+	}
+	// The owner process is still live while its result awaits a retry.
+	checkActivity(0, 1)
+	if r := get(t, worker, id); !r.Finished.Equal(finished) {
+		t.Fatalf("queued completion time = %v, want %v", r.Finished, finished)
+	}
+	checkPrune()
+	down.Store(false)
+	if err := worker.storeKept(ctx); err != nil {
+		t.Fatal(err)
+	}
+	longStart := time.Now().Add(-48 * time.Hour)
+	// A queued call can start long before its handler runs.
+	if err := worker.Record(ctx, tools.CallRecord{Started: longStart, Finished: time.Now(), Duration: time.Millisecond, Host: "kali", Tool: "bash", OK: true}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := front.Prune(ctx, time.Hour); n != 0 || err != nil {
+		t.Fatalf("pruned a recently completed result: %d, %v", n, err)
+	}
+	if r := get(t, front, id); r.State != "" || r.Output != "original result" || !r.Finished.Equal(finished) {
+		t.Fatalf("recovered receipt: %+v", r)
+	}
+	if n, err := front.Prune(ctx, 10*time.Minute); n != 1 || err != nil {
+		t.Fatalf("expected only the retried result to have expired, deleted %d: %v", n, err)
+	}
+
+	// A host with an older binary can write such rows after migration.
+	for _, runtime := range []time.Duration{time.Second, 48 * time.Hour} {
+		row := toolCall{StartedAt: longStart.UTC(), DurationMs: runtime.Milliseconds(), Finished: true, Host: "kali", Tool: "bash"}
+		if err := worker.db.Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := front.Prune(ctx, time.Hour); n != 1 || err != nil {
+		t.Fatalf("legacy retention deleted %d: %v", n, err)
 	}
 }
 

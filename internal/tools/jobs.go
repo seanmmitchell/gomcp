@@ -252,7 +252,15 @@ func (m *jobManager) path(id int, ext string) string {
 	return filepath.Join(m.dir, strconv.Itoa(id)+ext)
 }
 
-// attachHint tells a person how to watch a tmux job.
+// Existing jobs use their recorded tmux server. Older metadata omits the
+// socket, so verify the pane on the currently configured server.
+func (m *jobManager) jobSocket(j jobMeta) string {
+	if j.TmuxSocket != "" {
+		return j.TmuxSocket
+	}
+	return m.socket
+}
+
 func (m *jobManager) attachHint(j jobMeta) string {
 	if j.Backend != "tmux" {
 		return ""
@@ -325,14 +333,6 @@ func (m *jobManager) load(id int) (jobMeta, error) {
 		return j, fmt.Errorf("job %d: unreadable metadata", id)
 	}
 	return j, nil
-}
-
-// Legacy records use the configured socket of the observing process.
-func (m *jobManager) jobSocket(j jobMeta) string {
-	if j.TmuxSocket != "" {
-		return j.TmuxSocket
-	}
-	return m.socket
 }
 
 func (m *jobManager) tmuxCmd(ctx context.Context, j jobMeta, args ...string) (string, error) {
@@ -685,15 +685,14 @@ func (m *jobManager) liveState(ctx context.Context, j jobMeta) jobState {
 	case "tmux":
 		p, err := m.pane(ctx, j)
 		switch {
-		case err != nil:
-			if ctx.Err() == nil && tmuxNoSession(err) {
-				return jobState{Text: "gone (its tmux session no longer exists)"}
-			}
-			return jobState{Unknown: true, Text: fmt.Sprintf("unknown (asking tmux failed: %v)", err)}
-		case !p.owned && ctx.Err() != nil:
-			// tmux may have been stopped before it answered.
+		case ctx.Err() != nil:
 			return jobState{Unknown: true, Text: fmt.Sprintf("unknown (asking tmux failed: %v)", ctx.Err())}
+		case err != nil && !tmuxNoSession(err):
+			return jobState{Unknown: true, Text: fmt.Sprintf("unknown (asking tmux failed: %v)", err)}
 		case !p.owned:
+			if j.TmuxSocket == "" && (j.PID <= 0 || processAlive(j.PID)) {
+				return jobState{Unknown: true, Text: "unknown (original tmux socket was not recorded)"}
+			}
 			return jobState{Text: "gone (its tmux session no longer exists)"}
 		case p.dead:
 			// The wrapper ended without recording an exit code: it was
@@ -741,19 +740,24 @@ type paneInfo struct {
 func (m *jobManager) pane(ctx context.Context, j jobMeta) (paneInfo, error) {
 	// Space-separated, as in startTmux: no field holds a space (a session
 	// name that did would not be the job's anyway). The signal has a
-	// prefix, as tmux leaves it (and formats it does not know) empty.
-	out, err := m.tmuxCmd(ctx, j, "display-message", "-p", "-t", j.paneTarget(), "#{session_name} #{pane_dead} #{pane_pid} g#{pane_dead_signal}")
+	// prefix, as does the owner mark, since tmux leaves unset fields empty.
+	format := "#{session_name} #{pane_dead} #{pane_pid} g#{pane_dead_signal} m#{" + tmuxOwner + "}"
+	out, err := m.tmuxCmd(ctx, j, "display-message", "-p", "-t", j.paneTarget(), format)
 	if err != nil {
 		return paneInfo{}, err
 	}
 	f := strings.Fields(out)
-	if len(f) != 4 || f[0] != j.Session {
+	if len(f) != 5 || f[0] != j.Session {
 		return paneInfo{}, nil
 	}
 	p := paneInfo{dead: f[1] == "1", signal: strings.TrimPrefix(f[3], "g")}
 	p.pid, _ = strconv.Atoi(f[2])
 	if j.Pane != "" {
-		if p.pid != j.PID {
+		// Session names, pane IDs and PIDs can all be reused. Jobs with a
+		// recorded socket were always marked. Older unmarked jobs can
+		// match by PID, but a different owner's mark overrides that match.
+		mark := strings.TrimPrefix(f[4], "m")
+		if p.pid != j.PID || (mark != "" || j.TmuxSocket != "") && mark != m.ownerMark(j.ID) {
 			return paneInfo{}, nil
 		}
 	} else {
@@ -765,6 +769,10 @@ func (m *jobManager) pane(ctx context.Context, j jobMeta) (paneInfo, error) {
 		case err != nil && (ctx.Err() != nil || errors.Is(err, errTimedOut)):
 			return paneInfo{}, err
 		case err == nil && mark != m.ownerMark(j.ID):
+			return paneInfo{}, nil
+		case err != nil && j.TmuxSocket == "" && (j.PID <= 0 || p.pid != j.PID):
+			// On an unrecorded socket, the name alone could be another
+			// server's job. Older unmarked panes can still match by PID.
 			return paneInfo{}, nil
 		}
 	}
@@ -1326,12 +1334,32 @@ func (m *jobManager) readJobs(session sessionMeta) ([]jobMeta, error) {
 		}
 		if j, err := m.load(id); err == nil {
 			jobs = append(jobs, j)
-		} else if session.ID != "" && m.incompleteJobMayBelong(id, session) {
+		} else if m.incompleteJobMayBelong(id, session) {
 			readErr = fmt.Errorf("reading job %d: %w", id, err)
 		}
 	}
 	sort.Slice(jobs, func(a, b int) bool { return jobs[a].ID < jobs[b].ID })
 	return jobs, readErr
+}
+
+// activity observes jobs without expiring them or returning commands or output.
+func (m *jobManager) activity(ctx context.Context) (running, unknown int, err error) {
+	jobs, err := m.readJobs(sessionMeta{})
+	if err != nil {
+		return 0, 0, err
+	}
+	for i, j := range jobs {
+		if ctx.Err() != nil {
+			return running, unknown + len(jobs) - i, nil
+		}
+		st := m.state(ctx, j)
+		if st.Running {
+			running++
+		} else if st.Unknown {
+			unknown++
+		}
+	}
+	return running, unknown, nil
 }
 
 // Incomplete metadata can belong to this session even after a restart.
@@ -1341,6 +1369,10 @@ func (m *jobManager) incompleteJobMayBelong(id int, session sessionMeta) bool {
 	info, err := os.Stat(m.path(id, ".json"))
 	if err != nil {
 		return !errors.Is(err, os.ErrNotExist)
+	}
+	if session.ID == "" {
+		// A host-wide health check needs to know about every unreadable record.
+		return true
 	}
 	owner, err := os.ReadFile(m.path(id, ".launch"))
 	switch {

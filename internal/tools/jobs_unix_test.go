@@ -143,7 +143,7 @@ func TestTmuxLegacyJobMark(t *testing.T) {
 			bin := t.TempDir()
 			marker := filepath.Join(bin, "asked")
 			fake := "#!/bin/sh\ncase \" $* \" in\n" +
-				"*\" display-message \"*) echo 'gomcp-1 0 " + strconv.Itoa(pid) + " g'; exit 0;;\n" +
+				"*\" display-message \"*) echo 'gomcp-1 0 " + strconv.Itoa(pid) + " g m'; exit 0;;\n" +
 				"esac\n: > " + shellQuote(marker) + "\n" + tc.showOptions + "\n"
 			if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(fake), 0o755); err != nil {
 				t.Fatal(err)

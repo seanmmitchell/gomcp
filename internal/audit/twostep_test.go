@@ -111,7 +111,7 @@ func TestMigrateFromVersion1(t *testing.T) {
 	if _, err := p.UpTo(ctx, 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Exec(`INSERT INTO tool_calls (started_at, duration_ms, host, tool, args, ok) VALUES (?, 5, 'kali', 'bash', '{"command":"ls"}', TRUE)`, time.Now().UTC()).Error; err != nil {
+	if err := db.Exec(`INSERT INTO tool_calls (started_at, duration_ms, host, tool, args, ok) VALUES (?, 5, 'kali', 'bash', '{"command":"ls"}', TRUE)`, time.Now().Add(-48*time.Hour).UTC()).Error; err != nil {
 		t.Fatal(err)
 	}
 	sqlDB.Close()
@@ -124,11 +124,11 @@ func TestMigrateFromVersion1(t *testing.T) {
 	}
 
 	st := open(t, Options{Driver: "sqlite", DSN: path, Host: "kali"})
-	if applied, version, err := st.Migrated(ctx); err != nil || len(applied) != 2 || applied[0] != 2 || applied[1] != 3 || version != 3 {
-		t.Errorf("migrating: applied %v, version %d (%v); want [2 3], 3", applied, version, err)
+	if applied, version, err := st.Migrated(ctx); err != nil || len(applied) != 3 || applied[0] != 2 || applied[1] != 3 || applied[2] != 4 || version != 4 {
+		t.Errorf("migrating: applied %v, version %d (%v); want [2 3 4], 4", applied, version, err)
 	}
 	recs, err := st.Query(ctx, tools.AuditQuery{})
-	if err != nil || len(recs) != 1 || recs[0].State != "" || !recs[0].OK || recs[0].Args != `{"command":"ls"}` {
+	if err != nil || len(recs) != 1 || recs[0].State != "" || !recs[0].Finished.IsZero() || !recs[0].OK || recs[0].Args != `{"command":"ls"}` {
 		t.Errorf("a record from version 1: %+v (%v)", recs, err)
 	}
 	st.Close()
@@ -137,6 +137,9 @@ func TestMigrateFromVersion1(t *testing.T) {
 	st = open(t, Options{Driver: "sqlite", DSN: path, NoMigrate: true})
 	if recs, err := st.Query(ctx, tools.AuditQuery{}); err != nil || len(recs) != 1 {
 		t.Errorf("without migrating: %d records (%v)", len(recs), err)
+	}
+	if n, err := st.Prune(ctx, 24*time.Hour); err != nil || n != 1 {
+		t.Fatalf("pruning the pre-migration result deleted %d: %v", n, err)
 	}
 }
 
@@ -309,8 +312,12 @@ func TestUnfinishedState(t *testing.T) {
 
 	me := os.Getpid()
 	check("a call this process runs", state(st, time.Now(), me), tools.StateRunning)
-	check("a call of an earlier process with this pid", state(other, processStart.Add(-time.Hour), me), tools.StateInterrupted)
-	check("a call of this process that is not running", state(other, time.Now(), me), tools.StateUnfinished)
+	old := state(other, processStart.Add(-time.Hour), me)
+	currentStore := state(other, time.Now(), me)
+	check("a call in another store of this process", currentStore, tools.StateRunning)
+	other.Close() // the uncompleted receipts no longer have an owner
+	check("a call of an earlier process with this pid", old, tools.StateInterrupted)
+	check("a call of this process that is not running", currentStore, tools.StateUnfinished)
 
 	child := exec.Command(os.Args[0], "-test.run=^TestHelperSleep$")
 	child.Env = append(os.Environ(), "GOMCP_TEST_HELPER_SLEEP=1")
@@ -326,12 +333,12 @@ func TestUnfinishedState(t *testing.T) {
 	pid := child.Process.Pid
 	// Where the system tells when a process started, a process that
 	// started after the call is not the one that ran it.
-	running, reused := tools.StateRunning, tools.StateInterrupted
-	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
-		running, reused = tools.StateUnfinished, tools.StateUnfinished
+	reused := tools.StateInterrupted
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" && runtime.GOOS != "darwin" && runtime.GOOS != "freebsd" {
+		reused = tools.StateUnfinished
 	}
 	current := state(st, time.Now(), pid)
-	check("a call of a live process", current, running)
+	check("a live PID without per-call ownership", current, tools.StateUnfinished)
 	check("a call of an earlier process with a pid in use", state(st, time.Now().Add(-time.Hour), pid), reused)
 	stdin.Close()
 	child.Wait()
@@ -352,6 +359,39 @@ func TestUnfinishedState(t *testing.T) {
 				t.Fatal("a process that exited and was not reaped counts as alive")
 			}
 		}
+	}
+}
+
+// A replacement can see the original worker's lock even when its local PID
+// view disagrees (e.g. separate PID namespaces sharing a data volume).
+func TestPruneRespectsLiveCallLock(t *testing.T) {
+	ctx := t.Context()
+	st := open(t, Options{Driver: "sqlite", DSN: filepath.Join(privateDir(t), "audit.db"), Host: "guest"})
+	row := toolCall{StartedAt: time.Now().Add(-time.Hour).UTC(), Host: "guest", PID: int64(deadPID(t))}
+	if err := st.db.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	check := func(want string) {
+		t.Helper()
+		n, err := st.Prune(ctx, time.Minute)
+		if err != nil || n != 0 {
+			t.Fatalf("pruned unresolved receipt: %d, %v", n, err)
+		}
+		if state := get(t, st, row.ID).State; state != want {
+			t.Fatalf("state = %q, want %q", state, want)
+		}
+	}
+	check(tools.StateInterrupted) // receipt committed, activity lock not yet published
+	lock, err := st.lockCall(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseActivity(lock)
+	check(tools.StateRunning)
+	releaseActivity(lock)
+	check(tools.StateInterrupted) // the owner may still have a result to retry
+	if err := st.Finish(ctx, row.ID, tools.CallRecord{OK: true}); err != nil {
+		t.Fatalf("finishing preserved receipt: %v", err)
 	}
 }
 

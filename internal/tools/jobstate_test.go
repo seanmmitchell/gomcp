@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -218,6 +219,136 @@ func tmuxManager(t *testing.T, name string) (*jobManager, func(args ...string) (
 	return m, func(args ...string) (string, error) { return m.tmuxCmd(context.Background(), jobMeta{}, args...) }
 }
 
+func TestHealthFindsStatelessJobOnOriginalTmuxSocket(t *testing.T) {
+	m, _ := tmuxManager(t, "health")
+	j, err := m.start(t.Context(), "sleep 60", t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer := newJobManager(m.dir, m.socket+"-other", "tmux", m.shell)
+	check := func(running, unknown int) {
+		t.Helper()
+		got, unverified, err := observer.activity(t.Context())
+		if err != nil || got != running || unverified != unknown {
+			t.Fatalf("running=%d, unverified=%d, error=%v", got, unverified, err)
+		}
+	}
+	check(1, 0)
+	j.TmuxSocket = "" // records written by older stateless transports
+	if err := m.save(j); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 1)
+	r := &registry{jobs: observer}
+	wait, _, err := r.waitJob(waitIn{Job: j.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finished, _, err := wait(t.Context()); err != nil || finished {
+		t.Fatalf("wait reported an unverified job as finished: %v, %v", finished, err)
+	}
+	if _, err := observer.kill(t.Context(), j, "KILL", true); err == nil {
+		t.Fatal("removed a legacy job whose original socket was unknown")
+	}
+	observer.keep = 0
+	observer.prune(t.Context())
+	if _, err := m.load(j.ID); err != nil {
+		t.Fatalf("lost the unverified job: %v", err)
+	}
+}
+
+// A replacement may use a different default socket, with its own job using
+// the same session name and pane ID. Every operation must reach the original.
+func TestRecoveredTmuxJobOperations(t *testing.T) {
+	ctx := t.Context()
+	original, tm := tmuxManager(t, "reconnect")
+	other, _ := tmuxManager(t, "unrelated")
+	work := t.TempDir()
+	j, err := original.start(ctx, `read -r line; echo "received:$line"; sleep 60`, work, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelated, err := other.start(ctx, "sleep 60", work, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &registry{jobs: newJobManager(original.dir, other.socket, "pipe", original.shell)}
+	check, _, err := r.waitJob(waitIn{Job: j.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finished, text, err := check(ctx); err != nil || finished {
+		t.Fatalf("wait on original job: %s, %v", text, err)
+	}
+	list, err := r.jobList(ctx, jobListIn{})
+	if err != nil || !strings.Contains(list, original.attachHint(j)) || strings.Contains(list, other.attachHint(unrelated)) {
+		t.Fatalf("listing recovered job: %s, %v", list, err)
+	}
+	if err := r.jobs.input(ctx, j, "hello", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	zero := int64(0)
+	out, err := r.jobs.output(ctx, j, outputOpts{Offset: &zero, Until: regexp.MustCompile("received:hello"), Wait: 5 * time.Second, Max: 4096})
+	if err != nil || !strings.Contains(out, "received:hello") {
+		t.Fatalf("original log after input: %s, %v", out, err)
+	}
+	out, err = r.jobs.output(ctx, j, outputOpts{Screen: true})
+	if err != nil || !strings.Contains(out, "received:hello") {
+		t.Fatalf("original screen: %s, %v", out, err)
+	}
+	if _, err := r.jobKill(ctx, jobKillIn{ID: j.ID, Signal: "KILL", Remove: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm("has-session", "-t", tmuxSession(j.Session)); err == nil {
+		t.Fatal("the original tmux session still exists")
+	}
+	if st := other.state(ctx, unrelated); !st.Running {
+		t.Fatalf("the unrelated job was affected: %+v", st)
+	}
+
+	short, err := original.start(ctx, "true", work, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(10 * time.Second); r.jobs.state(ctx, short).Exit == nil; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("short job did not finish")
+		}
+	}
+	list, err = r.jobList(ctx, jobListIn{})
+	if err != nil || !strings.Contains(list, original.attachHint(short)) {
+		t.Fatalf("listing the retained terminal of a finished job: %s, %v", list, err)
+	}
+	r.jobs.keep = 0
+	r.jobs.prune(ctx)
+	if _, err := tm("has-session", "-t", tmuxSession(short.Session)); err == nil {
+		t.Fatal("pruning left the retained pane on the original socket")
+	}
+}
+
+// An exit file and recorded socket cannot prove the old session still exists.
+func TestJobListAttachSockets(t *testing.T) {
+	m := newJobManager(t.TempDir(), "replacement", "pipe", nil)
+	for i, name := range []string{"original one", "another'one", ""} {
+		j := jobMeta{ID: i + 1, Backend: "tmux", Session: fmt.Sprintf("gomcp-%d", i+1), TmuxSocket: name}
+		if err := m.save(j); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(m.path(j.ID, ".exit"), []byte("0"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := &registry{jobs: m}
+	list, err := r.jobList(t.Context(), jobListIn{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, list, "ATTACH", "exited 0")
+	if strings.Contains(list, "tmux -L") || strings.Contains(list, "[attach as ") {
+		t.Fatalf("offered an unverified socket: %s", list)
+	}
+}
+
 // Independent data directories allocate the same first job ID. An observer
 // configured for the other server must use the socket in the loaded record
 // for input, screen capture and removal, even when both targets exist.
@@ -294,7 +425,7 @@ func TestTmuxTargetsAreExact(t *testing.T) {
 	}
 	// Job 1's session is gone (say, after a restart), but its metadata is
 	// still there, with a stale PID.
-	gone := jobMeta{ID: 1, Backend: "tmux", Session: "gomcp-1", PID: otherProcess(t), Started: time.Now()}
+	gone := jobMeta{ID: 1, Backend: "tmux", TmuxSocket: m.socket, Session: "gomcp-1", PID: otherProcess(t), Started: time.Now()}
 	if err := m.save(gone); err != nil {
 		t.Fatal(err)
 	}
@@ -537,7 +668,7 @@ func TestTmuxSameNameOtherGomcp(t *testing.T) {
 	// This gomcp's job 4, from the earlier server: same pane id, but its
 	// process was another.
 	m.keep = 0 // prune removes every finished or gone job
-	old := jobMeta{ID: 4, Backend: "tmux", Session: "gomcp-4", Pane: f[0], PID: theirs + 1, Started: time.Now()}
+	old := jobMeta{ID: 4, Backend: "tmux", TmuxSocket: m.socket, Session: "gomcp-4", Pane: f[0], PID: theirs + 1, Started: time.Now()}
 	if err := m.save(old); err != nil {
 		t.Fatal(err)
 	}
@@ -547,6 +678,35 @@ func TestTmuxSameNameOtherGomcp(t *testing.T) {
 	if _, err := m.output(ctx, old, outputOpts{Screen: true, Max: 1000}); err == nil {
 		t.Error("screen of the old job showed the other gomcp's pane")
 	}
+	r := &registry{jobs: m}
+	checkListing := func() {
+		t.Helper()
+		list, err := r.jobList(ctx, jobListIn{})
+		if err != nil || strings.Contains(list, m.attachHint(old)) {
+			t.Fatalf("offered an unrelated session's attach command: %s, %v", list, err)
+		}
+	}
+	checkListing()
+	// The replacement job can also receive the same OS PID. Its owner
+	// mark still distinguishes it from the old job on this socket.
+	if _, err := tm("set-option", "-t", tmuxPane(old.Session), tmuxOwner, "another-gomcp"); err != nil {
+		t.Fatal(err)
+	}
+	old.PID = theirs
+	if err := m.save(old); err != nil {
+		t.Fatal(err)
+	}
+	if st := m.state(ctx, old); st.Running || st.Unknown {
+		t.Fatalf("reused pane and PID with a different owner: %+v", st)
+	}
+	if err := m.input(ctx, old, "hello", true, nil); err == nil {
+		t.Fatal("input reached another owner's pane after PID reuse")
+	}
+	checkListing()
+	if err := os.WriteFile(m.path(old.ID, ".exit"), []byte("0"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkListing()
 	m.prune(ctx)
 	m.keep = 50 // so the job started below is not pruned once it exits
 	if _, err := m.load(4); err == nil {
@@ -568,18 +728,32 @@ func TestTmuxSameNameOtherGomcp(t *testing.T) {
 	if err := m.save(marked); err != nil {
 		t.Fatal(err)
 	}
-	if st := m.state(ctx, marked); st.Running || st.Unknown {
-		t.Errorf("older job in another gomcp's marked session: %+v, want gone", st)
+	if st := m.state(ctx, marked); !st.Unknown {
+		t.Errorf("older job in another gomcp's marked session: %+v, want unknown", st)
 	}
-	if _, err := m.kill(ctx, marked, "KILL", true); err != nil {
-		t.Fatal(err)
+	if _, err := m.kill(ctx, marked, "KILL", true); err == nil {
+		t.Fatal("removed an unverified legacy job")
 	}
 	if _, err := tm("has-session", "-t", "=gomcp-5"); err != nil {
 		t.Errorf("removing an older job killed another gomcp's marked session: %v", err)
 	}
 	unmarked := jobMeta{ID: 6, Backend: "tmux", Session: "gomcp-6", Started: time.Now()}
+	if st := m.state(ctx, unmarked); !st.Unknown {
+		t.Errorf("older job with only a session name: %+v, want unknown", st)
+	}
+	out, err = tm("display-message", "-p", "-t", tmuxPane(unmarked.Session), "#{pane_pid}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unmarked.PID, err = strconv.Atoi(strings.TrimSpace(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.save(unmarked); err != nil {
+		t.Fatal(err)
+	}
 	if st := m.state(ctx, unmarked); !st.Running {
-		t.Errorf("older job in its unmarked session: %+v, want running", st)
+		t.Errorf("older job in its original unmarked pane: %+v, want running", st)
 	}
 
 	// A job of this gomcp that has exited keeps its (dead) pane, which

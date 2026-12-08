@@ -168,27 +168,73 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	// The SESSION column, once a gomcp in stateful mode has started a job.
 	// Every session sees, and may stop, every job.
 	sessions := slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.AgentSession != "" })
+	tmuxJobs := slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.Backend == "tmux" })
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+	header := "ID\tSTATE\tAGE\tLIMIT"
 	if sessions {
-		fmt.Fprintln(tw, "ID\tSTATE\tAGE\tLIMIT\tSESSION\tCWD\tCOMMAND")
-	} else {
-		fmt.Fprintln(tw, "ID\tSTATE\tAGE\tLIMIT\tCWD\tCOMMAND")
+		header += "\tSESSION"
 	}
+	if tmuxJobs {
+		header += "\tATTACH"
+	}
+	fmt.Fprintln(tw, header+"\tCWD\tCOMMAND")
+	canAttach := tmuxJobs && have("tmux")
+	owners := make(map[string]map[string]string)
+	attached := false
 	for _, j := range jobs {
 		st := r.jobs.state(ctx, j)
-		cwd := j.Cwd
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st))
 		if sessions {
-			cwd = orDash(j.AgentSession) + "\t" + cwd
+			fmt.Fprintf(tw, "\t%s", orDash(j.AgentSession))
 		}
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st), cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
+		if tmuxJobs {
+			hint := ""
+			if canAttach && j.Backend == "tmux" && !st.Unknown {
+				hint = r.jobs.verifiedAttachHint(ctx, j, st, owners)
+				attached = attached || hint != ""
+			}
+			fmt.Fprintf(tw, "\t%s", orDash(hint))
+		}
+		fmt.Fprintf(tw, "\t%s\t%s\n", j.Cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
 	}
 	tw.Flush()
-	backend := "tmux: watch a job with `tmux -L " + r.jobs.socket + " attach -t '=gomcp-<id>'` as " + currentUser()
-	if !r.jobs.tmux {
-		backend = "no tmux: jobs are plain processes; install tmux for attachable, interactive jobs"
+	if attached {
+		fmt.Fprintf(&b, "[attach as %s]", currentUser())
+	} else if !tmuxJobs && !r.jobs.tmux {
+		b.WriteString("[no tmux: jobs are plain processes; install tmux for attachable, interactive jobs]")
 	}
-	return b.String() + "[" + backend + "]", nil
+	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+// The job list has already verified the pane of a running job. An exit file
+// alone says nothing about the retained terminal: after a tmux restart a
+// different job can use the same session name. Check session ownership once
+// per recorded socket for all such rows.
+func (m *jobManager) verifiedAttachHint(ctx context.Context, j jobMeta, st jobState, owners map[string]map[string]string) string {
+	if st.Running && st.PID > 0 && st.PID == j.PID {
+		return m.attachHint(j)
+	}
+	if j.TmuxSocket == "" || ctx.Err() != nil {
+		return ""
+	}
+	sessions, checked := owners[j.TmuxSocket]
+	if !checked {
+		sessions = make(map[string]string)
+		out, err := m.tmuxCmd(ctx, j, "list-sessions", "-F", "#{session_name} #{"+tmuxOwner+"}")
+		if err == nil {
+			for line := range strings.SplitSeq(out, "\n") {
+				if name, mark, ok := strings.Cut(line, " "); ok {
+					sessions[name] = mark
+				}
+			}
+		}
+		owners[j.TmuxSocket] = sessions
+	}
+	if sessions[j.Session] == m.ownerMark(j.ID) {
+		return m.attachHint(j)
+	}
+	return ""
 }
 
 // limitText is a job's time limit for job_list: what is left while it

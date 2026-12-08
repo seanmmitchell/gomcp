@@ -60,6 +60,32 @@ command -v tmux >/dev/null || echo "install.sh: note: tmux is not installed, so 
 [ -n "$user" ] || die "--user is required"
 id "$user" >/dev/null 2>&1 || die "no such user: $user"
 
+# daemon-reload preserves both a listening socket and a running worker.
+# Inspect their live owners before changing any files. An account change
+# needs a drained worker and a fresh socket inode owned by the new UID.
+uid="$(id -u "$user")"
+account_change() {
+	die "before installing as $user, let active calls and background jobs finish, then run 'systemctl stop gomcp.service gomcp-calls.socket gomcp-calls.service' and rerun install.sh ($1)"
+}
+for unit in gomcp-calls.socket gomcp-calls.service; do
+	state="$(systemctl is-active "$unit" || true)"
+	case "$state" in
+	inactive | failed | unknown) continue ;;
+	active)
+		case "$unit" in
+		*.socket) owner="$(stat -L -c %u /run/gomcp-calls/worker.sock 2>/dev/null || true)" ;;
+		*.service)
+			pid="$(systemctl show "$unit" -p MainPID --value)"
+			owner="$(ps -o euid= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+			;;
+		esac
+		[ "$owner" = "$uid" ] || account_change "$unit owner differs or cannot be verified"
+		;;
+	activating | deactivating | reloading) die "$unit is $state; retry when it settles" ;;
+	*) die "could not determine the state of $unit" ;;
+	esac
+done
+
 # Find the binary.
 if [ -z "$binary" ]; then
 	for b in "$here/gomcp" "$here/../gomcp" "$here/../bin/gomcp" "$(command -v gomcp || true)"; do
@@ -247,6 +273,13 @@ fi
 chown 0:0 "$env_file"
 chmod 0600 "$env_file"
 
+# The call socket is private to the service account. Its execution unit
+# is independent of the transport and keeps systemd's cgroup stop policy.
+sed "s|^SocketUser=.*|SocketUser=$user|" "$here/systemd/gomcp-calls.socket" >/etc/systemd/system/gomcp-calls.socket
+sed "s|^User=.*|User=$user|" "$here/systemd/gomcp-calls.service" >/etc/systemd/system/gomcp-calls.service
+if [ "${sdver:-0}" -lt 247 ]; then
+	sed -i 's|^LoadCredential=token:.*|Environment=GOMCP_TOKEN_FILE=/etc/gomcp/token|' /etc/systemd/system/gomcp-calls.service
+fi
 sed "s|^User=.*|User=$user|" "$unit_src" >/etc/systemd/system/gomcp.service.new
 if [ "${sdver:-0}" -lt 247 ]; then
 	sed -i -e 's|^LoadCredential=token:.*|Environment=GOMCP_TOKEN_FILE=/etc/gomcp/token|' \
@@ -272,6 +305,12 @@ elif [ "$firewall" -eq 1 ]; then
 fi
 mv -f /etc/systemd/system/gomcp.service.new /etc/systemd/system/gomcp.service
 
+# These public fragments must be readable even when the installer used umask 077.
+chmod 0644 /etc/systemd/system/gomcp.service /etc/systemd/system/gomcp-calls.service /etc/systemd/system/gomcp-calls.socket
+# Automatic cross-unit execution requires these exact units and no drop-ins.
+sha256sum /etc/systemd/system/gomcp.service /etc/systemd/system/gomcp-calls.service \
+	/etc/systemd/system/gomcp-calls.socket >/etc/gomcp/call-units.sha256
+chmod 0644 /etc/gomcp/call-units.sha256
 systemctl daemon-reload
 systemctl enable gomcp >/dev/null 2>&1
 systemctl restart gomcp

@@ -21,6 +21,7 @@ import (
 type CallRecord struct {
 	ID       int64
 	Started  time.Time
+	Finished time.Time // wall clock when the result became available; zero for unfinished or legacy rows
 	Duration time.Duration
 	Host     string
 	Tool     string
@@ -59,6 +60,14 @@ type AuditQuery struct {
 	AgentSession string
 	Limit        int
 	ID           int64 // a single record
+}
+
+// Activity summarizes live work on this host, excluding health checks.
+type Activity struct {
+	Calls, Processes, Sessions, Unverified int
+}
+type ActivityStore interface {
+	Activity(context.Context) (Activity, error)
 }
 
 // Audit stores tool calls and answers queries (internal/audit implements
@@ -528,6 +537,7 @@ func (a *auditCall) finish(elapsed time.Duration, out string, callErr error) {
 		return // refused: the store failed just now, and the log has the call
 	}
 	c := a.rec
+	c.Finished = time.Now().UTC() // keep the same completion time across all write attempts
 	c.Duration, c.OK, c.Output = elapsed, callErr == nil, out
 	if callErr != nil {
 		c.Error = callErr.Error()

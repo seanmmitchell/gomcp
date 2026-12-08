@@ -31,8 +31,8 @@ func TestLinkRequest(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the call did not end with its request")
 	}
-	if !errors.Is(context.Cause(ctx), errClientGone) {
-		t.Errorf("cause = %v, want %v", context.Cause(ctx), errClientGone)
+	if !errors.Is(context.Cause(ctx), ErrClientGone) {
+		t.Errorf("cause = %v, want %v", context.Cause(ctx), ErrClientGone)
 	}
 
 	// A call that ends first leaves the request alone.

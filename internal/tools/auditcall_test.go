@@ -76,7 +76,7 @@ func (m *startAudit) Finish(_ context.Context, id int64, c CallRecord) error {
 		return m.finishErr
 	}
 	r := &m.recs[id-1]
-	r.Duration, r.OK, r.Error, r.Output, r.State = c.Duration, c.OK, c.Error, c.Output, ""
+	r.Finished, r.Duration, r.OK, r.Error, r.Output, r.State = c.Finished, c.Duration, c.OK, c.Error, c.Output, ""
 	return nil
 }
 
@@ -287,7 +287,10 @@ func TestAuditDurationLeavesOutTheStore(t *testing.T) {
 	ok(t, cs, "list_directory", map[string]any{"path": t.TempDir()})
 	recs := a.all()
 	if len(recs) != 1 || recs[0].State != "" || recs[0].Duration >= slow || recs[0].Started.Before(before.Add(-time.Second)) || !recs[0].Started.Before(before.Add(slow)) {
-		t.Errorf("records %+v, want a call that started before its start was recorded and took less than %s (from %s)", recs, slow, before)
+		t.Fatalf("records %+v, want a call that started before its start was recorded and took less than %s (from %s)", recs, slow, before)
+	}
+	if recs[0].Finished.Before(before.Add(slow)) {
+		t.Fatalf("wall-clock completion %v omits the start delay", recs[0].Finished)
 	}
 }
 

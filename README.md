@@ -22,7 +22,7 @@ Issues and pull requests are welcome; see [Development](#development).
 
 | Tool | What it does | Changes the host |
 | --- | --- | --- |
-| `guest_health` | One-call health check: OS, kernel, uptime, load, memory, swap, disk, failed units, NTP sync, sudo access. Includes warnings | no |
+| `guest_health` | One-call health check: OS, kernel, uptime, load, memory, swap, disk, failed units, NTP sync, sudo access, open sessions, running background jobs, active calls and their execution processes. Includes warnings | no |
 | `bash` | Run a command with `bash -lc`. Returns combined output and the exit code. On timeout (default 15 min, max 24 h) its process group gets SIGTERM, then SIGKILL 2 s later. When gomcp does not itself run as root, root processes get neither, except that `sudo` passes the SIGTERM on to its command, so wrap long root commands as `sudo timeout -k 5 <secs> cmd`. With `background: true` it starts a [background job](#background-jobs) instead | **yes** |
 | `job_output` | New output of a background job since the last read, or from an offset. Can wait for a regex, or show the visible screen | no |
 | `job_input` | Type a line, or send keys such as `C-c`, `Up` or `Enter`, to a running job, then return what it printed | **yes** |
@@ -65,8 +65,8 @@ path again before each look. A link that changes between that check and the open
 By default gomcp is stateless: every `bash` call is a fresh shell, so `cd` and `export` are lost
 between calls and agents chain commands with `&&`. With `--mode stateful` it keeps sessions. An agent
 first calls `session_start` with a topic and gets an id such as `s1a2b3c4d5e6f`, which it passes as
-`session` to every other tool; they refuse a call without an open session (`session_start` and
-`session_list` need none). A session:
+`session` to every other tool; they refuse a call without an open session (`session_start`, `session_list` and
+`guest_health` need none). A session:
 
 - groups the agent's calls for one task: the audit log records each call's session (`audit_log`
   with `in_session`, `gomcp audit --session`), and `job_list` shows the session that started each job;
@@ -138,8 +138,8 @@ tmux -L gomcp attach -t '=gomcp-3'       # job 3 (= is an exact match, quoted fo
 Without tmux, or with `--job-backend pipe`, jobs run as plain processes with their output in a
 file. They can still be read, killed and sent lines of input, but have no terminal and can't be
 attached to. Job state and logs live in `<data-dir>/jobs`, so jobs outlive the MCP session that
-started them. The 50 most recent finished jobs are kept. Under systemd, restarting or stopping
-the unit ends its running jobs, because they belong to the unit's cgroup.
+started them. The 50 most recent finished jobs are kept. With the installed systemd units and auditing enabled,
+restarting the MCP transport preserves the worker that owns the jobs, including pipe-job input.
 
 A job runs for at most 7 days (`--job-timeout`). The `bash` call that starts it can set its own
 limit in seconds with `timeout`, or ask for none with `timeout: -1`, for something that should
@@ -148,6 +148,38 @@ that ask for no limit. A job past its limit gets SIGTERM, then SIGKILL 10 second
 `job_output` and `job_list` say it was stopped at its time limit. `gomcp serve` checks for such
 jobs every minute; jobs started by any gomcp process that shares the data directory are covered,
 but nothing stops them while no `gomcp serve` is running.
+
+### Recovering after an MCP server restart
+
+With the default audit database, ordinary foreground shell commands, file or journal waits and
+other tool calls run in an execution process. The original call owns its timeout, file position,
+session lock and audit ID. If the MCP transport dies, that call can finish while the client is
+disconnected. Closing the MCP client's stdio connection also leaves an accepted call running.
+An explicit MCP cancellation still stops the call.
+
+1. Reconnect to the same host, data directory and audit database. Call `guest_health` to see
+   open sessions, live calls, the number of processes executing them, and running background jobs.
+   Health checks exclude themselves. Calls and jobs whose activity cannot be verified have separate counts.
+2. In stateful mode, use `session_list` to find the existing workspace and pass its ID again.
+3. Use `audit_log` with `tool` or `in_session` to find the original call. Query its numeric
+   `id` for the outcome and retained output. Use `job_list` and `job_output` for background jobs.
+
+The old JSON-RPC connection ends on restart. Reconnecting and reading the receipt never
+resubmits a command. If the execution process also dies, the unfinished receipt remains and
+the call is never replayed, including after a host reboot. Existing audit retention, output
+limits and read-only redaction apply. `--audit-db off` opts out of call recording and recovery.
+
+The installer gives `gomcp-calls.service` a private socket and a separate systemd control
+group. Restarting `gomcp.service` leaves accepted calls and pipe input available to its
+replacement. Automatic selection requires the stock installed units. With custom unit files
+or drop-ins, the transport uses a child in its own control group, preserving its OS restrictions.
+A full restart of that group also ends its children. To use the separate service with custom units,
+apply the same OS policy and credentials to the worker and explicitly set `GOMCP_CALL_SOCKET` to
+`/run/gomcp-calls/worker.sock` in both service units. Both services must use matching tool and audit settings. After a policy
+change or binary upgrade, let active calls finish before restarting the execution service to
+apply it. Stopping the execution service ends its work. A standalone or stdio server uses a
+private child process instead. A replacement can read that child's results and job output;
+pipe input remains with the original execution process. Tmux jobs keep their own terminal.
 
 ### wait_for
 
@@ -216,8 +248,7 @@ A call is recorded when it starts, before the tool runs, and completed when it e
 a result shows as `RUNNING` while the gomcp process that runs it is alive, and as `INTERRUPTED` once
 that process is gone (killed, crashed or restarted during the call). Where gomcp cannot tell which, it
 shows `UNFINISHED`: for another host's calls, and when the process id is in use but gomcp cannot tell
-since when, so it may be a later process. That is the case on systems other than Linux and Windows,
-and for a process the system does not show in full: another user's process on Windows, or one that
+since when, so it may be a later process. That can happen for a process the system does not show in full, for example another user's process on Windows, or one that
 `/proc` hides on Linux (mounted with a `hidepid` option, or `ProtectProc=` in a systemd unit).
 Failed-call searches include all three.
 
@@ -236,9 +267,12 @@ error with the tool and its arguments (errors show at every `--log-level`). With
 every call but `audit_log` whose start cannot be recorded is refused instead; `audit_log`, which only
 reads the log, is recorded when it ends and runs even when that fails. A call cancelled while its
 start is being recorded (gomcp is stopping, or the client went away) does not run either, and is
-recorded as not run. A result that cannot be stored when its call ends (the database is down or
-locked) is kept in memory, up to 1000 of them, and tried again in the background and once more when
-gomcp stops (for up to 3 seconds). Until it is stored, the gomcp process that ran the call
+recorded as not run. If optional auditing fails at startup, the worker tries to record the whole
+call when it finishes. A database outage lasting through both writes can leave that call without
+an audit receipt. Once the start has been recorded, a result that cannot be stored when the call
+ends is kept in memory, up to 1000 results per execution process. A disconnected worker stays
+alive to retry those writes. When the worker itself shuts down, it makes a final attempt of up to
+3 seconds. Until it is stored, the gomcp process that ran the call
 shows its result, and other gomcp processes show the call without one (`RUNNING`, or `UNFINISHED`
 where that cannot be told). A result that is never stored (too many wait, or the database is still
 down when gomcp stops) gets an error in the log, and its call stays without a result, as if gomcp
@@ -307,8 +341,10 @@ gomcp serve --audit-db postgres --audit-dsn-file /etc/gomcp/audit-dsn
 ```
 
 The schema is created and migrated on start (with [goose](https://github.com/pressly/goose)).
-`--audit-retention 90d` deletes older records; in a shared PostgreSQL database each host prunes only
-its own. `--audit-db off` turns the log off.
+`--audit-retention 90d` keeps results for 90 days after completion and preserves outstanding calls.
+Unfinished receipts, including interrupted calls, stay available for inspection. Results recorded by
+older binaries use the original estimate of start time plus tool runtime. Each PostgreSQL host prunes
+its own completed records. `--audit-db off` turns the log off.
 Search it from a shell, as the same user and with the same `--audit-*` settings:
 
 ```sh
@@ -352,11 +388,13 @@ CREATE ROLE gomcp_web01 LOGIN PASSWORD '...';
 GRANT CONNECT ON DATABASE gomcp TO gomcp_web01;
 GRANT SELECT ON goose_db_version TO gomcp_web01;      -- check the schema version
 GRANT INSERT, SELECT ON tool_calls TO gomcp_web01;    -- record calls, read them
-GRANT UPDATE (duration_ms, ok, error, output, output_bytes, finished) ON tool_calls TO gomcp_web01;
+GRANT UPDATE (duration_ms, ok, error, output, output_bytes, finished, finished_at) ON tool_calls TO gomcp_web01;
 GRANT USAGE ON SEQUENCE tool_calls_id_seq TO gomcp_web01;
 ```
 
-Run each host with its own DSN and `--audit-migrate=false`, so it never needs to change the schema.
+When upgrading an existing host role to schema version 4, grant `UPDATE (finished_at)` on
+`tool_calls` to that role after migration. Run each host with its own DSN and
+`--audit-migrate=false`, so it never needs to change the schema.
 What these rights allow:
 
 - `INSERT` adds records, also ones that name another host, unless row-level security ties each role
@@ -364,11 +402,19 @@ What these rights allow:
 - `SELECT` is needed to record (gomcp reads back the new record's id, and finds it again to complete
   it); it also lets the role read every host's records, arguments and output.
 - `UPDATE` on the result columns completes a call's record when the call ends. It lets the role change
-  a recorded result (output, error, success), but not what ran: tool, arguments, host and time. Without
-  row-level security that holds for every host's records.
+  the output, error, success and completion time of a recorded result. The tool, arguments, host and
+  start time stay fixed. Without row-level security that holds for every host's records.
 - `DELETE` is needed only for `--audit-retention` on the host, and lets the role delete records (every
-  host's, without row-level security). Leave it out and prune as the owner instead, e.g.
-  `DELETE FROM tool_calls WHERE started_at < now() - interval '90 days';`
+  host's, without row-level security). The database owner can use the following query to prune
+  completed results across hosts.
+
+  ```sql
+  DELETE FROM tool_calls
+  WHERE finished
+    AND COALESCE(finished_at, started_at + duration_ms * interval '1 millisecond')
+          < now() - interval '90 days';
+  ```
+
 - The role owns nothing, so it cannot alter or drop the tables.
 
 Row-level security can also limit each role to its own host's records, by the host name gomcp
@@ -416,8 +462,8 @@ claude mcp add my-vm -- ssh -T -o BatchMode=yes my-vm /usr/local/bin/gomcp
 
 The HTTP mode serves [streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http)
 at `http://<address>/mcp`. It runs stateless and requires a bearer token on every request.
-`/healthz` answers `ok` without a token. A tool call is cancelled when its request ends, so a
-client stops a call by closing the request.
+`/healthz` answers `ok` without a token. While the transport is running, closing the HTTP request cancels its tool call. If the transport
+itself restarts, the execution process can still finish and record the result.
 
 On a systemd machine, the installer in each release archive sets everything up. It creates a token,
 writes the settings, installs the unit, and can add an nftables rule that only lets your clients in:
@@ -435,6 +481,10 @@ whoever read it can still use it, so remove `/etc/gomcp/token`, run the installe
 the clients the new token. A firewall written by the installer moves to the port `gomcp.env`
 listens on; a hand-written `/etc/gomcp/gomcp.nft` is kept as is. `--allow` replaces the allow-list
 and `--no-firewall` removes the firewall.
+
+To change the service account, let active calls and background jobs finish, then run
+`sudo systemctl stop gomcp.service gomcp-calls.socket gomcp-calls.service` before reinstalling
+with `--user`. The installer checks the live socket and worker owners before writing any files.
 
 When you upgrade, check the kept `gomcp.env`: `GOMCP_READ_ONLY`, `GOMCP_AUDIT_REQUIRED` and
 `GOMCP_AUDIT_MIGRATE` must be `true` or `false` (or `1`/`0`, `yes`/`no`, `on`/`off`) with no
@@ -505,7 +555,7 @@ as that file (keep it 0600 root:root).
 | `--tmux-socket` | `GOMCP_TMUX_SOCKET` | gomcp | the tmux server (`tmux -L`) jobs run on |
 | `--audit-db` | `GOMCP_AUDIT_DB` | sqlite | `sqlite`, `postgres` or `off` |
 | `--audit-dsn-file` / `--audit-dsn` | `GOMCP_AUDIT_DSN_FILE` / `GOMCP_AUDIT_DSN` | `<data-dir>/audit.db` | SQLite file or PostgreSQL URL |
-| `--audit-retention` | `GOMCP_AUDIT_RETENTION` | keep all | delete records older than this, e.g. `90d` (in a shared PostgreSQL database, only this host's) |
+| `--audit-retention` | `GOMCP_AUDIT_RETENTION` | keep all | delete completed results older than this, e.g. `90d` (in a shared PostgreSQL database, only this host's) |
 | `--audit-output` | `GOMCP_AUDIT_OUTPUT` | 65536 | bytes of each call's output to store; 0 stores none |
 | `--audit-required` | `GOMCP_AUDIT_REQUIRED` | false | refuse every tool call but `audit_log` whose start cannot be recorded, instead of running it unrecorded |
 | `--audit-log-all-hosts` | `GOMCP_AUDIT_LOG_ALL_HOSTS` | false | let `audit_log` show every host's calls in a shared database, not only this host's |

@@ -21,14 +21,6 @@ import (
 	"github.com/seanmmitchell/gomcp/internal/tools"
 )
 
-// With GOMCP_TEST_MAIN=1 the test binary is gomcp, so a test can run it
-// as a child process with the arguments after the program name.
-func init() {
-	if os.Getenv("GOMCP_TEST_MAIN") == "1" {
-		main()
-	}
-}
-
 // stdioChild is gomcp serving stdio to a test, over pipes the test can
 // close as an SSH server does when its client goes away.
 type stdioChild struct {
@@ -42,7 +34,7 @@ type stdioChild struct {
 
 // startStdio starts gomcp on stdio, initializes it and has it run a bash
 // command that is still running when this returns.
-func startStdio(t *testing.T) *stdioChild {
+func startStdio(t *testing.T, command string) *stdioChild {
 	t.Helper()
 	dir := privateDir(t)
 	c := &stdioChild{dir: dir, lines: make(chan string, 10)}
@@ -103,7 +95,7 @@ func startStdio(t *testing.T) *stdioChild {
 		t.Fatal("no answer to initialize")
 	}
 	c.send(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
-	c.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bash","arguments":{"command":"echo $$ > marker; exec sleep 30","cwd":"`+dir+`"}}}`)
+	c.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bash","arguments":{"command":"echo $$ > marker; `+command+`","cwd":"`+dir+`"}}}`)
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		if b, _ := os.ReadFile(filepath.Join(dir, "marker")); strings.HasSuffix(string(b), "\n") {
 			break
@@ -154,11 +146,11 @@ func (c *stdioChild) exit(t *testing.T, wantErr string) {
 	}
 }
 
-func TestStdioClientGoneMidCall(t *testing.T) {
-	// sshd closes stdin, stdout and stderr together when the client goes
-	// away. The log line of the cancelled call must not kill gomcp with
-	// SIGPIPE before the call is recorded.
-	c := startStdio(t)
+func TestStdioCancelThenDisconnect(t *testing.T) {
+	// An explicit cancel still reaches the worker if the client then
+	// disconnects immediately and gomcp loses all three standard streams.
+	c := startStdio(t, "exec sleep 30")
+	c.send(t, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}`)
 	c.in.Close()
 	c.out.Close()
 	c.errPipe.Close()
@@ -169,9 +161,23 @@ func TestHangupStopsGracefully(t *testing.T) {
 	if signal.Ignored(syscall.SIGHUP) {
 		t.Skip("started with SIGHUP ignored, which gomcp keeps")
 	}
-	c := startStdio(t)
+	c := startStdio(t, "while [ ! -f release ]; do sleep 0.1; done; echo completed")
 	if err := c.cmd.Process.Signal(syscall.SIGHUP); err != nil {
 		t.Fatal(err)
 	}
-	c.exit(t, "while gomcp was shutting down")
+	if err := c.cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(c.dir, "release"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := audit.Open(t.Context(), audit.Options{Driver: "sqlite", DSN: filepath.Join(c.dir, "audit.db"), MaxOutput: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	untilRestart(t, func() bool {
+		rows, err := st.Query(t.Context(), tools.AuditQuery{Tool: "bash"})
+		return err == nil && len(rows) == 1 && rows[0].OK && strings.Contains(rows[0].Output, "completed")
+	})
 }

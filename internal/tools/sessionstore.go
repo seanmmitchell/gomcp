@@ -436,6 +436,35 @@ func (s *sessionStore) close(id string, expired bool) (bool, error) {
 	return true, err
 }
 
+// openCount reads only publication and closure markers.
+func (s *sessionStore) openCount() (int, error) {
+	entries, err := os.ReadDir(s.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, e := range entries {
+		if !e.IsDir() || !validSessionID(e.Name()) {
+			continue
+		}
+		if _, err := os.Stat(s.path(e.Name(), "session.json")); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return 0, err
+		}
+		if _, err := os.Stat(s.path(e.Name(), "closed")); errors.Is(err, os.ErrNotExist) {
+			n++
+		} else if err != nil {
+			return 0, err
+		}
+	}
+	return n, nil
+}
+
 // list returns every session, the most recently used first.
 func (s *sessionStore) list() []sessionMeta {
 	entries, _ := os.ReadDir(s.dir)
