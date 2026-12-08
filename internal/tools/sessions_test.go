@@ -500,6 +500,28 @@ func TestSessionNotSaved(t *testing.T) {
 	contains(t, bash(`echo "lost=${LOST-unset}"`), "lost=unset")
 }
 
+func TestSharedHostSessionShowsUnassignedJobs(t *testing.T) {
+	cfg := statefulConfig(t)
+	cfg.JobBackend = "pipe"
+	cs := connect(t, cfg)
+	started := ok(t, cs, "session_start", map[string]any{"topic": "shared host"})
+	contains(t, started, "Jobs and host services are shared across sessions")
+	match := sessionIDRe.FindStringSubmatch(started)
+	if match == nil {
+		t.Fatal(started)
+	}
+	r := newRegistry(nil, cfg)
+	job, err := r.jobs.allocate("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.jobs.save(jobMeta{ID: job, Backend: "pipe", Started: time.Now(), Command: "legacy-job"}); err != nil {
+		t.Fatal(err)
+	}
+	listed := ok(t, cs, "job_list", map[string]any{"session": match[1]})
+	contains(t, listed, "SESSION", "legacy-job")
+}
+
 func TestSessionJob(t *testing.T) {
 	needShell(t)
 	backends := []string{"pipe"}
