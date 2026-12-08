@@ -29,9 +29,9 @@ type waitIn struct {
 	Insecure bool   `json:"insecure,omitempty" jsonschema:"with url: accept any TLS certificate (self-signed lab hosts)"`
 	File     string `json:"file,omitempty" jsonschema:"file path: wait until it exists, or with pattern until a new line matches"`
 	Journal  string `json:"journal,omitempty" jsonschema:"systemd unit: wait until a new journal entry for it matches pattern"`
-	Pattern  string `json:"pattern,omitempty" jsonschema:"regular expression for file or journal lines"`
-	Existing bool   `json:"existing,omitempty" jsonschema:"with file and pattern: also match lines already in the file (default: only lines written after the wait starts)"`
-	Job      int    `json:"job,omitempty" jsonschema:"background job id: wait until it ends"`
+	Pattern  string `json:"pattern,omitempty" jsonschema:"regular expression for a line in a file, the journal or job output"`
+	Existing bool   `json:"existing,omitempty" jsonschema:"with file or job and pattern: also match lines already present (default: only lines written after the wait starts)"`
+	Job      int    `json:"job,omitempty" jsonschema:"background job id: wait until it ends, or until its output matches pattern (requires job_output)"`
 	Timeout  int    `json:"timeout,omitempty" jsonschema:"seconds to wait before giving up (the default and the maximum are in the tool description)"`
 }
 
@@ -49,7 +49,8 @@ func (r *registry) addWait() {
 		Description: "Wait until one condition holds, instead of polling with sleep in bash: a systemd service " +
 			"reaches a state, a TCP port opens (or closes), a URL returns the expected status (and text), a " +
 			"file appears or gains a line matching pattern, the journal of a unit logs a line matching " +
-			"pattern, or a background job ends. Give exactly one of service, port, url, file, journal or " +
+			"pattern, or a background job ends or prints a line matching pattern. A job pattern uses its own read position. " +
+			"Give exactly one of service, port, url, file, journal or " +
 			"job. Returns as soon as the condition holds, with how long it took; a timeout is an error that " +
 			"reports the last thing seen. Timeout " + FormatDuration(r.cfg.WaitTimeout) + " by default, at most " +
 			FormatDuration(r.cfg.WaitMaxTimeout) + "." + reach,
@@ -103,7 +104,7 @@ func (r *registry) waitFor(ctx context.Context, in waitIn) (string, error) {
 		check, what, err = r.waitJournal(in, pattern)
 		every = time.Second
 	case in.Job != 0:
-		check, what, err = r.waitJob(in)
+		check, what, err = r.waitJob(in, pattern)
 	}
 	if err != nil {
 		return "", err
@@ -546,10 +547,16 @@ func (r *registry) waitJournal(in waitIn, pattern *regexp.Regexp) (waitCheck, st
 	}, fmt.Sprintf("a journal line from %s matching %q", in.Journal, in.Pattern), nil
 }
 
-func (r *registry) waitJob(in waitIn) (waitCheck, string, error) {
+func (r *registry) waitJob(in waitIn, pattern *regexp.Regexp) (waitCheck, string, error) {
+	if pattern != nil && !r.enabled("job_output", false) {
+		return nil, "", errors.New("a job output pattern requires job_output to be enabled on this server")
+	}
 	j, err := r.jobs.load(in.Job)
 	if err != nil {
 		return nil, "", err
+	}
+	if pattern != nil {
+		return r.jobs.waitForPattern(j, pattern, in.Existing)
 	}
 	return func(ctx context.Context) (bool, string, error) {
 		st := r.jobs.state(ctx, j)

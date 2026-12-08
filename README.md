@@ -28,7 +28,7 @@ Issues and pull requests are welcome; see [Development](#development).
 | `job_input` | Type a line, or send keys such as `C-c`, `Up` or `Enter`, to a running job, then return what it printed | **yes** |
 | `job_kill` | Signal a job's process group (TERM by default) and optionally remove the job | **yes** |
 | `job_list` | Background jobs with state, exit code, age, time limit, command and (stateful mode) session | no |
-| `wait_for` | Wait, with a timeout, until a service is active, a port opens or closes, a URL returns 200 (or a given status or text), a line appears in a file or the journal, or a job ends | no |
+| `wait_for` | Wait, with a timeout, until a service is active, a port opens or closes, a URL returns 200 (or a given status or text), a line appears in a file, the journal or job output, or a job ends | no |
 | `read_file` | Read a text file by line range. Refuses binary files | no |
 | `write_file` | Write or append to a file and create parent directories. Writes in place: the file keeps its owner, mode, ACLs and links, and programs that have it open see the new content (a narrower `mode` does not shut them out). A failed write (disk full, quota, size limit) leaves the old content, or says if it could not put it back; a failed append says how much of the text it added, which stays. A crash or kill during the write can leave a mix of old and new, and readers can see a partly written file. Files in `/proc`, `/sys` and similar kernel file systems are opened with `O_TRUNC` and written at once. So is a file on a FUSE mount that refuses in-place writes (mountpoint-s3, rclone mount without a VFS cache), so a failed write there can leave it short; on macOS and FreeBSD only while bash is enabled (without it such a write fails). A file that a lease holder (an NFS or SMB client) has open is written once it lets go, waited for up to 15 seconds past `fs.lease-break-time` in all, per call | **yes** |
 | `edit_file` | Replace exact text, unique unless `replace_all`. Handles CRLF files. Returns a unified diff of the change; `dry_run` shows the diff without writing. Writes in place like `write_file`, and fails instead of overwriting a change made since the read | **yes** |
@@ -194,7 +194,13 @@ background job):
 | `url` (+ `status`, `contains`, `insecure`) | a URL returns 2xx, or that status, and optionally contains text |
 | `file` (+ `pattern`, `existing`) | a file exists, or a new line matching a regex is written to it |
 | `journal` + `pattern` | a new journal line for a unit matches a regex |
-| `job` | a background job ends |
+| `job` (+ `pattern`, `existing`) | a background job ends, or a line in its output matches a regex |
+
+With `job` and `pattern`, use `existing: true` to search from the beginning of the job log,
+including output returned at launch. By default the wait watches lines starting after the call
+begins. It searches displayed text and leaves the `job_output` read position alone. An unterminated
+prompt is checked as its line grows, when the log stays quiet for a poll, and when the job ends.
+Lines over 8 MiB are skipped. The wait returns an error if the job ends before a match. Searching job output requires `job_output` to be enabled.
 
 On timeout it fails with the last thing it saw, for example `last seen: status 503 Service Unavailable`.
 A failed connection or request is reported by its kind (`connection refused`, `timed out`,

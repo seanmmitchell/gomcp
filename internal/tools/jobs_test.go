@@ -123,7 +123,7 @@ func testJobs(t *testing.T, cfg Config, backend string) *mcp.ClientSession {
 
 	got := ok(t, cs, "bash", map[string]any{"command": "echo start; read line; echo got:$line; exit 4", "background": true})
 	contains(t, got, "started background job 1 ("+backend+" backend)", "start")
-	ok(t, cs, "job_output", map[string]any{"id": 1, "wait_for": "start", "wait": 5})
+	contains(t, ok(t, cs, "wait_for", map[string]any{"job": 1, "pattern": "^start$", "existing": true, "timeout": 5}), "matched: start")
 	contains(t, ok(t, cs, "job_input", map[string]any{"id": 1, "input": "hello", "wait_for": "got:hello", "wait": 10}), "got:hello")
 	contains(t, ok(t, cs, "wait_for", map[string]any{"job": 1, "timeout": 10}), "job 1 to end: yes", "exited 4")
 	all := ok(t, cs, "job_output", map[string]any{"id": 1, "offset": 0})
