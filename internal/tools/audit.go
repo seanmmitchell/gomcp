@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -512,6 +513,64 @@ func uniqueKeys(raw []byte) error {
 		return fmt.Errorf("reading the arguments: %w", err)
 	}
 	return nil
+}
+
+// dispatchKey marks entry into a typed tool handler, which owns the audit
+// record even when execution is forwarded to another process. The SDK returns
+// the same IsError shape for an input schema rejection and a tool's own error.
+type dispatchKey struct{}
+
+func (r *registry) auditRejections(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		call, ok := req.(*mcp.CallToolRequest)
+		if !ok || call.Params == nil {
+			return next(ctx, method, req)
+		}
+		start := time.Now()
+		var dispatched bool
+		res, err := next(context.WithValue(ctx, dispatchKey{}, &dispatched), method, req)
+		if dispatched {
+			return res, err
+		}
+		var rpcErr *jsonrpc.Error
+		result, _ := res.(*mcp.CallToolResult)
+		var reason string
+		switch {
+		case errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeInvalidParams:
+			reason = "unknown tool"
+		case result != nil && result.IsError:
+			reason = "invalid tool arguments"
+		default:
+			return res, err
+		}
+
+		// The SDK's validation message can echo an argument. Record only
+		// the category and, in stateful mode, a well-formed session ID.
+		var session string
+		if r.cfg.stateful() {
+			if id := sessionArg(call); validSessionID(id) {
+				session = id
+			}
+		}
+		tool := clipLine(call.Params.Name, 128)
+		origin := r.origin(call)
+		if r.cfg.Audit != nil {
+			_, done, _ := r.cfg.Calls.begin(ctx)
+			defer done()
+			c := r.callRecord(origin, tool, "", session, start)
+			c.Finished, c.Error = time.Now().UTC(), reason
+			// This failed call never ran. Insert it once: if the database
+			// committed but lost the reply, a retry would invent a second refusal.
+			writeCtx, cancel := context.WithTimeout(context.Background(), auditWriteTimeout)
+			err := r.cfg.Audit.Record(writeCtx, c)
+			cancel()
+			if err != nil {
+				r.cfg.Logger.Error("audit: recording the rejected call failed", "tool", tool, "error", err)
+			}
+		}
+		r.cfg.Logger.Warn("tool call rejected", "tool", tool, "reason", reason, "session", session, "client", origin.Client, "remote", origin.Remote)
+		return res, err
+	}
 }
 
 // auditCall is the audit record of one call, from its start to its end.

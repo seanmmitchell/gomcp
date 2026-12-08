@@ -36,9 +36,8 @@ const sessionArgText = "required: your session id from session_start, like s1a2b
 // fill in required arguments far more reliably than ones a description
 // asks for. The SDK refuses a call without it before add sees it, as any
 // call that does not match its schema, so that refusal names session_start
-// only through the argument's description and leaves no audit record; a
-// malformed, unknown or closed session reaches add, which refuses and
-// records it.
+// only through the argument's description. The receiving middleware records
+// that rejection. A malformed, unknown or closed session reaches add.
 func sessionSchema[In any](free, follow bool) (*jsonschema.Schema, error) {
 	s, err := jsonschema.For[In](nil)
 	if err != nil {
