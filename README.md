@@ -255,22 +255,46 @@ A failed connection or request is reported by its kind (`connection refused`, `t
 `not a valid HTTP response`, ...), never with text the other side sent: a redirect to a
 destination that is not allowed does not name it.
 
-`port` and `url` connect only to this host by default: loopback and the addresses of its
-interfaces that are up. Any other destination fails at once. `wait_for` is read-only, stays on
-with `--read-only` and may be run by clients without asking, so on its own it must not reach
-cloud metadata, other machines' internal services or outside hosts. Services on this host itself
-stay reachable, also with `--read-only`. A virtual IP bound to an interface of this host that is
-up (a load balancer's, or a Kubernetes Service's under a proxy that brings its interface up)
-counts as this host, even when the kernel forwards it elsewhere. kube-proxy's IPVS mode keeps its
-Service addresses on `kube-ipvs0`, which is down, so those do not count. `--wait-hosts` allows
-more destinations: IP addresses, CIDRs, host names (allowed whatever they resolve to) or `*` for
-any. For example:
+What `port` and `url` may reach is set by `--wait-mode` (`GOMCP_WAIT_MODE`):
+
+| Mode | Reaches |
+| --- | --- |
+| `local` (default) | this host only: loopback, and the addresses of its interfaces that are up |
+| `allow` | `local`, plus what `--wait-targets` (`GOMCP_WAIT_TARGETS`) lists |
+| `block` | any destination, except the ones `--wait-targets` lists (they win, even over this host's own addresses) |
+| `open` | any destination |
+
+`local` is the default because `wait_for` is read-only, stays on with `--read-only` and may be run
+by clients without asking, so on its own it must not reach cloud metadata, other machines'
+internal services or outside hosts. Services on this host itself stay reachable, also with
+`--read-only`. A virtual IP bound to an interface of this host that is up (a load balancer's, or
+a Kubernetes Service's under a proxy that brings its interface up) counts as this host, even
+when the kernel forwards it elsewhere. kube-proxy's IPVS mode keeps its Service addresses on
+`kube-ipvs0`, which is down, so those do not count.
+
+The field's former name, `--wait-hosts` (`GOMCP_WAIT_HOSTS`), still works when `--wait-targets`
+is unset, with a warning that it is deprecated.
+
+`--wait-targets` is where those destinations are listed: IP addresses, CIDRs, host names or `*`
+(what each mode makes of them is below). A server that watches a few known hosts, or one that
+must not reach a few, then says so once instead of on every call. For example:
 
 ```sh
-gomcp serve --wait-hosts 192.0.2.0/24,db.example.com
+gomcp serve --wait-mode allow --wait-targets 192.0.2.0/24,db.example.com
+gomcp serve --wait-mode block --wait-targets 169.254.169.254,fd00:ec2::254
 ```
 
-A host name allows only a name written the same, apart from the case of ASCII letters:
+An unusable target fails at startup rather than on the first wait: an entry that is not of those
+kinds, or an address with an IPv6 zone. Targets set while the mode is `local` are read but not
+used, and the server warns about them at startup, so setting rules without the mode cannot
+silently leave waits failing. In `open` the targets are unused too and are not checked.
+
+In `block`, an entry must be an address or a CIDR: a host name cannot be a rule, because it
+resolves to addresses and only those are compared, so the name would refuse nothing. `*` is
+refused in `block` too, since it would leave not even this host reachable; use `local`. A
+destination that is a name is allowed in `block` only if every address it resolves to is.
+
+In `allow`, a host name allows only a name written the same, apart from the case of ASCII letters:
 `db.example.com` does not allow `db.example.com.`, which DNS looks up as another name (without
 the search domains), and a name with other than ASCII characters never matches (a `url` looks
 such a name up by its ASCII IDNA form, and that form must match). An entry whose last label is
@@ -280,15 +304,15 @@ The check is made on the address actually connected to, after the DNS lookup and
 redirect, so a name that resolves elsewhere or a redirect does not get around it. No proxy from
 the environment is used. A name is still looked up in DNS before its address is checked, and
 that lookup reaches the name's DNS servers even when the connection is then refused, so the
-name itself can carry data out. When `--wait-hosts` allows more than this host, `wait_for` is
-marked `openWorldHint`.
+name itself can carry data out. `wait_for` is marked `openWorldHint` in every mode that can reach
+further than this host, and a refused destination's error says what to change.
 
 An IPv6 address with a zone, such as `[fe80::1%eth0]:22`, is this host only if the interface the
 zone names (`eth0`, or an index such as `2`) is up and has that address: the same link-local
 address can be this host on one interface and another machine on the next. An address or CIDR
-in `--wait-hosts` matches a destination whatever its zone, so `fe80::1` allows `fe80::1` on every
-interface. An entry cannot have a zone itself: `fe80::1%eth0` is refused at startup rather than
-allowed on every interface.
+in `--wait-targets` matches a destination whatever its zone, so `fe80::1` refuses (in `block`) or
+allows (in `allow`) `fe80::1` on every interface. An entry cannot have a zone itself:
+`fe80::1%eth0` is refused at startup rather than allowed or refused on every interface.
 
 ### Audit log
 
@@ -616,7 +640,8 @@ as that file (keep it 0600 root:root).
 | `--tls-cert`, `--tls-key` | `GOMCP_TLS_CERT`, `GOMCP_TLS_KEY` | | serve HTTPS |
 | `--read-only` | `GOMCP_READ_ONLY` | false | turn off `bash` (and the job tools), `write_file`, `edit_file` |
 | `--disable` | `GOMCP_DISABLE` | | comma-separated tools to turn off |
-| `--wait-hosts` | `GOMCP_WAIT_HOSTS` | this host | comma-separated destinations [`wait_for`](#wait_for) `port` and `url` may reach besides this host: IPs, CIDRs, host names or `*` |
+| `--wait-mode` | `GOMCP_WAIT_MODE` | `local` | what [`wait_for`](#wait_for) `port` and `url` may reach: `local`, `allow`, `block` or `open` |
+| `--wait-targets` | `GOMCP_WAIT_TARGETS` | none | comma-separated destinations `wait_for` `port` and `url` reach (`allow`) or do not (`block`): IPs, CIDRs, host names or `*` |
 | `--sudo` | `GOMCP_SUDO` | false | run `journalctl`, `systemctl` and `ss` through `sudo -n` for a full view (under `timeout` when sudo also runs that without a password, so a stopped helper ends with what it started; with a NOPASSWD rule for just the helpers, add `/usr/bin/timeout` to it. Before sudo 1.9.15 gomcp finds out by trying it once per process, and sudo logs a try that needs a password as a failed sudo) |
 | `--shell` | `GOMCP_SHELL` | `bash -lc` | the command `bash` runs commands with |
 | `--timeout`, `--max-timeout` | `GOMCP_TIMEOUT`, `GOMCP_MAX_TIMEOUT` | 15m, 24h | default and longest timeout of a `bash` call |

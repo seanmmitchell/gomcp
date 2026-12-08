@@ -17,13 +17,76 @@ import (
 	"time"
 )
 
+// WaitMode says where wait_for port and url may connect.
+type WaitMode string
+
+const (
+	// WaitModeLocal is the default: this host only, loopback and the
+	// addresses of its interfaces that are up. It cannot reach cloud
+	// metadata or another machine, so a read-only server stays contained.
+	WaitModeLocal WaitMode = "local"
+	// WaitModeAllow is WaitModeLocal plus the destinations Config.WaitTargets
+	// allows, for a server that must watch a few known hosts and nothing
+	// else.
+	WaitModeAllow WaitMode = "allow"
+	// WaitModeBlock is the opposite: any destination but the ones
+	// Config.WaitTargets lists, for a server that may reach out generally
+	// while a few hosts (cloud metadata, a production database) stay
+	// unreachable. The listed hosts must be written as IP addresses or
+	// CIDRs: a refused name would still be looked up.
+	WaitModeBlock WaitMode = "block"
+	// WaitModeOpen allows any destination, whatever other flags say.
+	WaitModeOpen WaitMode = "open"
+)
+
+// CheckWaitMode returns an error naming the accepted modes when mode is not
+// one of them. The empty string is WaitModeLocal. CheckWaitRules is the
+// startup check: it covers the targets for the mode as well.
+func CheckWaitMode(mode WaitMode) error {
+	_, err := parseWaitMode(mode)
+	return err
+}
+
+// CheckWaitTargets returns an error for an entry that is not an IP address,
+// a CIDR, a host name or "*", or is an address with an IPv6 zone, judged as
+// in mode allow. CheckWaitRules also applies what the mode forbids.
+func CheckWaitTargets(targets []string) error {
+	_, err := newNetPolicy(WaitModeAllow, targets)
+	return err
+}
+
+// CheckWaitRules checks mode and targets together, as gomcp does at startup:
+// the mode must be one of the four, and in every mode but open, whose rules
+// are unused, each entry must be valid. With block each entry must be an
+// address or CIDR (not "*"), since a name's addresses are only learned by
+// looking it up, which a blocked wait does anyway.
+func CheckWaitRules(mode WaitMode, targets []string) error {
+	_, err := newNetPolicy(mode, targets)
+	return err
+}
+
+// parseWaitMode reads a mode, empty meaning WaitModeLocal, and says which
+// modes Config.WaitTargets means anything in.
+func parseWaitMode(mode WaitMode) (WaitMode, error) {
+	switch m := WaitMode(strings.TrimSpace(lowerASCII(string(mode)))); m {
+	case "":
+		return WaitModeLocal, nil
+	case WaitModeLocal, WaitModeAllow, WaitModeBlock, WaitModeOpen:
+		return m, nil
+	default:
+		return "", fmt.Errorf("--wait-mode: %q is not local, allow, block or open", string(mode))
+	}
+}
+
 // netPolicy decides where wait_for port and url may connect: this host
-// (loopback and the addresses of its own interfaces that are up) and what
-// Config.WaitHosts allows. The check is made on each address actually
-// dialed, after name lookup and on every redirect, so a name that resolves
+// (loopback and the addresses of its own interfaces that are up) and, in
+// mode allow, the addresses and names Config.WaitTargets allows, or in mode
+// block all but those. The check is made on each address actually dialed,
+// after name lookup and on every redirect, so a name that resolves
 // elsewhere (DNS rebinding) or a redirect cannot get around it.
 type netPolicy struct {
-	any   bool           // "*": any destination
+	mode  WaitMode       // decides which of the fields below apply
+	any   bool           // "*": any destination; in block, this host anyway
 	nets  []netip.Prefix // IP addresses and CIDRs, IPv4 unmapped, without a zone
 	names []string       // host names, ASCII lower case, allowed whatever they resolve to
 	// local reports whether an address (unmapped, with its IPv6 zone if
@@ -34,17 +97,33 @@ type netPolicy struct {
 	connect func(ctx context.Context, d *net.Dialer, network, addr string) (net.Conn, error)
 }
 
-// CheckWaitHosts returns an error for an entry of Config.WaitHosts that is
-// not an IP address, a CIDR, a host name or "*", or is an address with an
-// IPv6 zone.
-func CheckWaitHosts(hosts []string) error {
-	_, err := newNetPolicy(hosts)
-	return err
-}
-
-func newNetPolicy(hosts []string) (*netPolicy, error) {
-	p := &netPolicy{local: isLocalAddr, lookup: lookupAddrs, connect: dialWith}
-	for _, h := range hosts {
+func newNetPolicy(mode WaitMode, targets []string) (*netPolicy, error) {
+	m, err := parseWaitMode(mode)
+	if err != nil {
+		return nil, err
+	}
+	p := &netPolicy{mode: m, local: isLocalAddr, lookup: lookupAddrs, connect: dialWith}
+	if m == WaitModeOpen {
+		return p, nil // the rules are unused, and an invalid one must not fail startup
+	}
+	if m == WaitModeBlock {
+		// The rule list is the whole point of the mode: "*" would refuse
+		// every address, this host's own included, which local already
+		// means better. A name would have to be resolved to learn what to
+		// refuse.
+		for _, h := range targets {
+			h = strings.TrimSpace(h)
+			switch {
+			case h == "*":
+				return nil, fmt.Errorf("--wait-mode=block: --wait-targets * refuses every destination; use --wait-mode local for this host only")
+			case h != "" && !strings.Contains(h, "/"):
+				if _, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")); err != nil && hostName(h) {
+					return nil, fmt.Errorf("--wait-mode=block: %q is a host name, which needs a lookup to refuse: give its address or a CIDR", h)
+				}
+			}
+		}
+	}
+	for _, h := range targets {
 		h = strings.TrimSpace(h)
 		switch {
 		case h == "":
@@ -53,7 +132,7 @@ func newNetPolicy(hosts []string) (*netPolicy, error) {
 		case strings.Contains(h, "/"):
 			pfx, err := netip.ParsePrefix(h)
 			if err != nil {
-				return nil, badWaitHost(h)
+				return nil, badWaitTarget(h)
 			}
 			p.nets = append(p.nets, unmapPrefix(pfx.Masked()))
 		default:
@@ -61,25 +140,25 @@ func newNetPolicy(hosts []string) (*netPolicy, error) {
 				if ip.Zone() != "" {
 					// A rule matches an address on every interface, so
 					// fe80::1%eth0 would allow more than it says.
-					return nil, fmt.Errorf("--wait-hosts: %q has an IPv6 zone: write the address without it (it then matches on every interface)", h)
+					return nil, fmt.Errorf("--wait-targets: %q has an IPv6 zone: write the address without it (it then matches on every interface)", h)
 				}
 				ip = plainAddr(ip)
 				p.nets = append(p.nets, netip.PrefixFrom(ip, ip.BitLen()))
 			} else if hostName(h) {
 				if numericEnd(h) {
-					return nil, fmt.Errorf("--wait-hosts: %q looks like a mistyped IP address: a host name's last label cannot be all digits", h)
+					return nil, fmt.Errorf("--wait-targets: %q looks like a mistyped IP address: a host name's last label cannot be all digits", h)
 				}
 				p.names = append(p.names, lowerASCII(h))
 			} else {
-				return nil, badWaitHost(h)
+				return nil, badWaitTarget(h)
 			}
 		}
 	}
 	return p, nil
 }
 
-func badWaitHost(h string) error {
-	return fmt.Errorf("--wait-hosts: %q is not an IP address, a CIDR, a host name (without a port) or *", h)
+func badWaitTarget(h string) error {
+	return fmt.Errorf("--wait-targets: %q is not an IP address, a CIDR, a host name (without a port) or *", h)
 }
 
 // hostName reports whether s looks like a DNS name: dot-separated labels of
@@ -258,26 +337,35 @@ func dialWith(ctx context.Context, d *net.Dialer, network, addr string) (net.Con
 	return d.DialContext(ctx, network, addr)
 }
 
+// allowedIP reports whether the policy allows ip.
 func (p *netPolicy) allowedIP(ip netip.Addr) bool {
-	if p.any {
+	if p.mode == WaitModeOpen || p.any && p.mode == WaitModeAllow {
 		return true
 	}
 	// A rule matches an address whatever its zone. local gets the zone: it
 	// names the interface whose address this must be.
-	plain := plainAddr(ip)
-	for _, n := range p.nets {
-		if n.Contains(plain) {
-			return true
-		}
+	rule := false
+	if p.mode != WaitModeLocal { // in block the rules refuse, they do not allow
+		plain := plainAddr(ip)
+		rule = slices.ContainsFunc(p.nets, func(n netip.Prefix) bool { return n.Contains(plain) })
 	}
-	return p.local(ip.Unmap())
+	if p.mode == WaitModeBlock {
+		return !rule && p.local(ip.Unmap())
+	}
+	return rule || p.local(ip.Unmap())
 }
 
 // openWorld reports whether the policy allows a destination that is not
 // this host.
 func (p *netPolicy) openWorld() bool {
-	if p.any {
+	if p.mode == WaitModeOpen || p.mode == WaitModeBlock {
 		return true
+	}
+	if p.mode == WaitModeLocal {
+		return false // the rules are parsed but unused
+	}
+	if p.any {
+		return true // "*" reaches every address
 	}
 	for _, n := range p.names {
 		if n != "localhost" {
@@ -297,21 +385,37 @@ func (p *netPolicy) openWorld() bool {
 	return false
 }
 
-// reach tells the model where port and url may connect.
-func (p *netPolicy) reach() string {
-	if p.any {
-		return "port and url may connect to any host."
-	}
-	s := "port and url connect only to this host (localhost and its own addresses)"
-	var more []string
+// rulesOf returns the policy's rules for a message: an address as itself, a
+// CIDR as written, and a name as it is.
+func (p *netPolicy) rulesOf() []string {
+	var out []string
 	for _, n := range p.nets {
 		if n.IsSingleIP() {
-			more = append(more, n.Addr().String())
+			out = append(out, n.Addr().String())
 		} else {
-			more = append(more, n.String())
+			out = append(out, n.String())
 		}
 	}
-	if more = append(more, p.names...); len(more) > 0 {
+	return append(out, p.names...)
+}
+
+// reach tells the model where port and url may connect.
+func (p *netPolicy) reach() string {
+	switch {
+	case p.mode == WaitModeOpen || p.mode == WaitModeAllow && p.any:
+		return "port and url may connect to any host."
+	case p.mode == WaitModeLocal && len(p.nets)+len(p.names) > 0:
+		// Rules set without the mode are the common upgrade: say they are
+		// not used, rather than let them look obeyed.
+		return "port and url connect only to this host (localhost and its own addresses); " +
+			"targets are set but unused until --wait-mode is allow, and any other destination " +
+			"is refused at once."
+	case p.mode == WaitModeBlock:
+		return "port and url may connect to any host except " + strings.Join(p.rulesOf(), ", ") +
+			", which win even over this host's own addresses; any other destination is fine."
+	}
+	s := "port and url connect only to this host (localhost and its own addresses)"
+	if more := p.rulesOf(); len(more) > 0 {
 		s += " and to " + strings.Join(more, ", ")
 	}
 	return s + "; any other destination is refused at once."
@@ -322,6 +426,7 @@ type blockedError struct {
 	name     string     // the host name asked for, if any
 	ip       netip.Addr // else the address
 	redirect bool       // a redirect's target, which the server chose: not named
+	mode     WaitMode   // the policy's mode, which shapes the advice
 }
 
 func (e *blockedError) Error() string {
@@ -335,8 +440,18 @@ func (e *blockedError) Error() string {
 	if e.redirect {
 		msg = "redirected to a destination that is not allowed"
 	}
-	return msg + ": wait_for port and url connect only to this host " +
-		"(loopback and its own addresses) and to what the operator allows with --wait-hosts"
+	switch e.mode {
+	case WaitModeOpen:
+		return msg + ": wait_for port and url may connect to any host"
+	case WaitModeBlock:
+		return msg + ": wait_for port and url may connect to any host but the ones --wait-targets " +
+			"lists, so this one is listed there; take it out to reach it"
+	default:
+		return msg + ": wait_for port and url connect only to this host " +
+			"(loopback and its own addresses) and to what the operator allows with --wait-targets; " +
+			"to reach it, the operator can add it to --wait-targets (GOMCP_WAIT_TARGETS) and run with " +
+			"--wait-mode allow, or turn the rules off with --wait-mode open"
+	}
 }
 
 // asBlocked returns the *blockedError in err's chain, or nil.
@@ -377,7 +492,9 @@ func (p *netPolicy) dial(ctx context.Context, network, addr string, timeout time
 	// letters: the name looked up is the name allowed. With a trailing dot
 	// it is another DNS name (looked up without the search domains), and a
 	// name with other than ASCII characters never matches.
-	trusted := p.any || name != "" && slices.Contains(p.names, lowerASCII(name))
+	// A name rule is a rule of the allow mode only: in block a name is
+	// allowed only if every address it resolves to is (each is checked).
+	trusted := p.any || p.mode == WaitModeAllow && name != "" && slices.Contains(p.names, lowerASCII(name))
 	var allowed []netip.Addr
 	for _, ip := range ips {
 		if trusted || p.allowedIP(ip) {
@@ -385,7 +502,7 @@ func (p *netPolicy) dial(ctx context.Context, network, addr string, timeout time
 		}
 	}
 	if len(allowed) == 0 {
-		return nil, &blockedError{name: name, ip: ips[0]}
+		return nil, &blockedError{name: name, ip: ips[0], mode: p.mode}
 	}
 	d := net.Dialer{}
 	if !trusted {
@@ -435,10 +552,10 @@ func dialShare(ctx context.Context, n int) (context.Context, context.CancelFunc)
 func (p *netPolicy) control(_, address string, _ syscall.RawConn) error {
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
-		return &blockedError{name: address}
+		return &blockedError{name: address, mode: p.mode}
 	}
 	if !p.allowedIP(ap.Addr()) {
-		return &blockedError{ip: ap.Addr()}
+		return &blockedError{ip: ap.Addr(), mode: p.mode}
 	}
 	return nil
 }

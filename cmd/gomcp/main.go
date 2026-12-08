@@ -117,18 +117,18 @@ Run "gomcp serve -h" for the serve flags and their GOMCP_* variables.
 
 // options are the serve flags.
 type options struct {
-	http, token, tokenFile, allowedHosts, tlsCert, tlsKey   string
-	name, instructions, instructionsFile, instructionsExtra string
-	shell, disable, logLevel, waitHosts                     string
-	mode, workspaceDir                                      string
-	readOnly, sudo                                          bool
-	backgroundOnTimeout                                     bool
-	auditRequired, auditAllHosts, auditLogDetails           bool
-	maxOutput                                               int
-	defaultTimeout, maxTimeout                              time.Duration
-	waitTimeout, waitMaxTimeout                             time.Duration
-	jobTimeout, jobMaxTimeout                               time.Duration
-	sessionIdle                                             time.Duration
+	http, token, tokenFile, allowedHosts, tlsCert, tlsKey      string
+	name, instructions, instructionsFile, instructionsExtra    string
+	shell, disable, logLevel, waitTargets, waitAlias, waitMode string
+	mode, workspaceDir                                         string
+	readOnly, sudo                                             bool
+	backgroundOnTimeout                                        bool
+	auditRequired, auditAllHosts, auditLogDetails              bool
+	maxOutput                                                  int
+	defaultTimeout, maxTimeout                                 time.Duration
+	waitTimeout, waitMaxTimeout                                time.Duration
+	jobTimeout, jobMaxTimeout                                  time.Duration
+	sessionIdle                                                time.Duration
 	state
 }
 
@@ -255,7 +255,9 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.disable, "disable", "GOMCP_DISABLE", "", "comma-separated tools to turn off")
 	str(&o.mode, "mode", "GOMCP_MODE", tools.ModeStateless, "stateless: every call stands alone; stateful: agents open a session with session_start and pass its id to every tool, and the session keeps a workspace, the working directory and exported variables")
 	str(&o.workspaceDir, "workspace-dir", "GOMCP_WORKSPACE_DIR", "", "stateful mode: directory each session's workspace is created in, <dir>/<session id> (default ~/gomcp-workspaces)")
-	str(&o.waitHosts, "wait-hosts", "GOMCP_WAIT_HOSTS", "", "comma-separated destinations wait_for port and url may reach besides this host: IP addresses, CIDRs, host names or * for any (default: this host only)")
+	str(&o.waitMode, "wait-mode", "GOMCP_WAIT_MODE", string(tools.WaitModeLocal), "where wait_for port and url may connect: local (this host only), allow (this host and --wait-targets), block (any host but --wait-targets) or open (any host)")
+	str(&o.waitTargets, "wait-targets", "GOMCP_WAIT_TARGETS", "", "comma-separated destinations wait_for port and url may reach (allow) or not reach (block): IP addresses, CIDRs, host names or * for any")
+	fs.StringVar(&o.waitAlias, "wait-hosts", "", "deprecated alias of --wait-targets (used when --wait-targets is empty)")
 	str(&o.logLevel, "log-level", "GOMCP_LOG_LEVEL", "info", "debug, info, warn or error (logs go to stderr)")
 	str(&o.tmuxSocket, "tmux-socket", "GOMCP_TMUX_SOCKET", "gomcp", "tmux server name (tmux -L) background jobs run on")
 	str(&o.jobBackend, "job-backend", "GOMCP_JOB_BACKEND", "auto", "background jobs run in tmux (attachable, interactive), as plain processes (pipe), or auto: tmux when installed")
@@ -326,7 +328,8 @@ func (o *options) toolsConfig(log *slog.Logger) tools.Config {
 		TmuxSocket:          o.tmuxSocket,
 		JobBackend:          o.jobBackend,
 		Logger:              log,
-		WaitHosts:           splitList(o.waitHosts),
+		WaitMode:            tools.WaitMode(o.waitMode),
+		WaitTargets:         splitList(o.waitTargets),
 		Mode:                strings.TrimSpace(o.mode),
 		WorkspaceDir:        o.workspaceDir,
 		SessionIdle:         o.sessionIdle,
@@ -335,6 +338,26 @@ func (o *options) toolsConfig(log *slog.Logger) tools.Config {
 		AuditAllHosts:   o.auditAllHosts,
 		AuditLogDetails: o.auditLogDetails,
 	}
+}
+
+// takeWaitTargets settles --wait-targets against its deprecated alias
+// --wait-hosts (GOMCP_WAIT_HOSTS) and returns a warning when the alias is
+// used, so a gomcp.env from before the rename keeps working while saying so.
+// It writes the result to o.waitTargets, so call it before toolsConfig.
+func (o *options) takeWaitTargets() string {
+	alias := strings.TrimSpace(o.waitAlias)
+	if alias == "" {
+		alias = strings.TrimSpace(os.Getenv("GOMCP_WAIT_HOSTS"))
+	}
+	const dep = "--wait-hosts (GOMCP_WAIT_HOSTS) is now --wait-targets (GOMCP_WAIT_TARGETS)"
+	switch {
+	case alias == "":
+		return ""
+	case strings.TrimSpace(o.waitTargets) != "":
+		return dep + "; both are set, so --wait-targets wins"
+	}
+	o.waitTargets = alias
+	return dep + "; it still works, but the name is deprecated"
 }
 
 func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
@@ -357,6 +380,7 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	if err := o.checkEnv(fs); err != nil {
 		return err
 	}
+	waitDeprecated := o.takeWaitTargets()
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(o.logLevel)); err != nil {
 		return fmt.Errorf("--log-level: %w", err)
@@ -365,6 +389,9 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
 	for _, w := range o.envWarnings(fs) {
 		log.Warn(w)
+	}
+	if waitDeprecated != "" {
+		log.Warn(waitDeprecated)
 	}
 
 	// systemd's LoadCredential (247+) hands the root-only token and DSN
@@ -387,8 +414,11 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	}
 
 	cfg := o.toolsConfig(log)
-	if err := tools.CheckWaitHosts(cfg.WaitHosts); err != nil {
+	if err := tools.CheckWaitRules(cfg.WaitMode, cfg.WaitTargets); err != nil {
 		return err
+	}
+	if w := waitTargetsUnused(cfg); w != "" {
+		log.Warn(w)
 	}
 	if err := o.checkDataDir(fs); err != nil {
 		return err
@@ -539,9 +569,15 @@ func cmdTools(args []string, stdout, stderr io.Writer) error {
 	for _, w := range o.envWarnings(fs) {
 		fmt.Fprintln(stderr, "gomcp: warning:", w)
 	}
+	if w := o.takeWaitTargets(); w != "" {
+		fmt.Fprintln(stderr, "gomcp: warning:", w)
+	}
 	cfg := o.toolsConfig(nil)
-	if err := tools.CheckWaitHosts(cfg.WaitHosts); err != nil {
+	if err := tools.CheckWaitRules(cfg.WaitMode, cfg.WaitTargets); err != nil {
 		return err
+	}
+	if w := waitTargetsUnused(cfg); w != "" {
+		fmt.Fprintln(stderr, "gomcp: warning:", w)
 	}
 	if !o.auditOff() {
 		cfg.Audit = listOnlyAudit{} // audit_log is listed as enabled
@@ -668,4 +704,16 @@ func envInt(key string, def int) int {
 		return n
 	}
 	return def
+}
+
+// waitTargetsUnused warns about --wait-targets rules that nothing uses: with
+// --wait-mode local (the default) they are read but ignored, so an operator
+// who set them, without the mode, would otherwise watch waits fail with no
+// clue in the log.
+func waitTargetsUnused(cfg tools.Config) string {
+	if len(cfg.WaitTargets) == 0 || cfg.WaitMode != tools.WaitModeLocal {
+		return ""
+	}
+	return "--wait-targets is set but --wait-mode is local, so the rules are not used: " +
+		"set --wait-mode allow to reach them (or block to reach all but them)"
 }

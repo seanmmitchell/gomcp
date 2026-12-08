@@ -85,7 +85,8 @@ func TestEnvDefaults(t *testing.T) {
 	t.Setenv("GOMCP_READ_ONLY", "yes")
 	t.Setenv("GOMCP_DISABLE", "journal, list_packages")
 	t.Setenv("GOMCP_MAX_OUTPUT", "5000")
-	t.Setenv("GOMCP_WAIT_HOSTS", "192.0.2.0/24, db.example.com")
+	t.Setenv("GOMCP_WAIT_TARGETS", "192.0.2.0/24, db.example.com")
+	t.Setenv("GOMCP_WAIT_MODE", "allow")
 	var o options
 	fs := flagSet("serve", &o, &bytes.Buffer{})
 	if err := fs.Parse([]string{"--max-output", "7000"}); err != nil {
@@ -93,7 +94,7 @@ func TestEnvDefaults(t *testing.T) {
 	}
 	cfg := o.toolsConfig(nil)
 	if !cfg.ReadOnly || len(cfg.Disabled) != 2 || cfg.Disabled[1] != "list_packages" || cfg.MaxOutput != 7000 ||
-		len(cfg.WaitHosts) != 2 || cfg.WaitHosts[1] != "db.example.com" {
+		len(cfg.WaitTargets) != 2 || cfg.WaitTargets[1] != "db.example.com" || cfg.WaitMode != tools.WaitModeAllow {
 		t.Errorf("config from env and flags = %+v", cfg)
 	}
 }
@@ -101,12 +102,71 @@ func TestEnvDefaults(t *testing.T) {
 func TestWaitHostsFlag(t *testing.T) {
 	for _, cmd := range []string{"tools", "serve"} {
 		code, _, errOut := runArgs(cmd, "--audit-db", "off", "--wait-hosts", "192.0.2.0/24,a b")
-		if code != 1 || !strings.Contains(errOut, "--wait-hosts") {
+		if code != 1 || !strings.Contains(errOut, "--wait-targets") {
 			t.Errorf("%s with a bad --wait-hosts: %d %q", cmd, code, errOut)
 		}
 	}
 	if code, _, errOut := runArgs("tools", "--wait-hosts", "192.0.2.0/24,db.example.com,*"); code != 0 {
 		t.Errorf("tools with a good --wait-hosts: %d %q", code, errOut)
+	}
+	// The old name still works and says it is one.
+	_, _, errOut := runArgs("tools", "--wait-hosts", "192.0.2.0/24")
+	if !strings.Contains(errOut, "deprecated") || !strings.Contains(errOut, "--wait-targets") {
+		t.Errorf("no deprecation warning for --wait-hosts: %q", errOut)
+	}
+	// --wait-targets wins over it when both are given.
+	var o options
+	fs := flagSet("tools", &o, &bytes.Buffer{})
+	if err := fs.Parse([]string{"--wait-hosts", "192.0.2.1", "--wait-targets", "198.51.100.7"}); err != nil {
+		t.Fatal(err)
+	}
+	o.takeWaitTargets()
+	if o.waitTargets != "198.51.100.7" {
+		t.Errorf("targets with both flags = %q", o.waitTargets)
+	}
+}
+
+// Failures only: a valid "serve" runs until its context ends, which for
+// runArgs is never.
+func TestWaitModeFlag(t *testing.T) {
+	for _, cmd := range []string{"tools", "serve"} {
+		if code, _, errOut := runArgs(cmd, "--audit-db", "off", "--wait-mode", "sometimes"); code != 1 ||
+			!strings.Contains(errOut, "--wait-mode") || !strings.Contains(errOut, "allow") {
+			t.Errorf("%s with a bad --wait-mode: %d %q", cmd, code, errOut)
+		}
+		// In block a name would have to be resolved to be refused.
+		if code, _, errOut := runArgs(cmd, "--audit-db", "off", "--wait-mode", "block", "--wait-targets", "db.example.com"); code != 1 ||
+			!strings.Contains(errOut, "host name") {
+			t.Errorf("%s with a name in block: %d %q", cmd, code, errOut)
+		}
+	}
+	for _, args := range [][]string{
+		{"tools"},
+		{"tools", "--wait-mode", "allow", "--wait-targets", "192.0.2.0/24,db.example.com,*"},
+		{"tools", "--wait-mode", "block", "--wait-targets", "169.254.169.254,10.0.0.0/8"},
+		{"tools", "--wait-mode", "open", "--wait-targets", "a b"}, // unused, so unchecked
+	} {
+		if code, _, errOut := runArgs(append(args, "--audit-db", "off")...); code != 0 {
+			t.Errorf("%v: %d %q", args, code, errOut)
+		}
+	}
+	// The mode comes from its variable, and is read apart from case.
+	t.Setenv("GOMCP_WAIT_MODE", "OPEN")
+	if code, _, errOut := runArgs("tools", "--audit-db", "off"); code != 0 {
+		t.Errorf("GOMCP_WAIT_MODE=OPEN: %d %q", code, errOut)
+	}
+}
+
+// TestWaitTargetsUnused: rules a mode ignores are warned about at startup,
+// since the waits then fail as if they were unset.
+func TestWaitTargetsUnused(t *testing.T) {
+	if code, _, errOut := runArgs("tools", "--audit-db", "off", "--wait-targets", "192.0.2.0/24"); code != 0 ||
+		!strings.Contains(errOut, "--wait-mode allow") {
+		t.Errorf("rules without a mode: %d %q", code, errOut)
+	}
+	if code, _, errOut := runArgs("tools", "--audit-db", "off", "--wait-targets", "192.0.2.0/24", "--wait-mode", "allow"); code != 0 ||
+		strings.Contains(errOut, "not used") {
+		t.Errorf("rules in allow: %d %q", code, errOut)
 	}
 }
 

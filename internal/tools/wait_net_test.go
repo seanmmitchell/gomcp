@@ -51,7 +51,13 @@ var blackhole = netip.MustParsePrefix("192.0.2.0/24")
 // answer, and dialing any other address fails the test.
 func testPolicy(t *testing.T, hosts []string, remote bool) *netPolicy {
 	t.Helper()
-	p, err := newNetPolicy(hosts)
+	return testPolicyMode(t, WaitModeAllow, hosts, remote)
+}
+
+// testPolicyMode is testPolicy with a mode.
+func testPolicyMode(t *testing.T, mode WaitMode, hosts []string, remote bool) *netPolicy {
+	t.Helper()
+	p, err := newNetPolicy(mode, hosts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,34 +106,80 @@ func ownAddr(t *testing.T) netip.Addr {
 	return netip.Addr{}
 }
 
-func TestWaitHostsParse(t *testing.T) {
+func TestWaitTargetsParse(t *testing.T) {
 	for _, h := range []string{"192.0.2.10", "192.0.2.0/24", "2001:db8::/32", "[2001:db8::1]", "::ffff:198.51.100.0/120",
 		"db.example.com", "DB.Example.com.", "*", " web_1.example.com ", "localhost", "10.example.com", "web1", "node-01.example1", ""} {
-		if err := CheckWaitHosts([]string{h}); err != nil {
+		if err := CheckWaitTargets([]string{h}); err != nil {
 			t.Errorf("%q: %v", h, err)
 		}
 	}
 	for _, h := range []string{"db.example.com:5432", "192.0.2.0/33", "*.example.com", "http://example.com", "-db.example.com", "a..b", "a b", "fe80::%eth0/10"} {
-		if err := CheckWaitHosts([]string{"192.0.2.1", h}); err == nil || !strings.Contains(err.Error(), "--wait-hosts") {
+		if err := CheckWaitTargets([]string{"192.0.2.1", h}); err == nil || !strings.Contains(err.Error(), "--wait-targets") {
 			t.Errorf("%q: accepted (%v)", h, err)
 		}
 	}
 	// A rule matches an address on every interface, so one with a zone
 	// would allow more than it says: refused, naming the zone.
 	for _, h := range []string{"fe80::1%eth0", "[fe80::1%2]", "::ffff:192.0.2.1%eth0"} {
-		if err := CheckWaitHosts([]string{h}); err == nil || !strings.Contains(err.Error(), "--wait-hosts") || !strings.Contains(err.Error(), "zone") {
+		if err := CheckWaitTargets([]string{h}); err == nil || !strings.Contains(err.Error(), "--wait-targets") || !strings.Contains(err.Error(), "zone") {
 			t.Errorf("%q: %v, want refused for its zone", h, err)
 		}
 	}
 	// A host name's last label cannot be all digits, so these are IPv4
 	// addresses netip refuses, not names to trust whatever they resolve to.
 	for _, h := range []string{"192.168.1.300", "010.0.0.1", "10.0.0.010", "10.1", "10.1.", "2130706433", "0x7f.1"} {
-		if err := CheckWaitHosts([]string{h}); err == nil || !strings.Contains(err.Error(), "--wait-hosts") || !strings.Contains(err.Error(), "mistyped IP address") {
+		if err := CheckWaitTargets([]string{h}); err == nil || !strings.Contains(err.Error(), "--wait-targets") || !strings.Contains(err.Error(), "mistyped IP address") {
 			t.Errorf("%q: %v, want refused as a mistyped IP address", h, err)
 		}
 	}
 }
 
+// TestWaitModeParse: the mode is read apart from case and space, empty is
+// local, and anything else is refused naming the modes.
+func TestWaitModeParse(t *testing.T) {
+	for _, c := range []struct {
+		in   WaitMode
+		want WaitMode
+	}{{"", WaitModeLocal}, {" ", WaitModeLocal}, {"local", WaitModeLocal}, {"LOCAL", WaitModeLocal},
+		{"Allow", WaitModeAllow}, {" block ", WaitModeBlock}, {"open", WaitModeOpen}} {
+		p, err := newNetPolicy(c.in, nil)
+		if err != nil {
+			t.Errorf("%q: %v", c.in, err)
+			continue
+		}
+		if p.mode != c.want {
+			t.Errorf("%q: mode %q, want %q", c.in, p.mode, c.want)
+		}
+	}
+	for _, m := range []WaitMode{"any", "deny", "allowlist", "Local,allow"} {
+		err := CheckWaitMode(m)
+		if err == nil || !strings.Contains(err.Error(), "--wait-mode") || !strings.Contains(err.Error(), "open") {
+			t.Errorf("%q: %v, want refused naming the modes", m, err)
+		}
+	}
+	// The rules of an open policy are unused, so even invalid ones pass.
+	if _, err := newNetPolicy(WaitModeOpen, []string{"a b", "db.example.com:1"}); err != nil {
+		t.Errorf("open with bad rules: %v", err)
+	}
+	// In block, "*" would refuse this host too, and a name would have to be
+	// resolved to know what to refuse.
+	if err := CheckWaitRules(WaitModeBlock, []string{"*"}); err == nil || !strings.Contains(err.Error(), "local") {
+		t.Errorf("block with *: %v, want refused", err)
+	}
+	for _, h := range []string{"db.example.com", "localhost", "10.1"} {
+		if err := CheckWaitRules(WaitModeBlock, []string{h}); err == nil || !strings.Contains(err.Error(), "host name") {
+			t.Errorf("block with %q: %v, want refused as a name", h, err)
+		}
+	}
+	for _, h := range []string{"192.0.2.10", "192.0.2.0/24", "2001:db8::/32", "[2001:db8::1]", ""} {
+		if err := CheckWaitRules(WaitModeBlock, []string{h}); err != nil {
+			t.Errorf("block with %q: %v", h, err)
+		}
+	}
+}
+
+// TestNetPolicyAllowedIP: this host is always allowed, and the rules decide
+// the rest: they allow in allow, and refuse in block.
 func TestNetPolicyAllowedIP(t *testing.T) {
 	for _, c := range []struct {
 		hosts []string
@@ -155,7 +207,7 @@ func TestNetPolicyAllowedIP(t *testing.T) {
 		{[]string{"*"}, "169.254.169.254", true},
 		{[]string{"metadata.example.com"}, "169.254.169.254", false}, // a name allows the name, not an address
 	} {
-		p, err := newNetPolicy(c.hosts)
+		p, err := newNetPolicy(WaitModeAllow, c.hosts)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -165,7 +217,7 @@ func TestNetPolicyAllowedIP(t *testing.T) {
 	}
 	// This host's own addresses are allowed by default.
 	own := ownAddr(t)
-	if p, _ := newNetPolicy(nil); !p.allowedIP(own) {
+	if p, _ := newNetPolicy(WaitModeAllow, nil); !p.allowedIP(own) {
 		t.Errorf("own address %s is not allowed", own)
 	}
 }
@@ -183,7 +235,7 @@ func TestNetPolicyOpenWorld(t *testing.T) {
 		{[]string{"*"}, true},
 		{[]string{"0.0.0.0/0"}, true},
 	} {
-		p, err := newNetPolicy(c.hosts)
+		p, err := newNetPolicy(WaitModeAllow, c.hosts)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -193,21 +245,26 @@ func TestNetPolicyOpenWorld(t *testing.T) {
 	}
 }
 
-// TestWaitForAnnotations: wait_for is read-only, and open world only when
-// --wait-hosts lets it reach more than this host.
+// TestWaitForAnnotations: wait_for is read-only, and open world only where
+// the mode lets it reach more than this host.
 func TestWaitForAnnotations(t *testing.T) {
 	for _, c := range []struct {
+		mode  WaitMode
 		hosts []string
 		open  bool
 		desc  string
 	}{
-		{nil, false, "connect only to this host"},
-		{[]string{"127.0.0.0/8"}, false, "and to 127.0.0.0/8"},
-		{[]string{"192.0.2.0/24", "db.example.com"}, true, "and to 192.0.2.0/24, db.example.com"},
-		{[]string{"198.51.100.7"}, true, "and to 198.51.100.7;"},
-		{[]string{"*"}, true, "may connect to any host"},
+		{WaitModeLocal, nil, false, "connect only to this host"},
+		{WaitModeLocal, []string{"192.0.2.0/24"}, false, "connect only to this host"},
+		{WaitModeAllow, []string{"127.0.0.0/8"}, false, "and to 127.0.0.0/8"},
+		{WaitModeAllow, []string{"192.0.2.0/24", "db.example.com"}, true, "and to 192.0.2.0/24, db.example.com"},
+		{WaitModeAllow, []string{"198.51.100.7"}, true, "and to 198.51.100.7;"},
+		{WaitModeAllow, []string{"*"}, true, "may connect to any host"},
+		{WaitModeBlock, []string{"169.254.169.254"}, true, "any host except 169.254.169.254"},
+		{WaitModeBlock, []string{"169.254.169.254", "fd00:ec2::254/128"}, true, "which win even over this host's own addresses"},
+		{WaitModeOpen, nil, true, "may connect to any host"},
 	} {
-		res, err := connect(t, Config{WaitHosts: c.hosts}).ListTools(context.Background(), nil)
+		res, err := connect(t, Config{WaitMode: c.mode, WaitTargets: c.hosts}).ListTools(context.Background(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -218,14 +275,14 @@ func TestWaitForAnnotations(t *testing.T) {
 			}
 		}
 		if tool == nil || tool.Annotations == nil {
-			t.Fatalf("%v: wait_for or its annotations missing", c.hosts)
+			t.Fatalf("%s %v: wait_for or its annotations missing", c.mode, c.hosts)
 		}
 		a := tool.Annotations
 		if !a.ReadOnlyHint || a.OpenWorldHint == nil || *a.OpenWorldHint != c.open {
-			t.Errorf("%v: annotations %+v, want read-only and open world %v", c.hosts, a, c.open)
+			t.Errorf("%s %v: annotations %+v, want read-only and open world %v", c.mode, c.hosts, a, c.open)
 		}
 		if !strings.Contains(tool.Description, c.desc) {
-			t.Errorf("%v: description lacks %q: %s", c.hosts, c.desc, tool.Description)
+			t.Errorf("%s %v: description lacks %q: %s", c.mode, c.hosts, c.desc, tool.Description)
 		}
 	}
 }
@@ -247,8 +304,8 @@ func TestWaitForBlocksOtherHosts(t *testing.T) {
 	} {
 		args["timeout"] = 5
 		out, isErr := call(t, cs, "wait_for", args)
-		if !isErr || !strings.Contains(out, "is not an allowed destination") || !strings.Contains(out, "--wait-hosts") {
-			t.Errorf("wait_for(%v) = %q (error %v), want refused naming --wait-hosts", args, out, isErr)
+		if !isErr || !strings.Contains(out, "is not an allowed destination") || !strings.Contains(out, "--wait-targets") {
+			t.Errorf("wait_for(%v) = %q (error %v), want refused naming --wait-targets", args, out, isErr)
 		}
 	}
 	if d := time.Since(start); d > 5*time.Second {
@@ -286,8 +343,8 @@ func TestWaitBlocksMetadata(t *testing.T) {
 	} {
 		check := portOrURL(t, in, pol)
 		got, seen, err := check(context.Background())
-		if got || asBlocked(err) == nil || !strings.Contains(err.Error(), "--wait-hosts") {
-			t.Errorf("%+v: %v, %q, %v; want refused naming --wait-hosts", in, got, seen, err)
+		if got || asBlocked(err) == nil || !strings.Contains(err.Error(), "--wait-targets") {
+			t.Errorf("%+v: %v, %q, %v; want refused naming --wait-targets", in, got, seen, err)
 		}
 	}
 }
@@ -345,6 +402,12 @@ func TestNetPolicyControl(t *testing.T) {
 	}
 	if asBlocked(err) == nil || looks.Load() != 2 {
 		t.Errorf("dial with the address refused on the socket: %v (%d checks), want refused", err, looks.Load())
+	}
+	// In block the rules are checked on the connecting socket too, so a name
+	// whose other addresses were allowed cannot slip this one through.
+	p = testPolicyMode(t, WaitModeBlock, []string{"127.0.0.0/8"}, false)
+	if err := p.control("tcp4", "127.0.0.1:80", nil); asBlocked(err) == nil || !strings.Contains(err.Error(), "--wait-targets") {
+		t.Errorf("block control(127.0.0.1) = %v, want refused", err)
 	}
 }
 
@@ -643,6 +706,47 @@ func TestWaitForPortWithoutHost(t *testing.T) {
 	contains(t, out, "port 127.0.0.1:"+port+" open: yes")
 }
 
+// TestWaitForModes: each mode decides through the tool itself. 192.0.2.10 is
+// a documentation address: allowed means it is dialed and times out, refused
+// means the wait fails at once without one.
+func TestWaitForModes(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	loop := ln.Addr().String()
+	const remote = "192.0.2.10:22"
+	for _, c := range []struct {
+		mode  WaitMode
+		hosts []string
+		port  string
+		ok    bool // allowed: not refused at once
+	}{
+		{WaitModeLocal, nil, loop, true},
+		{WaitModeLocal, []string{"192.0.2.0/24"}, remote, false}, // rules unused
+		{WaitModeLocal, []string{"192.0.2.0/24"}, loop, true},
+		{WaitModeAllow, []string{"192.0.2.0/24"}, remote, true},
+		{WaitModeAllow, []string{"10.0.0.0/8"}, remote, false},
+		{WaitModeAllow, []string{"10.0.0.0/8"}, loop, true}, // this host always
+		{WaitModeBlock, nil, loop, true},
+		{WaitModeBlock, []string{"10.0.0.0/8"}, loop, true},
+		{WaitModeBlock, []string{"127.0.0.0/8"}, loop, false},
+		{WaitModeOpen, nil, remote, true},
+		{WaitModeOpen, []string{"169.254.169.254"}, remote, true}, // rules unused
+	} {
+		cs := connect(t, Config{WaitMode: c.mode, WaitTargets: c.hosts})
+		out, isErr := call(t, cs, "wait_for", map[string]any{"port": c.port, "timeout": 3})
+		refused := isErr && strings.Contains(out, "is not an allowed destination")
+		switch {
+		case c.ok && refused:
+			t.Errorf("%s %v %s: %q, want allowed", c.mode, c.hosts, c.port, out)
+		case !c.ok && !refused:
+			t.Errorf("%s %v %s: %q (error %v), want refused", c.mode, c.hosts, c.port, out, isErr)
+		}
+	}
+}
+
 // TestWaitForOwnAddress: the addresses of this host's interfaces are
 // allowed by default.
 func TestWaitForOwnAddress(t *testing.T) {
@@ -721,6 +825,52 @@ func TestNetPolicyRules(t *testing.T) {
 				t.Errorf("%v %s %s: %v, %q, %v; want blocked", c.hosts, mode, c.host, got, seen, err)
 			case !want && strings.Contains(err.Error(), "169.254"):
 				t.Errorf("%v %s %s: %v tells what the name resolves to", c.hosts, mode, c.host, err)
+			}
+		}
+	}
+}
+
+// TestNetPolicyBlock: block allows anything but its rules, which win even
+// over this host's own addresses, and a name only when every address it
+// resolves to is allowed. A name cannot be a rule itself (see
+// TestWaitModeParse), so only its addresses can refuse it.
+func TestNetPolicyBlock(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("hello")) }))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	port := u.Port()
+	for _, c := range []struct {
+		hosts []string
+		host  string
+		ok    bool
+	}{
+		{nil, "127.0.0.1", true}, // ruled out nothing: anything goes
+		{[]string{"192.0.2.0/24"}, "127.0.0.1", true},
+		{[]string{"127.0.0.0/8"}, "127.0.0.1", false},
+		{[]string{"127.0.0.1"}, "127.0.0.1", false},
+		{[]string{"::ffff:127.0.0.0/104"}, "127.0.0.1", false},
+		// app.example.com resolves to 127.0.0.1, which the rule refuses.
+		{[]string{"127.0.0.1"}, "app.example.com", false},
+		{[]string{"192.0.2.0/24"}, "app.example.com", true},
+		// A name is allowed only if every address it has is.
+		{[]string{"127.0.0.1"}, "mixed.example.com", false},
+		{[]string{"127.0.0.1"}, "other.example.com", false},
+		{[]string{"192.0.2.0/24"}, "other.example.com", true},
+	} {
+		// Not remote: block lets this host's own addresses through unless a
+		// rule refuses them, which is exactly what is tested here.
+		pol := testPolicyMode(t, WaitModeBlock, c.hosts, false)
+		addr := net.JoinHostPort(c.host, port)
+		for _, check := range []waitCheck{portOrURL(t, waitIn{Port: addr}, pol),
+			portOrURL(t, waitIn{URL: "http://" + addr + "/", Contains: "hello"}, pol)} {
+			got, seen, err := check(context.Background())
+			switch {
+			case c.ok && (!got || err != nil):
+				t.Errorf("%v %s: %v, %q, %v; want allowed", c.hosts, c.host, got, seen, err)
+			case !c.ok && asBlocked(err) == nil:
+				t.Errorf("%v %s: %v, %q, %v; want refused", c.hosts, c.host, got, seen, err)
+			case !c.ok && !strings.Contains(err.Error(), "--wait-targets"):
+				t.Errorf("%v %s: %v does not say what to change", c.hosts, c.host, err)
 			}
 		}
 	}
