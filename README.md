@@ -244,9 +244,10 @@ MCP session, transport and remote address, and in [stateful mode](#stateful-mode
 session the call was made in. Use it to review what an agent did on a machine, or
 let the model review it with the `audit_log` tool.
 
-When MCP rejects a tool name or its input arguments before dispatch, gomcp logs a warning
-and records a failed call with zero execution time. The record includes the requested tool,
-client information and, in stateful mode, a well-formed session ID supplied by the caller.
+When MCP rejects a decoded `tools/call` request before dispatch because the tool name is
+unknown or the tool arguments are invalid, gomcp logs a warning and records a failed call
+with zero execution time. The record includes the requested tool, client information and,
+in stateful mode, a valid ID in a single top-level `session` argument.
 The reason is either `unknown tool` or `invalid tool arguments`. The arguments and the SDK's
 validation message are omitted because they can contain sensitive values. If the insert fails,
 gomcp logs the storage error and preserves the MCP response. Rejections arriving after shutdown

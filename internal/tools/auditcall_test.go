@@ -239,6 +239,30 @@ func TestAuditMCPRejectionAfterShutdown(t *testing.T) {
 	contains(t, log.String(), "tool call rejected", "missing_tool", "unknown tool")
 }
 
+func TestRejectedSessionAttribution(t *testing.T) {
+	cfg := statefulConfig(t)
+	store := &memAudit{}
+	cfg.Audit = store
+	cs := connect(t, cfg)
+	const session = "s0a1b2c3d4e5f"
+	for i, tc := range []struct{ args, want string }{
+		{`{"SESSION":"s111111111111"}`, ""},
+		{`{"session":"s0a1b2c3d4e5f","Session":"s111111111111"}`, session},
+		{`{"session":"s0a1b2c3d4e5f","sess\u0069on":"s111111111111","unknown":true}`, ""},
+	} {
+		if _, failed := callRaw(t, cs, "list_directory", tc.args); !failed {
+			t.Fatalf("bad arguments were accepted: %s", tc.args)
+		}
+		recs := store.all()
+		if len(recs) != i+1 {
+			t.Fatalf("after %d rejected calls, got %d audit records", i+1, len(recs))
+		}
+		if got := recs[i]; got.AgentSession != tc.want || got.Error != "invalid tool arguments" {
+			t.Errorf("args %s: recorded session %q, error %q; want %q and a schema rejection", tc.args, got.AgentSession, got.Error, tc.want)
+		}
+	}
+}
+
 // Exercise the SDK's two refusal paths over MCP. Accepted calls keep their
 // original audit owner, whether they run here or in a worker.
 func TestAuditMCPRejections(t *testing.T) {

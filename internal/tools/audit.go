@@ -548,9 +548,7 @@ func (r *registry) auditRejections(next mcp.MethodHandler) mcp.MethodHandler {
 		// the category and, in stateful mode, a well-formed session ID.
 		var session string
 		if r.cfg.stateful() {
-			if id := sessionArg(call); validSessionID(id) {
-				session = id
-			}
+			session = rejectedSession(call.Params.Arguments)
 		}
 		tool := clipLine(call.Params.Name, 128)
 		origin := r.origin(call)
@@ -558,6 +556,30 @@ func (r *registry) auditRejections(next mcp.MethodHandler) mcp.MethodHandler {
 		r.cfg.Logger.Warn("tool call rejected", "tool", tool, "reason", reason, "session", session, "client", origin.Client, "remote", origin.Remote)
 		return res, err
 	}
+}
+
+// Rejected arguments did not pass schema validation. Attribute the call
+// only to one exact top-level "session" key. Unmarshalling into a struct
+// would accept different casing and let a duplicate overwrite the first ID.
+func rejectedSession(arguments json.RawMessage) string {
+	dec := json.NewDecoder(bytes.NewReader(arguments))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return ""
+	}
+	var session string
+	var value json.RawMessage
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil || dec.Decode(&value) != nil {
+			return ""
+		}
+		if key == "session" {
+			if session != "" || json.Unmarshal(value, &session) != nil || !validSessionID(session) {
+				return ""
+			}
+		}
+	}
+	return session
 }
 
 func (r *registry) recordRejection(ctx context.Context, origin Invocation, tool, session string, start time.Time, reason string) {
