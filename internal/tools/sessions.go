@@ -265,6 +265,7 @@ func (r *registry) sessionStart(ctx context.Context, in sessionStartIn) (string,
 		return msg + "This server has no shell: the session groups your calls.", nil
 	}
 	msg += "workspace: " + m.Workspace + " (bash starts there; relative paths resolve there)\n"
+	msg += "Jobs and host services are shared across sessions.\n"
 	if !posixShell(r.cfg.Shell) {
 		return msg + fmt.Sprintf("The shell here (%s) is not a POSIX shell: each bash call starts in the session's "+
 			"directory, but a change of directory or environment does not carry over to the next call: do the steps "+

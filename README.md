@@ -481,7 +481,8 @@ claude mcp add my-vm -- ssh -T -o BatchMode=yes my-vm /usr/local/bin/gomcp
 ## Serve HTTP for Open WebUI and other network clients
 
 The HTTP mode serves [streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http)
-at `http://<address>/mcp`. It runs stateless and requires a bearer token on every request.
+at `http://<address>/mcp`. Each request to `/mcp` requires a bearer token.
+The HTTP transport is stateless in both gomcp session modes.
 `/healthz` answers `ok` without a token. While the transport is running, closing the HTTP request cancels its tool call. If the transport
 itself restarts, the execution process can still finish and record the result.
 
@@ -493,6 +494,18 @@ tar xzf gomcp_v0.1.0_linux_amd64.tar.gz && cd gomcp_v0.1.0_linux_amd64
 sudo ./deploy/install.sh --user localadmin --listen 192.0.2.10:8765 --allow 192.0.2.20
 sudo cat /etc/gomcp/token
 ```
+
+On a shared host, set `GOMCP_MODE=stateful` in `/etc/gomcp/gomcp.env`. If the service account
+has no writable home, set `GOMCP_WORKSPACE_DIR=/var/lib/gomcp/workspaces` for shell sessions.
+The stock units create `/var/lib/gomcp` for the service account. On a fresh installation with
+no writable home or configured data directory, also set `GOMCP_DATA_DIR=/var/lib/gomcp`.
+On an existing installation, keep its data directory so its jobs and audit history stay available.
+Let active calls and jobs finish, then run `sudo systemctl restart gomcp-calls.service gomcp.service`
+with the stock units.
+Reconnect and call `session_start` once per independent task. With `bash` enabled, use the returned
+workspace for that task's files. Jobs and host services are shared across sessions. When job tools are enabled,
+`job_list` shows the session that started each job (`-` for a job started without a session).
+Use `audit_log` with `in_session` to find one session's calls when auditing is enabled.
 
 Running it again upgrades the binary and unit. It keeps the token, `/etc/gomcp/gomcp.env` (unless
 `--force`) and the firewall. It warns when a group or others could read the kept token, or its
