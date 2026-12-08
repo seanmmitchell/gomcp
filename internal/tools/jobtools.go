@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -238,16 +239,32 @@ func (r *registry) jobLimit(sec int) (limit time.Duration, note string) {
 
 // waitForRestore keeps the call's private snapshot available until the job
 // has restored it. A close after acknowledgement cannot invalidate the job.
-func (m *jobManager) waitForRestore(ctx context.Context, j jobMeta) error {
+func (m *jobManager) waitForRestore(ctx context.Context, j jobMeta, dir string) error {
 	ready := m.path(j.ID, ".ready")
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	var nextStateCheck time.Time
+	var failure error
 	for {
-		if _, err := os.Stat(ready); err == nil {
+		if marker, err := os.Stat(ready); err == nil {
+			if j.Deadline != nil && (marker.ModTime().After(*j.Deadline) ||
+				j.finishPipeStartup != nil && !time.Now().Before(*j.Deadline)) {
+				return fmt.Errorf("session startup exceeded the job deadline: %w", context.DeadlineExceeded)
+			}
 			return nil
 		} else if !os.IsNotExist(err) {
 			return err
+		}
+		// A close, exit or cancellation may race with the shell writing
+		// the marker. Check for its acknowledgement once more on failure.
+		if failure != nil {
+			return failure
+		}
+		// Explicit close removes the snapshot, even while a login profile
+		// is blocked. An unlimited job could otherwise hold the call forever.
+		if _, err := os.Stat(dir); err != nil {
+			failure = fmt.Errorf("accessing the session startup snapshot: %w", err)
+			continue
 		}
 		// Checking a tmux job can start a process. Poll the marker more
 		// often so a slow login profile does not spawn 20 clients a second.
@@ -255,20 +272,57 @@ func (m *jobManager) waitForRestore(ctx context.Context, j jobMeta) error {
 			nextStateCheck = now.Add(time.Second)
 			state := m.state(ctx, j)
 			if !state.Running && !state.Unknown {
-				// A short job may have signalled and exited after the first stat.
-				if _, err := os.Stat(ready); err == nil {
-					return nil
-				}
-				return fmt.Errorf("ended before restoring its session (%s)", state.Text)
+				failure = fmt.Errorf("ended before restoring its session (%s)", state.Text)
+				continue
 			}
 		}
 
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("waiting for the shell to restore its session: %w", ctx.Err())
+			failure = fmt.Errorf("waiting for the shell to restore its session: %w", ctx.Err())
 		case <-tick.C:
 		}
 	}
+}
+
+// finishStartup owns the job's private restore script after launch. A failed
+// handoff must stop the job before dropping a snapshot it may still need.
+func (m *jobManager) finishStartup(ctx context.Context, j jobMeta, dir string, err error) error {
+	if err == nil {
+		if j.Deadline != nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, *j.Deadline)
+			defer cancel()
+		}
+		err = m.waitForRestore(ctx, j, dir)
+	}
+	if j.finishPipeStartup != nil {
+		var ready string
+		if err == nil {
+			ready = m.path(j.ID, ".ready")
+		}
+		if stopErr := j.finishPipeStartup(ready); stopErr != nil {
+			return fmt.Errorf("background job %d: %w (could not finish startup cleanup, snapshot retained)", j.ID, errors.Join(err, stopErr))
+		}
+	}
+	if err == nil {
+		// The job already consumed the snapshot. A later session sweep
+		// can retry cleanup without reporting a failed launch to the caller.
+		_ = os.RemoveAll(dir)
+		return nil
+	}
+	if j.ID != 0 && j.finishPipeStartup == nil {
+		stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		_, killErr := m.kill(stop, j, "KILL", false)
+		if state := m.state(stop, j); state.Running || state.Unknown {
+			return fmt.Errorf("background job %d: %w (snapshot retained, job status: %s)", j.ID, errors.Join(err, killErr), state.Text)
+		}
+	}
+	if j.ID != 0 {
+		err = fmt.Errorf("background job %d: %w (job_output shows its status and output)", j.ID, err)
+	}
+	return errors.Join(err, os.RemoveAll(dir))
 }
 
 // startBackground is bash with background set.
@@ -289,23 +343,16 @@ func (r *registry) startBackground(ctx context.Context, in bashIn) (string, erro
 		}
 		launch := jobLaunch{session: m.ID}
 		if posixShell(r.cfg.Shell) {
-			startup, err := r.sessions.shellCall(m.ID, r.cfg.DefaultTimeout)
+			startup, err := r.sessions.shellCall(m.ID, startupPrefix)
 			if err != nil {
 				return "", err
 			}
-			defer os.RemoveAll(startup)
+			launch.snapshot = startup
 			launch.argv = func(ready string) []string { return r.sessionArgv(m, in.Command, dir, startup, ready) }
 		} else {
 			launch.vars = sessionVars(m)
 		}
 		j, err = r.jobs.startIn(ctx, in.Command, dir, limit, launch)
-		if err == nil && launch.argv != nil {
-			startup, cancel := context.WithTimeout(ctx, r.cfg.DefaultTimeout)
-			defer cancel()
-			if err := r.jobs.waitForRestore(startup, j); err != nil {
-				return "", fmt.Errorf("background job %d: %w (job_output shows its status and output)", j.ID, err)
-			}
-		}
 	} else {
 		j, err = r.jobs.start(ctx, in.Command, expandPath(in.Cwd), limit)
 	}

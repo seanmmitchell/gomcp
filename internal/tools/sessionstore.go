@@ -304,17 +304,21 @@ func (m sessionMeta) idleLimit(def time.Duration) time.Duration {
 	return max(def, 0)
 }
 
-// callDir makes the directory a foreground bash call of session id writes
-// what it changed to. Its name starts with the call's deadline (Unix
-// seconds), after which sweep, in any process, knows the call is over.
-func (s *sessionStore) callDir(id string, timeout time.Duration) (string, error) {
+const startupPrefix = "startup-"
+
+// Foreground records carry a deadline for compatibility with launchers
+// that did not hold the session's shared activity lock.
+func callDeadline(timeout time.Duration) string {
+	if timeout > 0 {
+		return strconv.FormatInt(time.Now().Add(timeout).Unix(), 10) + "-"
+	}
+	return ""
+}
+
+func (s *sessionStore) callDir(id, prefix string) (string, error) {
 	calls := s.path(id, "calls")
 	if err := os.MkdirAll(calls, 0o700); err != nil {
 		return "", err
-	}
-	prefix := ""
-	if timeout > 0 {
-		prefix = strconv.FormatInt(time.Now().Add(timeout).Unix(), 10) + "-"
 	}
 	return os.MkdirTemp(calls, prefix)
 }
@@ -451,7 +455,7 @@ func (s *sessionStore) list() []sessionMeta {
 // sweep retries cleanup of closed sessions and expires idle ones. Exclusive
 // access protects both the idle decision and the temporary files of active
 // calls. A crashed process automatically releases its shared activity lock.
-func (s *sessionStore) sweep(now time.Time, idle, stale time.Duration, busy func(id string) bool) []string {
+func (s *sessionStore) sweep(now time.Time, idle, stale time.Duration, busy func(sessionMeta) bool) []string {
 	entries, _ := os.ReadDir(s.dir)
 	var expired []string
 	for _, e := range entries {
@@ -502,7 +506,7 @@ func (s *sessionStore) sweep(now time.Time, idle, stale time.Duration, busy func
 
 // sweepIdle runs with exclusive access. Legacy processes do not take the
 // activity lock, so honor their unexpired shell call directories too.
-func (s *sessionStore) sweepIdle(id string, now time.Time, idle, stale time.Duration, busy func(string) bool) (closed, retire bool) {
+func (s *sessionStore) sweepIdle(id string, now time.Time, idle, stale time.Duration, busy func(sessionMeta) bool) (closed, retire bool) {
 	m, err := s.load(id)
 	if err != nil {
 		return false, false
@@ -517,7 +521,9 @@ func (s *sessionStore) sweepIdle(id string, now time.Time, idle, stale time.Dura
 		for _, c := range calls {
 			if callOver(c, now, stale) {
 				_ = os.RemoveAll(s.path(id, "calls", c.Name()))
-			} else {
+			} else if !strings.HasPrefix(c.Name(), startupPrefix) {
+				// A background launch holds the activity lock until handoff.
+				// Its leftover snapshot cannot extend the session's idle limit.
 				running = true
 			}
 		}
@@ -532,14 +538,19 @@ func (s *sessionStore) sweepIdle(id string, now time.Time, idle, stale time.Dura
 		return false, false
 	}
 	if m.Workspace != "" {
-		// A server with another workspace root leaves cleanup to the owner.
-		if _, err := os.Lstat(m.Workspace); !errors.Is(err, os.ErrNotExist) {
-			if err != nil || !s.ownWorkspace(m) || busy != nil && busy(id) {
+		if _, err := os.Stat(s.path(id, "workspace-released")); errors.Is(err, os.ErrNotExist) {
+			if !s.ownWorkspace(m) {
+				// A legacy record may outlive a workspace its owner already removed.
+				if _, err := os.Lstat(m.Workspace); !errors.Is(err, os.ErrNotExist) {
+					return closed, false
+				}
+			} else if busy != nil && busy(m) {
+				return closed, false
+			} else if _, err := s.releaseWorkspace(m); err != nil {
 				return closed, false
 			}
-			if _, err := removeIfEmpty(m.Workspace); err != nil {
-				return closed, false
-			}
+		} else if err != nil {
+			return closed, false
 		}
 	}
 	return closed, m.Closed != nil && limit > 0 && now.Sub(*m.Closed) > limit
@@ -550,6 +561,28 @@ func (s *sessionStore) sweepIdle(id string, now time.Time, idle, stale time.Dura
 // remove (session.json could have been changed to name another).
 func (s *sessionStore) ownWorkspace(m sessionMeta) bool {
 	return m.Workspace != "" && s.workspace != "" && m.Workspace == filepath.Join(s.workspace, m.ID)
+}
+
+// releaseWorkspace makes one final decision about the directory while the
+// caller holds the activity lock. Claim the decision before unlinking so even
+// a crash immediately after removal cannot authorize deleting a replacement.
+func (s *sessionStore) releaseWorkspace(m sessionMeta) (bool, error) {
+	marker := s.path(m.ID, "workspace-released")
+	f, err := os.OpenFile(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var removed bool
+	if err = f.Close(); err == nil {
+		removed, err = removeIfEmpty(m.Workspace)
+	}
+	if err != nil {
+		return false, errors.Join(err, os.Remove(marker))
+	}
+	return removed, nil
 }
 
 // removeIfEmpty removes dir if it is an empty directory, and reports it.

@@ -430,7 +430,7 @@ func (r *registry) sessionClose(ctx context.Context, _ sessionCloseIn) (string, 
 	var jobs []string
 	var jobErr error
 	if bash {
-		jobs, jobErr = r.jobs.sessionJobsInUse(ctx, m.ID)
+		jobs, jobErr = r.jobs.sessionJobsInUse(ctx, m)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "session %s closed: later calls with its id fail.", m.ID)
@@ -439,7 +439,7 @@ func (r *registry) sessionClose(ctx context.Context, _ sessionCloseIn) (string, 
 	}
 	removed := false
 	if alone && jobErr == nil && len(jobs) == 0 && r.sessions.ownWorkspace(m) {
-		removed, err = removeIfEmpty(m.Workspace)
+		removed, err = r.sessions.releaseWorkspace(m)
 		if err != nil {
 			return "", fmt.Errorf("session %s is closed; workspace cleanup will be retried: %w", m.ID, err)
 		}
