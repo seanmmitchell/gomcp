@@ -1,0 +1,114 @@
+# gomcp application specification
+
+gomcp serves Model Context Protocol (MCP) tools on the machine where its binary runs. Clients can
+inspect host state, work with files, run commands, follow jobs and query recorded calls. The OS
+account running gomcp determines which files, processes and services its clients can access.
+
+## Process and transport
+
+| Entry point | Observable behavior |
+| --- | --- |
+| `gomcp` or `gomcp serve` | Serves MCP on stdin and stdout by default. Diagnostics go to stderr. An SSH client can launch one instance per connection. |
+| `gomcp serve --http <address>` | Serves stateless streamable HTTP at `/mcp`. Every request requires `Authorization: Bearer <token>`. Missing or incorrect credentials return HTTP 401. TLS requires both `--tls-cert` and `--tls-key`. |
+| `GET /healthz` | On the HTTP listener, returns `ok` followed by a newline without bearer authentication. A configured Host allow-list applies to both endpoints and returns HTTP 403 for a disallowed host. |
+| `gomcp tools` | Lists tool names and whether the supplied configuration enables them. |
+| `gomcp audit` and `gomcp audit migrate` | Query recorded calls or create and upgrade the audit schema with the configured database credentials. |
+| `gomcp token` and `gomcp version` | Print a random 256-bit bearer token or the build version. |
+
+Serve flags override their corresponding `GOMCP_*` variables. `gomcp serve -h` lists the flags,
+environment equivalents and defaults. Linux provides the full set of host inspections. Other
+platforms advertise the configured tools but may return a partial report, use a fallback helper,
+or report an unsupported operation. [Installation and configuration](../README.md#configuration)
+
+## Discovery and invocation
+
+1. Initialize the MCP connection. The server reports its identity, capabilities and instructions.
+   The default instructions describe the host and the available workflow.
+2. Send `tools/list` to obtain the tool names, descriptions, input schemas and annotations for
+   this instance. The catalog contains up to 20 tools in stateless mode and 23 in stateful mode.
+   Shell choice, platform, timeouts, enabled tools and audit settings can affect the descriptions.
+3. Send `tools/call` with the advertised `name` and an `arguments` object. An ordinary successful
+   call returns a text content item. Tool execution errors use the MCP tool-error result.
+   An unknown tool or malformed call can be rejected by the protocol before execution.
+
+For example, after initialization a client can check host health in either mode.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"guest_health","arguments":{}}}
+```
+
+The example in each [tool specification](../README.md#tools) supplies just the `arguments` object.
+For tools available in both modes, examples use stateless arguments. Add the open `session` ID
+when required by the stateful schema. Results default to 100,000 bytes. Long output can omit
+its middle. A tool with its own limit or cursor documents how to retrieve additional results.
+
+## Access and tool availability
+
+The server runs tools with the host account's permissions. The shell can exercise that account's
+sudo privileges. Separately, `--sudo` permits specific inspection helpers to use passwordless
+sudo. A client that can reach a shell-enabled server can act as that OS user.
+
+| Configuration | Effect on discovery and calls |
+| --- | --- |
+| `--read-only` | Removes `bash`, `job_*`, `write_file`, `edit_file` and `session_close`. Read-only tools advertise `readOnlyHint`. |
+| `--disable <names>` | Omits named tools. Disabling `bash` also removes all four job tools. Stateful mode requires its session-management tools and rejects attempts to disable them individually with this flag. |
+| `--audit-db off` | Removes `audit_log` and turns off audit receipts and receipt-based call recovery. |
+| `--wait-hosts` | Extends the default loopback and active local-interface destination policy for `wait_for` port and URL checks. Redirected connections are subject to the same policy. |
+
+The HTTP token grants access to all tools exposed by that instance. Sessions and job IDs are
+shared within a server's state, so clients that need different privileges require separate OS
+accounts and private state. Read-only access can still reveal information visible to the service
+account through logs, process listings and readable files.
+
+## Sessions and path resolution
+
+Stateless calls start independent shells. The file tools expand `~` and resolve relative paths
+against the service user's home directory. Windows file tools accept local paths and refuse
+network shares, mapped network drives and device paths.
+
+In `--mode stateful`, [session_start](tools/session_start.md) allocates an ID. It is required
+on subsequent calls except for `guest_health`, `session_start` and `session_list`. With shell
+access, each session owns a workspace and resolves relative paths against its working directory.
+Completed foreground POSIX shell calls can carry forward a directory and exported scalar values.
+A one-off `cwd` override leaves the session directory in place. A background job inherits a snapshot.
+
+Session records survive transport restarts under `<data-dir>/sessions`. Closing or expiring a
+session discards saved environment values. Cleanup removes an empty, owned workspace when it
+can establish that it is unused. A nonempty workspace and running jobs survive. The default
+idle limit is seven days and is enforced while a stateful server uses that directory.
+
+## Jobs, deadlines and cancellation
+
+| Call type | What the client receives |
+| --- | --- |
+| Foreground shell | Combined output and exit code, or a timeout notice. Default deadline is 15 minutes, capped at 24 hours. |
+| Immediate background job | A job ID. Shell jobs use tmux when available or a pipe backend. Native background tools publish their result at completion. |
+| Foreground call with timeout handoff | A completed inline result if it finishes in time, otherwise a job ID when an extension is allowed. The command continues from its original execution. |
+| Condition wait | Elapsed time and the observation that satisfied the condition, or a tool error at timeout. Monitoring a job with `wait_for` leaves that job running if the wait expires. |
+
+Use [job_output](tools/job_output.md) to collect results, [job_input](tools/job_input.md) for
+interactive input and [job_kill](tools/job_kill.md) to signal a job. Immediate jobs default to
+seven days. The configured job maximum bounds requests for extra time. [Handoff limits](../README.md#continue-a-foreground-command-at-its-timeout)
+
+On a live HTTP transport, closing the request cancels its call. A separate cancellation request
+on a stateless HTTP connection cannot target it. With auditing enabled, an accepted call can
+finish in its execution process after a transport restart or stdio disconnect. Reconnect to
+the same state and audit store to find its result. gomcp never replays an interrupted command.
+
+## Storage and audit
+
+| State | Location and lifetime |
+| --- | --- |
+| Jobs and output | `<data-dir>/jobs`. The most recent 50 finished jobs are retained. |
+| Sessions | `<data-dir>/sessions`. Exported values can include credentials. Shell workspaces default to `~/gomcp-workspaces/<id>`. |
+| Audit database | SQLite at `<data-dir>/audit.db` by default. PostgreSQL can collect records from multiple hosts. Completed records are retained unless a retention period is configured. |
+
+An audit receipt records a call's start, identity and arguments, then its outcome, duration and
+retained output. A record without a result can appear as `RUNNING`, `INTERRUPTED` or `UNFINISHED`.
+Recording is best effort by default. With `--audit-required`, a call whose start cannot be
+recorded is refused. `audit_log` remains available and is itself recorded at completion.
+
+Servers without shell access restrict reads of their own private state, withhold output and
+sensitive arguments in audit results and disable audit text searches. `--audit-log-details`
+enables those details. A shared PostgreSQL store defaults to the current host for the MCP tool.
+[Audit queries and deployment options](../README.md#audit-log)

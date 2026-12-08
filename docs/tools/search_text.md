@@ -1,0 +1,38 @@
+# `search_text`
+
+Find matching lines in a file or across a directory tree. Available in stateless and stateful modes, including read-only servers.
+
+## Arguments
+
+| Name | JSON type | Required | Meaning |
+| --- | --- | --- | --- |
+| `pattern` | string | Yes | Nonempty RE2 regular expression, or text when `literal` is true. |
+| `path` | string | No | File or directory to search. Defaults to the session working directory or service user's home. |
+| `glob` | string | No | Restrict files by base name, such as `*.go`. |
+| `ignore_case` | boolean | No | Match without regard to case. Defaults to false. |
+| `literal` | boolean | No | Treat `pattern` as literal text. Defaults to false. |
+| `max_results` | integer | No | Maximum matching lines. Defaults to 200, capped at 100,000. |
+| `background` | boolean | No | Start the tool as a job and return its ID. Defaults to false. Requires `job_output`. |
+| `background_on_timeout` | boolean or null | No | Continue eligible foreground work as a job at the deadline. Omit or pass null for the server default (false unless configured). Requires `job_output`. |
+| `timeout` | integer | No | Execution limit in seconds. An inline call without an explicit deadline uses the tool's normal behavior. Handoff uses the server foreground limits. An immediate job uses the job timeout policy. |
+| `session` | string | Stateful only | An open ID from `session_start`. Omit this field in stateless mode. |
+
+## Result and behavior
+
+Returns `path:line: text` matches with 1-based line numbers and a summary. By default the
+search is case-sensitive. Recursive searches skip binary files, files over 32 MiB, special
+files and protected paths. A single explicitly requested file over 32 MiB produces an error.
+
+An empty pattern, invalid regular expression or malformed glob fails the call. The summary
+indicates when the output budget or match limit stopped the search.
+
+With `background: true`, the initial result is a job ID. Read the completed report or diagnostic
+with [job_output](job_output.md).
+
+## Example arguments
+
+```json
+{"path":".","glob":"*.go","pattern":"func main","literal":true,"max_results":5}
+```
+
+[Application specification](../application.md) · [Tool index](../../README.md#tools)

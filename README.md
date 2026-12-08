@@ -10,7 +10,7 @@ Go binary. Connect over SSH from Claude Code or over streamable HTTP from Open W
 
 [Install](#install) · [Connect a client](#connect-a-client) · [Tools](#tools) ·
 [Sessions](#stateful-mode-sessions) · [Background jobs](#background-jobs) ·
-[Audit log](#audit-log) · [Configuration](#configuration)
+[Audit log](#audit-log) · [Configuration](#configuration) · [Application specification](docs/application.md)
 
 ## Install
 
@@ -71,6 +71,12 @@ When a client connects, gomcp reports the host OS, CPU count, RAM, disk space, u
 Each tool returns plain text. Results default to 100,000 bytes, with the middle omitted when
 necessary. Run `gomcp tools` to see which tools your configuration enables.
 
+The linked tool names open their specifications. The descriptions below reproduce the MCP
+`tools/list` text for a stateful server with `bash -lc`, SQLite auditing, all tools enabled
+and default limits. The main shell entry describes a non-root Unix host with `timeout` installed.
+The Windows shell description follows in an expandable section. Other configurations can
+advertise different descriptions.
+
 In **stateful mode**, every tool also accepts `session`, the ID returned by `session_start`.
 It is required except on `guest_health`, `session_start` and `session_list`, where it is optional.
 Stateless mode has no `session` parameter.
@@ -79,12 +85,12 @@ Stateless mode has no `session` parameter.
 
 | Tool | Description | Optional parameters |
 | --- | --- | --- |
-| `guest_health` | Check OS, CPU load, memory, disk, clock sync, sudo access and failed units. Includes warnings and counts of sessions, jobs and active calls. | None |
-| `list_processes` | List processes. Filter by user or command line and sort by CPU, memory, PID or age. | `filter`, `sort`, `limit`, `background`, `background_on_timeout`, `timeout` |
-| `service_status` | Show one systemd unit and recent logs, or list units by state (running and failed by default). | `name`, `state`, `lines`, `background`, `background_on_timeout`, `timeout` |
-| `journal` | Read system logs by unit, time range, priority or message pattern. Can restrict results to the current boot or kernel. | `unit`, `lines`, `since`, `until`, `priority`, `grep`, `boot`, `kernel`, `background`, `background_on_timeout`, `timeout` |
-| `network_info` | Show interfaces, routes, DNS and sockets. Choose listening sockets (default), all sockets or none. | `sockets`, `background`, `background_on_timeout`, `timeout` |
-| `list_packages` | List installed packages. Filter names by substring or glob. | `filter`, `limit`, `background`, `background_on_timeout`, `timeout` |
+| [`guest_health`](docs/tools/guest_health.md) | One-call health check of this host: OS, kernel, uptime, load, memory, swap, disk usage of /, open sessions, running background jobs, active MCP calls and their processes, failed systemd units, clock sync, the server's user and sudo access, and warnings for anything that looks wrong. Start here when asked how the machine is doing. | None |
+| [`list_processes`](docs/tools/list_processes.md) | List running processes (from ps) with PID, parent, user, CPU and memory use, resident size, elapsed time and command line, sorted by CPU by default. Filter by user or command text. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `filter`, `sort`, `limit`, `background`, `background_on_timeout`, `timeout` |
+| [`service_status`](docs/tools/service_status.md) | Status of a systemd service (state, enablement, main PID, restarts, memory, recent log lines), or with no name a list of services, running and failed by default. Falls back to `service` on hosts without systemd. Read-only: start, stop and restart through bash. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `name`, `state`, `lines`, `background`, `background_on_timeout`, `timeout` |
+| [`journal`](docs/tools/journal.md) | Read recent systemd journal entries (journalctl), optionally for one unit, a time window, a minimum priority or a message pattern. Without journald it reads /var/log/syslog or /var/log/messages instead. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `unit`, `lines`, `since`, `until`, `priority`, `grep`, `boot`, `kernel`, `background`, `background_on_timeout`, `timeout` |
+| [`network_info`](docs/tools/network_info.md) | Network view of this host: interfaces with their addresses, MAC and MTU, routes, DNS resolvers, and listening sockets with their processes (ss), or all connections. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `sockets`, `background`, `background_on_timeout`, `timeout` |
+| [`list_packages`](docs/tools/list_packages.md) | List installed packages and their versions from the system package manager (dpkg, rpm, pacman, apk or Homebrew, whichever is present). Filter by name to check whether a tool is installed. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `filter`, `limit`, `background`, `background_on_timeout`, `timeout` |
 
 ### Files and directories
 
@@ -93,13 +99,13 @@ directory of a shell-enabled session. On Windows the file tools accept local pat
 
 | Tool | Description | Required parameters | Optional parameters |
 | --- | --- | --- | --- |
-| `read_file` | Read text starting at a 1-based line number. Returns up to 2,000 lines by default. | `path` | `offset`, `limit`, `background`, `background_on_timeout`, `timeout` |
-| `write_file` | Write or append text in place, creating missing parents. Set octal permissions with `mode`. | `path`, `content` | `append`, `mode` |
-| `edit_file` | Replace one exact match and return a unified diff. Replace every match with `replace_all` or preview with `dry_run`. | `path`, `old_text`, `new_text` | `replace_all`, `dry_run` |
-| `list_directory` | List entries with permissions, size, modification time and link targets. Set `all` to include hidden entries. | None | `path`, `all`, `limit`, `background`, `background_on_timeout`, `timeout` |
-| `file_info` | Show a path's type, size, owner, permissions and link target. Includes a line count for text files. | `path` | `background`, `background_on_timeout`, `timeout` |
-| `find_files` | Find entries by name glob and type. Limit directory depth or result count. | None | `path`, `name`, `type`, `max_depth`, `ignore_case`, `limit`, `background`, `background_on_timeout`, `timeout` |
-| `search_text` | Search file contents by regular expression or literal text. Skips binary and large files. | `pattern` | `path`, `glob`, `ignore_case`, `literal`, `max_results`, `background`, `background_on_timeout`, `timeout` |
+| [`read_file`](docs/tools/read_file.md) | Read a text file, a range of lines at a time (offset/limit). The result ends with a note giving the next offset when more lines remain. Binary files are refused: use file_info, or bash with xxd. Root-only files need `sudo cat` through bash. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `path` | `offset`, `limit`, `background`, `background_on_timeout`, `timeout` |
+| [`write_file`](docs/tools/write_file.md) | Write text to a file (or append to it), and create missing parent directories. The file is written in place: it keeps its owner, mode, ACLs and links, and programs that have it open see the new content (a narrower mode does not shut them out). A failed write (disk full, quota, size limit) leaves the old content, or says if it could not put it back; a failed append says how much of the text it added, which stays. A crash or kill during the write can leave a mix of old and new, and readers can see a partly written file. Files in /proc, /sys and similar are opened with O_TRUNC and written at once, and so is a file on a FUSE mount that refuses in-place writes (mountpoint-s3, rclone mount without a VFS cache), which a failed write there can leave short (on macOS and FreeBSD only while bash is enabled). A symlink is written through: its target changes, the link stays. Only regular files can be written. For a small change to an existing file use edit_file instead. | `path`, `content` | `append`, `mode` |
+| [`edit_file`](docs/tools/edit_file.md) | Replace exact text in a file and return a unified diff of the change. old_text must match the file exactly (whitespace included) and occur exactly once, unless replace_all is set; read the file first. Set dry_run to preview the diff without writing. The file is written in place, as write_file does: it keeps its owner, mode, ACLs and links, and a failed write (disk full, quota, size limit) leaves the old content, or says if it could not; a crash or kill during the write can leave a mix of old and new. If the file changes between the read and the write, the edit fails instead of overwriting the change. Files with CRLF line endings match old_text written with LF. | `path`, `old_text`, `new_text` | `replace_all`, `dry_run` |
+| [`list_directory`](docs/tools/list_directory.md) | List a directory's entries with type and permissions, size, modification time and symlink targets, sorted by name. Directories end in /. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | None | `path`, `all`, `limit`, `background`, `background_on_timeout`, `timeout` |
+| [`file_info`](docs/tools/file_info.md) | Describe a path without reading it whole: type, size, permissions, owner, modification time, symlink target, and for files whether they are text (with a line count) or binary (with a guessed content type). For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `path` | `background`, `background_on_timeout`, `timeout` |
+| [`find_files`](docs/tools/find_files.md) | Find files and directories under a path by name glob, type and depth, like find(1). /proc, /sys and /dev are skipped. Unreadable directories are counted, not fatal. The list stops at limit, or when it fills the output. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | None | `path`, `name`, `type`, `max_depth`, `ignore_case`, `limit`, `background`, `background_on_timeout`, `timeout` |
+| [`search_text`](docs/tools/search_text.md) | Search the lines of a file, or of every text file under a directory, for a regular expression, like grep -rn. Returns path:line: text, and stops at max_results or when the matches fill the output. Binary files, files over 32 MiB and /proc, /sys and /dev are skipped; a single file over 32 MiB is refused (use bash with grep). For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `pattern` | `path`, `glob`, `ignore_case`, `literal`, `max_results`, `background`, `background_on_timeout`, `timeout` |
 
 <details>
 <summary>File writes and path handling</summary>
@@ -123,11 +129,20 @@ service account's normal filesystem access.
 
 | Tool | Description | Required parameters | Optional parameters |
 | --- | --- | --- | --- |
-| `bash` | Run a command in the configured shell. A foreground call returns combined output and the exit code. A background call returns a job ID. | `command` | `cwd`, `timeout`, `background`, `background_on_timeout` |
-| `job_list` | List jobs across connections with their IDs, commands, state, time limits, exit codes and session IDs when available. | None | None |
-| `job_output` | Read output since the last read or from a byte offset. Wait for new output or a regex, or view a tmux job's screen. | `id` | `offset`, `wait`, `wait_for`, `screen`, `max_bytes` |
-| `job_input` | Send text or a list of keys to a running job and read its reply. Set `no_enter` to omit the newline after text. | `id` | `input`, `keys`, `no_enter`, `wait`, `wait_for` |
-| `job_kill` | Signal a job's process group (TERM by default). Set `remove` to delete the finished job and its output. | `id` | `signal`, `remove` |
+| [`bash`](docs/tools/bash.md) | Run a shell command with `bash -lc` and return its combined stdout and stderr, followed by the exit code. Each call is a non-interactive shell that starts in your session's working directory with the variables your session exported. A foreground result with an exit code keeps shell state for the next call: cd, export, unset and `source venv/bin/activate` carry over, like one terminal (shell variables that are not exported, functions, aliases and shell options do not), and the result says when the session's directory changed. cwd runs one call elsewhere without moving the session. stdin is empty. Use sudo for root. At a foreground hard timeout (default 15m, max 24h) the command's process group gets SIGTERM, then SIGKILL 2s later. Root processes get neither, except that sudo passes the SIGTERM on to the command it started: processes that command started, and one that ignores SIGTERM, can keep running as root, so wrap long root commands as `sudo timeout -k 5 <secs> cmd`. Long output is elided from the middle. Prefer background: true, especially for long-running or interactive commands. The command becomes a job (in tmux when installed, so a person can watch) that you read with job_output, type into with job_input and stop with job_kill. Set background_on_timeout to continue a foreground command as a job at its timeout (default false). For foreground limits under 8h, 1d or 3d it grants another 1d, 3d or 7d respectively, subject to the server's job maximum. At 3d and above or if the cap leaves no extra time, the command stops. A job is stopped after 7d, or after timeout seconds; timeout -1 lets it run with no limit, for something that must keep going after your work is done. Prefer the dedicated tools (read_file, edit_file, search_text, wait_for, journal, ...) when one fits. | `command` | `cwd`, `timeout`, `background`, `background_on_timeout` |
+| [`job_list`](docs/tools/job_list.md) | List background jobs across sessions and connections with id, state, exit code, age, time limit, working directory and command, plus the tmux command a person can use to watch each one. | None | None |
+| [`job_output`](docs/tools/job_output.md) | Read new output from a background job started or handed off by bash or a native tool, with its state and exit code once it ends. Each call continues where the last one stopped; offset rereads. wait and wait_for block until output arrives, a pattern such as a prompt appears, or the job ends. screen returns the visible terminal of a tmux job. | `id` | `offset`, `wait`, `wait_for`, `screen`, `max_bytes` |
+| [`job_input`](docs/tools/job_input.md) | Send input to a running background job, as typed at its terminal: a line of text (Enter is pressed after it unless no_enter) and/or keys such as C-c (sent without Enter). Drives REPLs, msfconsole, ssh, database shells and prompts. Returns the job's reply, waiting up to wait seconds or until wait_for matches. | `id` | `input`, `keys`, `no_enter`, `wait`, `wait_for` |
+| [`job_kill`](docs/tools/job_kill.md) | Send a signal (TERM by default) to a background job's whole process group and report whether it ended. remove also deletes a finished job's session and output. To interrupt a program gently use job_input with keys ["C-c"]. | `id` | `signal`, `remove` |
+
+<details>
+<summary>Windows shell description with Git Bash</summary>
+
+| Tool | Description |
+| --- | --- |
+| [`bash`](docs/tools/bash.md) | Run a shell command with `bash -lc` and return its combined stdout and stderr, followed by the exit code. Each call is a non-interactive shell that starts in your session's working directory with the variables your session exported. A foreground result with an exit code keeps shell state for the next call: cd, export, unset and `source venv/bin/activate` carry over, like one terminal (shell variables that are not exported, functions, aliases and shell options do not), and the result says when the session's directory changed. cwd runs one call elsewhere without moving the session. stdin is empty. Use sudo for root. At a foreground hard timeout (default 15m, max 24h) the command and its children are killed. Long output is elided from the middle. Prefer background: true, especially for long-running or interactive commands. The command becomes a job (in tmux when installed, so a person can watch) that you read with job_output, type into with job_input and stop with job_kill. Set background_on_timeout to continue a foreground command as a job at its timeout (default false). For foreground limits under 8h, 1d or 3d it grants another 1d, 3d or 7d respectively, subject to the server's job maximum. At 3d and above or if the cap leaves no extra time, the command stops. A job is stopped after 7d, or after timeout seconds; timeout -1 lets it run with no limit, for something that must keep going after your work is done. Prefer the dedicated tools (read_file, edit_file, search_text, wait_for, journal, ...) when one fits. |
+
+</details>
 
 Where listed, `background: true` returns a job ID immediately. `background_on_timeout: true`
 lets eligible work continue as a job when its foreground `timeout` (in seconds) expires.
@@ -136,10 +151,12 @@ interactive input and what happens at a deadline.
 
 ### wait_for
 
-`wait_for` waits for **exactly one** of the six conditions below. It returns when the condition
-holds, or reports the last observation on timeout. All six accept the optional parameters
-`timeout` (seconds), `background` and `background_on_timeout`. The default wait is one minute
-and the default cap is two hours.
+| Tool | Description |
+| --- | --- |
+| [`wait_for`](docs/tools/wait_for.md) | Wait until one condition holds, instead of polling with sleep in bash: a systemd service reaches a state, a TCP port opens (or closes), a URL returns the expected status (and text), a file appears or gains a line matching pattern, the journal of a unit logs a line matching pattern, or a background job ends or prints a line matching pattern. A job pattern uses its own read position. Give exactly one of service, port, url, file, journal or job. Returns as soon as the condition holds, with how long it took; a timeout is an error that reports the last thing seen. Timeout 1m by default, at most 2h. port and url connect only to this host (localhost and its own addresses); any other destination is refused at once. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. |
+
+Choose exactly one condition. Each also accepts `timeout` (seconds), `background` and
+`background_on_timeout`. The journal condition also requires `pattern`.
 
 | Choose one parameter | Condition | Additional parameters |
 | --- | --- | --- |
@@ -166,10 +183,10 @@ auditing is enabled. For these tools, the table includes the stateful `session` 
 
 | Tool | Description | Required parameters | Optional parameters |
 | --- | --- | --- | --- |
-| `session_start` | Open a session for a task. Returns its ID and, when the shell is enabled, its workspace. | `topic` | `session` |
-| `session_list` | List the 20 most recently used open sessions. Use `id` for details or `all` to include closed sessions. | None | `id`, `all`, `session` |
-| `session_close` | Close the session, discard its saved environment and remove its workspace if empty and no job still uses it. | `session` | None |
-| `audit_log` | Search past calls, page through matches with `before_id`, or look up one call by `id`. Filter history by session with `in_session`. | `session` in stateful mode | `id`, `tool`, `since`, `failed`, `contains`, `host`, `in_session`, `limit`, `before_id` |
+| [`session_start`](docs/tools/session_start.md) | Start a session and get its id. Call it before anything else, and pass the id as session to every other tool: it groups your calls in the audit log, and cd and export/unset in its bash calls carry over to its later calls. The session gets its own workspace directory, where its first bash call starts and relative paths resolve. Start one per task or topic (and one per parallel line of work or subagent); close it with session_close when the task is done. | `topic` | `session` |
+| [`session_list`](docs/tools/session_list.md) | List the open sessions, most recently used first, with id, age, last use, client, working directory and topic, from this and earlier connections. Use it to find your session again. id shows one session in detail. | None | `id`, `all`, `session` |
+| [`session_close`](docs/tools/session_close.md) | Close your session (the session argument) when its task is done: later calls with its id fail, and the variables it kept are deleted. Its workspace is kept unless it is empty, and its background jobs keep running (job_kill stops them). Sessions unused for a while are closed on their own. | `session` | None |
+| [`audit_log`](docs/tools/audit_log.md) | Search the audit log of tool calls made on this host by any MCP client, in this or earlier connections: when, which tool, arguments, success, duration and client. Use it to see what was already done or changed here before acting. id shows one call in full with its output. A call is recorded when it starts: one without a result is RUNNING, INTERRUPTED when gomcp stopped during it, or UNFINISHED when that cannot be told. It shows the arguments and output of every client's calls. | `session` in stateful mode | `id`, `tool`, `since`, `failed`, `contains`, `host`, `in_session`, `limit`, `before_id` |
 
 `--read-only` disables `bash`, all four `job_*` tools, `write_file`, `edit_file` and `session_close`.
 Disabling `bash` individually also disables the job tools. Read-only tools advertise the MCP

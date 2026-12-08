@@ -1,0 +1,46 @@
+# `wait_for`
+
+Wait until a host condition is true, a matching line appears, or a job finishes. Available in stateless and stateful modes, including read-only servers.
+
+## Arguments
+
+| Name | JSON type | Required | Meaning |
+| --- | --- | --- | --- |
+| `service` | string | One of six | Systemd unit to watch. |
+| `state` | string | No | Desired active state for `service`. Defaults to `active`. |
+| `port` | string | One of six | TCP port string from `1` to `65535`, or `host:port`. A bare port uses `127.0.0.1`. |
+| `closed` | boolean | No | With `port`, wait for it to stop accepting connections. Defaults to false. |
+| `url` | string | One of six | HTTP or HTTPS URL to request with GET. |
+| `status` | integer | No | Required HTTP status for `url`. Defaults to any 2xx response. |
+| `contains` | string | No | Literal substring required in the first 1 MiB of the URL response body. |
+| `insecure` | boolean | No | Skip TLS certificate verification for this URL wait. Defaults to false. |
+| `file` | string | One of six | Path to watch for existence or a matching line. |
+| `journal` | string | One of six | Systemd unit whose new journal entries must match `pattern`. |
+| `pattern` | string | With `journal` | Regular expression matched against a line in `file`, `journal` or job output. Required with `journal`. |
+| `existing` | boolean | No | With `file` or `job` and `pattern`, also consider earlier lines. Defaults to false. |
+| `job` | integer | One of six | Positive job ID. Wait for completion, or for output when `pattern` is supplied. |
+| `timeout` | integer | No | Condition timeout in seconds. Defaults to 60, capped at 7,200 by default. The same foreground deadline controls an eligible handoff. |
+| `background` | boolean | No | Start the tool as a job and return its ID. Defaults to false. Requires `job_output`. |
+| `background_on_timeout` | boolean or null | No | Continue eligible foreground work as a job at the deadline. Omit or pass null for the server default (false unless configured). Requires `job_output`. |
+| `session` | string | Stateful only | An open ID from `session_start`. Omit this field in stateless mode. |
+
+## Result and behavior
+
+Supply exactly one of `service`, `port`, `url`, `file`, `journal` or `job`. For example, a URL
+and a status code form one condition. A journal wait requires a pattern. File and job patterns
+normally watch newly written lines. A job pattern requires `job_output` and leaves its read
+cursor alone. A job wait without a pattern succeeds on completion even if the job exited nonzero.
+
+Success reports the elapsed time, check count and last observation. A timeout is a tool error
+and leaves the watched job running. A job ending before a requested match, a malformed regex
+or a blocked destination can fail earlier. Port and URL waits default to local addresses.
+`--wait-hosts` extends the allowed destinations, including on redirects. In background mode,
+the returned ID identifies the wait itself.
+
+## Example arguments
+
+```json
+{"file":"notes/status.txt","pattern":"^ready$","existing":true,"timeout":15}
+```
+
+[Application specification](../application.md) · [Tool index](../../README.md#tools)

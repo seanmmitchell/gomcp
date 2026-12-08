@@ -1,0 +1,34 @@
+# `bash`
+
+Execute a command as the service account using the configured shell. Available in both session modes when this tool is enabled and `--read-only` is off.
+
+## Arguments
+
+| Name | JSON type | Required | Meaning |
+| --- | --- | --- | --- |
+| `command` | string | Yes | Nonempty command string passed to the configured shell. |
+| `cwd` | string | No | Working directory for this call. Defaults to the session directory or service user's home. |
+| `timeout` | integer | No | Seconds before a foreground stop or handoff (default 900, cap 86,400). For an immediate job the default is seven days. Use `-1` to request no job limit, subject to server policy. |
+| `background` | boolean | No | Start a job immediately. Defaults to false. Use true for interactive input. |
+| `background_on_timeout` | boolean or null | No | Let eligible foreground work continue as a job at its deadline. Omit or pass null to use the server setting (default false). Requires `job_output`. |
+| `session` | string | Stateful only | An open ID from `session_start`. Omit this field in stateless mode. |
+
+## Result and behavior
+
+Foreground calls combine stdout and stderr and end with the numeric exit code or a timeout
+notice. A command that exits nonzero still returns a normal shell result. An empty command or
+a shell that cannot be started produces a tool error. Foreground stdin is closed.
+
+Immediate background execution returns a job ID and initial output. An eligible timeout handoff
+returns the ID of the same running command. A handed-off command retains closed stdin.
+Stateful foreground POSIX shells can keep directory and exported environment changes. Job-local
+changes stay with the job. See [background jobs](../../README.md#background-jobs) for handoff
+tiers, process-group handling and job limits.
+
+## Example arguments
+
+```json
+{"command":"pwd","timeout":10}
+```
+
+[Application specification](../application.md) · [Tool index](../../README.md#tools)
