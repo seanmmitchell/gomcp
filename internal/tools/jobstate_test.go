@@ -218,6 +218,60 @@ func tmuxManager(t *testing.T, name string) (*jobManager, func(args ...string) (
 	return m, func(args ...string) (string, error) { return m.tmuxCmd(context.Background(), jobMeta{}, args...) }
 }
 
+// Independent data directories allocate the same first job ID. An observer
+// configured for the other server must use the socket in the loaded record
+// for input, screen capture and removal, even when both targets exist.
+func TestTmuxObserverRoutesOperationsToRecordedSocket(t *testing.T) {
+	owner, ownerTmux := tmuxManager(t, "owner")
+	other, _ := tmuxManager(t, "other")
+	ctx := t.Context()
+	const command = `IFS= read -r line; printf 'reply=%s\n' "$line"; sleep 60`
+	job, err := owner.start(ctx, command, t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoy, err := other.start(ctx, command, t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Session != decoy.Session {
+		t.Fatalf("expected colliding tmux names: %s and %s", job.Session, decoy.Session)
+	}
+	observer := newJobManager(owner.dir, other.socket, "tmux", owner.shell)
+	record, err := observer.load(job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := observer.input(ctx, record, "hello", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		screen, err := observer.output(ctx, record, outputOpts{Screen: true, Max: 4096})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(screen, "reply=hello") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing reply on owner's screen: %s", screen)
+		}
+	}
+	screen, err := other.output(ctx, decoy, outputOpts{Screen: true, Max: 4096})
+	if err != nil || strings.Contains(screen, "hello") {
+		t.Fatalf("decoy screen after input: %q, err=%v", screen, err)
+	}
+	if _, err := observer.kill(ctx, record, "KILL", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ownerTmux("has-session", "-t", tmuxSession(job.Session)); err == nil {
+		t.Error("owner's tmux session survived removal")
+	}
+	if st := other.state(ctx, decoy); !st.Running {
+		t.Fatalf("removal affected decoy: %+v", st)
+	}
+}
+
 // tmux matches a bare session name by prefix, so once gomcp-1 is gone a
 // bare "-t gomcp-1" reaches gomcp-10. Targets must be exact.
 func TestTmuxTargetsAreExact(t *testing.T) {

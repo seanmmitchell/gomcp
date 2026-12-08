@@ -972,6 +972,79 @@ func TestMissingTmuxKeepsSessionWorkspace(t *testing.T) {
 	contains(t, ok(t, cs, "session_close", map[string]any{"session": id}), "is kept", "background jobs")
 }
 
+func TestCloseWithIncompleteJobAfterRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		artifacts map[string]string
+		keep      bool
+	}{
+		{"acknowledged launch", map[string]string{".ready": ""}, true},
+		{"truncated exit status", map[string]string{".ready": "", ".exit": ""}, true},
+		{"invalid metadata", map[string]string{".json": "{"}, true},
+		{"completed before publication", map[string]string{".ready": "", ".exit": "7\n"}, false},
+		{"stateless launch", map[string]string{".launch": "", ".log": "started\n"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := statefulConfig(t)
+			cfg.JobBackend = "pipe"
+			cs := connect(t, cfg)
+			id := startSession(t, cs, "interrupted publication")
+			writer := newRegistry(nil, cfg).jobs
+			n, err := writer.allocate(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for ext, data := range tc.artifacts {
+				if err := os.WriteFile(writer.path(n, ext), []byte(data), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(writer.path(n, ".json"), old, old); err != nil {
+				t.Fatal(err)
+			}
+			observer := connect(t, cfg)
+			out := ok(t, observer, "session_close", map[string]any{"session": id})
+			ws := filepath.Join(cfg.WorkspaceDir, id)
+			if tc.keep {
+				contains(t, out, "is kept", "cleanup will retry")
+				if !isDir(ws) {
+					t.Fatal("removed a workspace whose job might still be running")
+				}
+			} else {
+				contains(t, out, "is removed")
+				if _, err := os.Stat(ws); !os.IsNotExist(err) {
+					t.Fatalf("expected workspace removal: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestNonemptyWorkspaceStillKeptAfterRecordRetires(t *testing.T) {
+	cfg := statefulConfig(t)
+	cfg.SessionIdle = time.Hour
+	cs := connect(t, cfg)
+	id := startSession(t, cs, "keep workspace")
+	ws := filepath.Join(cfg.WorkspaceDir, id)
+	file := filepath.Join(ws, "result")
+	if err := os.WriteFile(file, []byte("result"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, ok(t, cs, "session_close", map[string]any{"session": id}), "is kept")
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	store := newRegistry(nil, cfg).sessions
+	store.sweep(time.Now().Add(2*time.Hour), cfg.SessionIdle, time.Hour, nil)
+	if _, err := os.Stat(store.path(id)); !os.IsNotExist(err) {
+		t.Fatalf("session record did not retire: %v", err)
+	}
+	if !isDir(ws) {
+		t.Fatal("retiring the record removed the previously kept workspace")
+	}
+}
+
 func TestReleasedWorkspaceIsNotRemovedAgain(t *testing.T) {
 	cfg := statefulConfig(t)
 	cfg.SessionIdle = -1
