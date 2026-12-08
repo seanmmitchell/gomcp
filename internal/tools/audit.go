@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -542,6 +543,93 @@ func uniqueKeys(raw []byte) error {
 		return fmt.Errorf("reading the arguments: %w", err)
 	}
 	return nil
+}
+
+// dispatchKey marks entry into a typed tool handler, which owns the audit
+// record even when execution is forwarded to another process. The SDK returns
+// the same IsError shape for an input schema rejection and a tool's own error.
+type dispatchKey struct{}
+
+func (r *registry) auditRejections(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		call, ok := req.(*mcp.CallToolRequest)
+		if !ok || call.Params == nil {
+			return next(ctx, method, req)
+		}
+		start := time.Now()
+		var dispatched bool
+		res, err := next(context.WithValue(ctx, dispatchKey{}, &dispatched), method, req)
+		if dispatched {
+			return res, err
+		}
+		var rpcErr *jsonrpc.Error
+		result, _ := res.(*mcp.CallToolResult)
+		var reason string
+		switch {
+		case errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeInvalidParams:
+			reason = "unknown tool"
+		case result != nil && result.IsError:
+			reason = "invalid tool arguments"
+		default:
+			return res, err
+		}
+
+		// The SDK's validation message can echo an argument. Record only
+		// the category and, in stateful mode, a well-formed session ID.
+		var session string
+		if r.cfg.stateful() {
+			session = rejectedSession(call.Params.Arguments)
+		}
+		tool := clipLine(call.Params.Name, 128)
+		origin := r.origin(call)
+		r.recordRejection(ctx, origin, tool, session, start, reason)
+		r.cfg.Logger.Warn("tool call rejected", "tool", tool, "reason", reason, "session", session, "client", origin.Client, "remote", origin.Remote)
+		return res, err
+	}
+}
+
+// Rejected arguments did not pass schema validation. Attribute the call
+// only to one exact top-level "session" key. Unmarshalling into a struct
+// would accept different casing and let a duplicate overwrite the first ID.
+func rejectedSession(arguments json.RawMessage) string {
+	dec := json.NewDecoder(bytes.NewReader(arguments))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return ""
+	}
+	var session string
+	var value json.RawMessage
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil || dec.Decode(&value) != nil {
+			return ""
+		}
+		if key == "session" {
+			if session != "" || json.Unmarshal(value, &session) != nil || !validSessionID(session) {
+				return ""
+			}
+		}
+	}
+	return session
+}
+
+func (r *registry) recordRejection(ctx context.Context, origin Invocation, tool, session string, start time.Time, reason string) {
+	if r.cfg.Audit == nil {
+		return
+	}
+	_, done, err := r.cfg.Calls.begin(ctx)
+	if err != nil {
+		return // shutdown closed admission; the caller still logs the refusal
+	}
+	defer done()
+	c := r.callRecord(origin, tool, "", session, start)
+	c.Finished, c.Error = time.Now().UTC(), reason
+	// Insert once: if the database committed but lost the reply, retrying
+	// would invent a second refusal.
+	writeCtx, cancel := context.WithTimeout(context.Background(), auditWriteTimeout)
+	defer cancel()
+	if err := r.cfg.Audit.Record(writeCtx, c); err != nil {
+		r.cfg.Logger.Error("audit: recording the rejected call failed", "tool", tool, "error", err)
+	}
 }
 
 // auditCall is the audit record of one call, from its start to its end.
