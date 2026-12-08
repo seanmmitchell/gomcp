@@ -74,6 +74,28 @@ func beginCall(t *testing.T, st *Store, command string) int64 {
 	return id
 }
 
+// A successful completion can enter the retry queue after SQL selected an
+// unfinished call as failed. Its place on the page belongs to the next match.
+func TestFailedPageFillsAfterConcurrentCompletion(t *testing.T) {
+	setRetries(t, time.Hour, time.Hour)
+	st, _ := keptStores(t, &bytes.Buffer{})
+	oldest := beginCall(t, st, "oldest")
+	middle := beginCall(t, st, "middle")
+	newest := beginCall(t, st, "newest")
+	var once sync.Once
+	if err := st.read.Callback().Query().After("gorm:query").Register("test:complete-after-query", func(db *gorm.DB) {
+		once.Do(func() {
+			st.keep(keptResult{id: newest, tool: "bash", res: result{ok: true, finishedAt: time.Now()}})
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.Query(t.Context(), tools.AuditQuery{Tool: "bash", Failed: true, Limit: 2})
+	if err != nil || len(rows) != 2 || rows[0].ID != middle || rows[1].ID != oldest {
+		t.Fatalf("failed page = %+v (%v), want IDs %d and %d", rows, err, middle, oldest)
+	}
+}
+
 // A result the database did not take when the call ended is stored by a
 // later try, with the real outcome of the call.
 func TestFinishRetried(t *testing.T) {

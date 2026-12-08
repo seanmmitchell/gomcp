@@ -827,6 +827,23 @@ func limitMiddle(s string, max int) string {
 // statement once it is stepping through rows, so a long search goes on in
 // the background, on a connection of its own.
 func (s *Store) Query(ctx context.Context, q tools.AuditQuery) ([]tools.CallRecord, error) {
+	limit := q.Limit
+	out, next, err := s.queryPage(ctx, q)
+	for next != 0 {
+		q.BeforeID, q.Limit = next, limit-len(out)
+		var more []tools.CallRecord
+		more, next, err = s.queryPage(ctx, q)
+		out = append(out, more...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// queryPage returns a continuation only when the SQL limit was reached and a
+// newly completed call was filtered out while applying queued results.
+func (s *Store) queryPage(ctx context.Context, q tools.AuditQuery) ([]tools.CallRecord, int64, error) {
 	tx := s.read.WithContext(ctx).Model(&toolCall{})
 	// Filters go through text() like the stored values, so a search for a
 	// NUL byte matches its stored \x00 form (and PostgreSQL accepts it).
@@ -884,10 +901,10 @@ func (s *Store) Query(ctx context.Context, q tools.AuditQuery) ([]tools.CallReco
 	select {
 	case err := <-found:
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	case <-ctx.Done():
-		return nil, context.Cause(ctx)
+		return nil, 0, context.Cause(ctx)
 	}
 	out := make([]tools.CallRecord, 0, len(rows))
 	for _, r := range rows {
@@ -928,7 +945,10 @@ func (s *Store) Query(ctx context.Context, q tools.AuditQuery) ([]tools.CallReco
 		}
 		out = append(out, c)
 	}
-	return out, nil
+	if len(rows) == q.Limit && len(out) < len(rows) {
+		return out, rows[len(rows)-1].ID, nil
+	}
+	return out, 0, nil
 }
 
 // Activity counts other calls with a live owner on this host. Read only
