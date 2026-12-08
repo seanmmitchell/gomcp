@@ -245,7 +245,8 @@ session the call was made in. Use it to review what an agent did on a machine, o
 let the model review it with the `audit_log` tool. Results are newest first, up to `limit`
 per page (default 50, maximum 1000). If older matches exist, the footer gives a `before_id`:
 repeat the same filters with that value to continue below the last displayed ID. Newer calls
-can arrive between requests without moving the cursor.
+can arrive between requests without moving the cursor. If even one table row exceeds the
+output budget, the page gives its `id` for lookup and the next `before_id` if available.
 
 A call is recorded when it starts, before the tool runs, and completed when it ends. A call without
 a result shows as `RUNNING` while the gomcp process that runs it is alive, and as `INTERRUPTED` once

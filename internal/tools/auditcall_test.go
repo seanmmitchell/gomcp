@@ -457,6 +457,24 @@ func TestAuditLogPaginationUnderOutputCap(t *testing.T) {
 	}
 }
 
+func TestAuditLogWideRow(t *testing.T) {
+	a := &startAudit{local: true}
+	for range 2 {
+		if err := a.Record(t.Context(), CallRecord{Started: time.Now(), Tool: "bash", Client: strings.Repeat("x", 256)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cs := connect(t, Config{Audit: a, MaxOutput: 120})
+	if page := ok(t, cs, "audit_log", map[string]any{"tool": "bash"}); page != "id=2 before_id=2" {
+		t.Fatalf("wide row with more matches: %s", page)
+	}
+	if page := ok(t, cs, "audit_log", map[string]any{"tool": "bash", "before_id": 2}); page != "id=1" {
+		t.Fatalf("final wide row: %s", page)
+	}
+	cs = connect(t, Config{Audit: a, MaxOutput: 8})
+	fails(t, cs, "audit_log", map[string]any{"tool": "bash"}, "max-output is too small")
+}
+
 // audit_log shows only this host's calls unless AuditAllHosts.
 func TestAuditLogScope(t *testing.T) {
 	host, _ := os.Hostname()

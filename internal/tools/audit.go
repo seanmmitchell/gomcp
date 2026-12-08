@@ -301,8 +301,19 @@ func (r *registry) auditLog(ctx context.Context, in auditIn) (string, error) {
 			footer += fmt.Sprintf("\n[next page with the same filters: before_id=%d]", recs[n-1].ID)
 		}
 		page := FormatRecords(recs[:n]) + footer
-		if len(page) <= r.cfg.MaxOutput || n == 1 {
+		if len(page) <= r.cfg.MaxOutput {
 			return page, nil
+		}
+		if n == 1 {
+			// Even one table row is too wide. Its ID still opens the full record.
+			row := fmt.Sprintf("id=%d", recs[0].ID)
+			if len(recs) > 1 {
+				row += fmt.Sprintf(" before_id=%d", recs[0].ID)
+			}
+			if len(row) > r.cfg.MaxOutput {
+				return "", errors.New("max-output is too small for an audit record ID and its pagination cursor")
+			}
+			return row, nil
 		}
 	}
 }
