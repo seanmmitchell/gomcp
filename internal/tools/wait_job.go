@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,8 +19,11 @@ type jobLogWait struct {
 	pattern  *regexp.Regexp
 	file     os.FileInfo
 	offset   int64
+	mark     []byte // bytes preceding offset, to detect a truncate and regrow between polls
 	line     []byte
 	skipLine bool
+	pending  bool // the unterminated line grew since we last tried to match it
+	tested   int  // raw bytes in that line when last matched against the pattern
 }
 
 func (m *jobManager) waitForPattern(j jobMeta, pattern *regexp.Regexp, existing bool) (waitCheck, string, error) {
@@ -30,39 +34,67 @@ func (m *jobManager) waitForPattern(j jobMeta, pattern *regexp.Regexp, existing 
 			defer f.Close()
 			t.file, t.offset = st, st.Size()
 			if t.offset > 0 {
-				var last [1]byte
-				if _, err := f.ReadAt(last[:], t.offset-1); err != nil {
-					return nil, "", err
+				t.mark = markAt(f, t.offset)
+				if len(t.mark) == 0 {
+					return nil, "", fmt.Errorf("cannot read the end of job %d's output to start the wait", j.ID)
 				}
-				t.skipLine = last[0] != '\n'
+				t.skipLine = t.mark[len(t.mark)-1] != '\n'
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, "", err
 		}
 	}
 
-	return func(ctx context.Context) (bool, string, error) {
-		st := m.state(ctx, j)
-		ended := !st.Running && !st.Unknown
-		if ended && j.Backend == "tmux" {
-			m.settleLog(ctx, j)
-		}
-		match, seen, err := t.check(ctx)
-		if ctx.Err() != nil {
-			return false, "", nil // waitFor reports the timeout or cancellation
-		}
-		if match || err != nil {
+	return func(ctx context.Context) (match bool, seen string, err error) {
+		// The outer wait provides the last useful state and its timeout
+		// or cancellation error if the status probe or scan was cut short.
+		defer func() {
+			if ctx.Err() != nil {
+				match, seen, err = false, "", nil
+			}
+		}()
+		// A historical marker is sufficient even when the job's process
+		// or tmux server is no longer reachable.
+		match, seen, err = t.check(ctx, false)
+		if match || err != nil || ctx.Err() != nil {
 			return match, seen, err
 		}
+		st := m.state(ctx, j)
 		state := fmt.Sprintf("job %d %s", j.ID, st.Text)
-		if ended {
-			return false, "", fmt.Errorf("%s without matching %q", state, pattern)
+		if st.Running || st.Unknown {
+			return false, state, nil
 		}
-		return false, state, nil
+		if j.Backend == "tmux" {
+			m.settleLog(ctx, j)
+		}
+		// The writer may have appended its last line between our scan
+		// and the exit record. An ended job's partial line is final too.
+		match, seen, err = t.check(ctx, true)
+		if match || err != nil || ctx.Err() != nil {
+			return match, seen, err
+		}
+		return false, "", fmt.Errorf("%s without matching %q", state, pattern)
 	}, fmt.Sprintf("job %d output matching %q", j.ID, pattern), nil
 }
 
-func (t *jobLogWait) check(ctx context.Context) (bool, string, error) {
+func (t *jobLogWait) matchLine(complete bool) string {
+	if t.skipLine || (!complete && len(t.line) == 0) {
+		return ""
+	}
+	line := cleanTerminal(t.line)
+	if (complete || line != "") && t.pattern.MatchString(line) {
+		return "matched: " + clipLine(line, 300)
+	}
+	return ""
+}
+
+func (t *jobLogWait) checkPartial() (bool, string, error) {
+	t.pending, t.tested = false, len(t.line)
+	seen := t.matchLine(false)
+	return seen != "", seen, nil
+}
+
+func (t *jobLogWait) check(ctx context.Context, final bool) (bool, string, error) {
 	f, st, err := openRegularCtx(ctx, t.path, os.O_RDONLY, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, "", nil // tmux may still be creating the output file
@@ -71,11 +103,16 @@ func (t *jobLogWait) check(ctx context.Context) (bool, string, error) {
 		return false, "", err
 	}
 	defer f.Close()
-	if st.Size() < t.offset || (t.file != nil && !os.SameFile(t.file, st)) {
-		t.offset, t.line, t.skipLine = 0, nil, false
+	if st.Size() < t.offset || (t.file != nil && !os.SameFile(t.file, st)) ||
+		(t.mark != nil && !bytes.Equal(t.mark, markAt(f, t.offset))) {
+		t.offset, t.mark, t.line = 0, nil, nil
+		t.skipLine, t.pending, t.tested = false, false, 0
 	}
 	t.file = st
 	if st.Size() == t.offset {
+		if t.pending {
+			return t.checkPartial()
+		}
 		return false, "", nil
 	}
 
@@ -95,20 +132,23 @@ func (t *jobLogWait) check(ctx context.Context) (bool, string, error) {
 			t.skipLine = true
 			t.line = nil
 		}
-		if complete || err == io.EOF {
-			if !t.skipLine && (complete || len(t.line) != 0) {
-				line := cleanTerminal(t.line)
-				if (complete || line != "") && t.pattern.MatchString(line) {
-					return true, "matched: " + clipLine(line, 300), nil
-				}
+		if complete {
+			if seen := t.matchLine(true); seen != "" {
+				return true, seen, nil
 			}
-			if complete {
-				t.line, t.skipLine = t.line[:0], false
-			}
+			t.line, t.skipLine, t.tested = t.line[:0], false, 0
 		}
 		switch err {
 		case nil, bufio.ErrBufferFull:
 		case io.EOF:
+			t.mark = markAt(f, t.offset)
+			t.pending = !t.skipLine && len(t.line) != 0
+			// While a line keeps growing, check it first and at each doubling.
+			// Rechecking its entire prefix on every append would be quadratic.
+			// A quiet poll or the job's exit checks the final few bytes too.
+			if t.pending && (final || len(t.line) >= 2*t.tested) {
+				return t.checkPartial()
+			}
 			return false, "", nil
 		default:
 			return false, "", err

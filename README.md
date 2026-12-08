@@ -198,9 +198,9 @@ background job):
 
 With `job` and `pattern`, use `existing: true` to search from the beginning of the job log,
 including output returned at launch. By default the wait watches lines starting after the call
-begins. It searches displayed text, including a prompt without a trailing newline, and leaves
-the `job_output` read position alone. Lines over 8 MiB are skipped. The wait returns an error if
-the job ends before a match. Searching job output requires `job_output` to be enabled.
+begins. It searches displayed text and leaves the `job_output` read position alone. An unterminated
+prompt is checked as its line grows, when the log stays quiet for a poll, and when the job ends.
+Lines over 8 MiB are skipped. The wait returns an error if the job ends before a match. Searching job output requires `job_output` to be enabled.
 
 On timeout it fails with the last thing it saw, for example `last seen: status 503 Service Unavailable`.
 A failed connection or request is reported by its kind (`connection refused`, `timed out`,

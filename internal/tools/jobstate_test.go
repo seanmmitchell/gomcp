@@ -524,7 +524,7 @@ func TestTmuxDuplicateSession(t *testing.T) {
 // non-ASCII byte as "_"): the job runs where it was asked to, its output is
 // recorded, and its session is known as its own.
 func TestTmuxOddPaths(t *testing.T) {
-	for name, dir := range map[string]string{"hash": "jÃ¶sÃ© #P #{pane_id};", "pct": "pct%d %%x;"} {
+	for name, dir := range map[string]string{"hash": "jösé #P #{pane_id};", "pct": "pct%d %%x;"} {
 		t.Run(name, func(t *testing.T) { testTmuxOddPath(t, name, dir) })
 	}
 }
