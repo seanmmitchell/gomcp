@@ -240,7 +240,7 @@ func TestHealthFindsStatelessJobOnOriginalTmuxSocket(t *testing.T) {
 	}
 	check(0, 1)
 	r := &registry{jobs: observer}
-	wait, _, err := r.waitJob(waitIn{Job: j.ID})
+	wait, _, err := r.waitJob(waitIn{Job: j.ID}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +273,7 @@ func TestRecoveredTmuxJobOperations(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &registry{jobs: newJobManager(original.dir, other.socket, "pipe", original.shell)}
-	check, _, err := r.waitJob(waitIn{Job: j.ID})
+	check, _, err := r.waitJob(waitIn{Job: j.ID}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -524,7 +524,7 @@ func TestTmuxDuplicateSession(t *testing.T) {
 // non-ASCII byte as "_"): the job runs where it was asked to, its output is
 // recorded, and its session is known as its own.
 func TestTmuxOddPaths(t *testing.T) {
-	for name, dir := range map[string]string{"hash": "jösé #P #{pane_id};", "pct": "pct%d %%x;"} {
+	for name, dir := range map[string]string{"hash": "jÃ¶sÃ© #P #{pane_id};", "pct": "pct%d %%x;"} {
 		t.Run(name, func(t *testing.T) { testTmuxOddPath(t, name, dir) })
 	}
 }
@@ -819,6 +819,7 @@ func TestWaitForUnknownJob(t *testing.T) {
 	}
 	cs := connect(t, Config{DataDir: dir, JobBackend: "pipe"})
 	fails(t, cs, "wait_for", map[string]any{"job": 1, "timeout": 1}, "unknown")
+	fails(t, cs, "wait_for", map[string]any{"job": 1, "pattern": "never printed", "timeout": 1}, "timed out after 1s")
 }
 
 // A job that records its exit code and ends between state's read of the exit
