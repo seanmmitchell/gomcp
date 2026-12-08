@@ -71,6 +71,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		err = cmdServer(ctx, rest, stderr, true)
 	case "call-worker":
 		err = runCallWorker(ctx, os.Stdin, stdout)
+	case "tool-job":
+		err = tools.RunToolJob(ctx, os.Stdin, stdout)
 	case "tools":
 		err = cmdTools(rest, stdout, stderr)
 	case "audit":
@@ -296,7 +298,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 		fs.Var(f, flagName, help+" ("+env+")")
 	}
 	dur(&o.defaultTimeout, "timeout", "GOMCP_TIMEOUT", 15*time.Minute, false, "default bash timeout")
-	boolean(&o.backgroundOnTimeout, "background-on-timeout", "GOMCP_BACKGROUND_ON_TIMEOUT", false, "by default continue eligible foreground bash calls as jobs when their timeout expires")
+	boolean(&o.backgroundOnTimeout, "background-on-timeout", "GOMCP_BACKGROUND_ON_TIMEOUT", false, "by default continue eligible foreground Bash and native tool calls as jobs when their timeout expires")
 	dur(&o.maxTimeout, "max-timeout", "GOMCP_MAX_TIMEOUT", 24*time.Hour, false, "longest bash timeout a call may ask for")
 	dur(&o.waitTimeout, "wait-timeout", "GOMCP_WAIT_TIMEOUT", time.Minute, false, "default wait_for timeout")
 	dur(&o.waitMaxTimeout, "wait-max-timeout", "GOMCP_WAIT_MAX_TIMEOUT", 2*time.Hour, false, "longest wait_for timeout a call may ask for")

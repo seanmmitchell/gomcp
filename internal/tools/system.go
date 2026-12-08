@@ -141,6 +141,7 @@ func readKV(path, sep string) map[string]string {
 type healthIn struct{}
 
 type procIn struct {
+	toolJobOptions
 	Filter string `json:"filter,omitempty" jsonschema:"only processes whose user or command line contains this text (case-insensitive)"`
 	Sort   string `json:"sort,omitempty" jsonschema:"cpu (default), mem, pid or time"`
 	Limit  int    `json:"limit,omitempty" jsonschema:"most processes to return (default 50)"`
@@ -288,7 +289,7 @@ type proc struct {
 }
 
 func (r *registry) addProcesses() {
-	add(r, &mcp.Tool{
+	addJobTool(r, &mcp.Tool{
 		Name:  "list_processes",
 		Title: "List processes",
 		Description: "List running processes (from ps) with PID, parent, user, CPU and memory use, resident " +

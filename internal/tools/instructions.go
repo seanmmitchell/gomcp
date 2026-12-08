@@ -52,6 +52,9 @@ func Instructions(h Host, cfg Config, extra string) string {
 			"`; state like cd or exported variables does not persist between calls, so chain with && or pass cwd. " + jobs)
 	}
 	b.WriteString("Use wait_for instead of sleep loops to wait for a service, port, URL, log line or job. A wait_for timeout leaves the job running; follow its existing ID. ")
+	if !cfg.ReadOnly && !slices.Contains(cfg.Disabled, "bash") && !slices.Contains(cfg.Disabled, "job_output") {
+		b.WriteString("For long searches, waits and host queries, use background: true on the dedicated tool itself, then read its result with job_output. ")
+	}
 	if cfg.Audit != nil && !slices.Contains(cfg.Disabled, "audit_log") {
 		b.WriteString("Every tool call is recorded. After a server restart, use session_list in stateful mode and audit_log to find the original call and its result before submitting work again. ")
 	}

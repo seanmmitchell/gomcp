@@ -24,6 +24,7 @@ import (
 const maxEditSize = 64 << 20
 
 type readIn struct {
+	toolJobOptions
 	Path   string `json:"path" jsonschema:"file path (~ and paths relative to the home directory are allowed)"`
 	Offset int    `json:"offset,omitempty" jsonschema:"first line to return, counted from 1 (default 1)"`
 	Limit  int    `json:"limit,omitempty" jsonschema:"most lines to return (default 2000)"`
@@ -45,17 +46,19 @@ type editIn struct {
 }
 
 type listIn struct {
+	toolJobOptions
 	Path  string `json:"path,omitempty" jsonschema:"directory (default: the home directory)"`
 	All   bool   `json:"all,omitempty" jsonschema:"include hidden entries (names starting with a dot)"`
 	Limit int    `json:"limit,omitempty" jsonschema:"most entries to return (default 1000)"`
 }
 
 type infoIn struct {
+	toolJobOptions
 	Path string `json:"path" jsonschema:"file, directory or link to describe"`
 }
 
 func (r *registry) addFiles() {
-	add(r, &mcp.Tool{
+	addJobTool(r, &mcp.Tool{
 		Name:  "read_file",
 		Title: "Read a text file",
 		Description: "Read a text file, a range of lines at a time (offset/limit). The result ends with a note " +
@@ -93,14 +96,14 @@ func (r *registry) addFiles() {
 			"written with LF.",
 	}, true, r.editFile)
 
-	add(r, &mcp.Tool{
+	addJobTool(r, &mcp.Tool{
 		Name:  "list_directory",
 		Title: "List a directory",
 		Description: "List a directory's entries with type and permissions, size, modification time and " +
 			"symlink targets, sorted by name. Directories end in /.",
 	}, false, r.listDirectory)
 
-	add(r, &mcp.Tool{
+	addJobTool(r, &mcp.Tool{
 		Name:  "file_info",
 		Title: "Describe a file",
 		Description: "Describe a path without reading it whole: type, size, permissions, owner, modification " +

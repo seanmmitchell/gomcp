@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"time"
+
+	"github.com/gofrs/flock"
 )
 
 func handoffHelp(cfg Config) string {
@@ -37,16 +39,18 @@ func extendedJobLimit(foreground, maximum time.Duration) time.Duration {
 	return limit
 }
 
-type bashHandoff struct {
-	jobs    *jobManager
-	command string
-	limit   time.Duration
+type managedCommand struct {
+	jobs       *jobManager
+	command    string
+	limit      time.Duration
+	background bool
+	input      io.Reader // private request for a native tool worker
 }
 
-// Keep the foreground shell, cwd, environment and closed stdin. Recording its
-// pipe job from launch gives the same process and complete log to job_output
-// at handoff. Quick completions return the ordinary result and shed the record.
-func (h bashHandoff) run(ctx context.Context, o runOpts, name string, args ...string) (result, error) {
+// Recording the pipe job from launch gives the same process and complete log
+// to job_output at handoff. A foreground Bash command keeps its cwd, environment
+// and closed stdin. Native workers receive their request through private stdin.
+func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ...string) (result, error) {
 	m := h.jobs
 	m.prune(ctx)
 	session, _ := sessionFrom(ctx)
@@ -68,12 +72,19 @@ func (h bashHandoff) run(ctx context.Context, o runOpts, name string, args ...st
 	if err := ctx.Err(); err != nil {
 		return result{}, err
 	}
+	// Another server can observe a short-lived worker exit before this
+	// process has published its status. Release the lock after publication.
+	publishing := flock.New(m.path(id, ".reap"))
+	if err := publishing.Lock(); err != nil {
+		return result{}, err
+	}
 
 	// Only a live foreground call may stop this process on cancellation.
 	// After handoff the existing job manager owns it and enforces its expiry.
 	processCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
 	cmd := exec.CommandContext(processCtx, name, args...)
 	cmd.Dir, cmd.Env = o.Dir, o.Env
+	cmd.Stdin = h.input
 	cmd.Stdout, cmd.Stderr = log, log
 	if o.QuoteArgs {
 		quoteArgs(cmd)
@@ -88,13 +99,17 @@ func (h bashHandoff) run(ctx context.Context, o runOpts, name string, args ...st
 	start := time.Now().UTC()
 	if err := cmd.Start(); err != nil {
 		stop()
+		_ = publishing.Close()
 		return result{}, err
 	}
-	deadline := start.Add(h.limit)
 	j := jobMeta{ID: id, AgentSession: session.ID, Backend: "pipe", PID: cmd.Process.Pid,
-		Command: h.command, Cwd: o.Dir, Started: start, Deadline: &deadline}
+		Command: h.command, Cwd: o.Dir, Started: start}
+	if h.limit > 0 {
+		deadline := start.Add(h.limit)
+		j.Deadline = &deadline
+	}
 	done := make(chan struct{})
-	m.trackPipe(&j, startedPipe{wait: func() int {
+	m.trackPipe(&j, startedPipe{published: func() { _ = publishing.Close() }, wait: func() int {
 		_ = cmd.Wait()
 		release()
 		stop()
@@ -104,6 +119,10 @@ func (h bashHandoff) run(ctx context.Context, o runOpts, name string, args ...st
 		stop()
 		<-done
 		return result{}, fmt.Errorf("recording foreground job: %w", err)
+	}
+	if h.background && ctx.Err() == nil {
+		keep = true
+		return result{job: &j}, nil
 	}
 
 	timer := time.NewTimer(time.Until(start.Add(o.Timeout)))

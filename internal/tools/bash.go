@@ -79,7 +79,7 @@ func (r *registry) addBash() {
 			allow = *in.BackgroundOnTimeout
 		}
 		if limit := extendedJobLimit(timeout, r.cfg.JobMaxTimeout); allow && limit > timeout {
-			handoff := bashHandoff{jobs: r.jobs, command: in.Command, limit: limit}
+			handoff := managedCommand{jobs: r.jobs, command: in.Command, limit: limit}
 			runner = handoff.run
 		}
 		var (

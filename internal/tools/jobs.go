@@ -23,6 +23,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/gofrs/flock"
 )
 
 // Background jobs.
@@ -572,7 +574,10 @@ func (m *jobManager) trackPipe(j *jobMeta, p startedPipe, reaped chan struct{}) 
 	m.mu.Unlock()
 	go func() {
 		code := p.wait()
-		_ = os.WriteFile(m.path(id, ".exit"), []byte(strconv.Itoa(code)+"\n"), 0o600)
+		_ = writeAtomic(m.path(id, ".exit"), []byte(strconv.Itoa(code)+"\n"))
+		if p.published != nil {
+			p.published()
+		}
 		m.mu.Lock()
 		delete(m.pipes, id)
 		m.mu.Unlock()
@@ -581,6 +586,7 @@ func (m *jobManager) trackPipe(j *jobMeta, p startedPipe, reaped chan struct{}) 
 }
 
 type startedPipe struct {
+	published     func() // release ownership of exit status publication
 	pid           int
 	stdin         io.WriteCloser
 	wait          func() int
@@ -610,10 +616,11 @@ type jobState struct {
 	// job is never signalled, prune never removes it and waiting does not
 	// take it for ended. job_kill with remove deletes a pipe job's files
 	// (touching no process) and refuses a tmux job.
-	Unknown bool
-	Exit    *int   // set when the exit code is known
-	PID     int    // the process group to signal while Running
-	Text    string // e.g. "running", "exited 0", "killed"
+	Unknown    bool
+	publishing bool   // owner is recording the exit code; retain the files
+	Exit       *int   // set when the exit code is known
+	PID        int    // the process group to signal while Running
+	Text       string // e.g. "running", "exited 0", "killed"
 }
 
 // state is the job's status, saying so when the job was stopped at its
@@ -639,6 +646,16 @@ func (m *jobManager) endState(ctx context.Context, j jobMeta) jobState {
 	}
 	st := m.liveState(ctx, j)
 	if !st.Running {
+		if j.Backend == "pipe" {
+			// Open only existing locks. Old jobs have none. A crashed
+			// owner releases its OS lock and leaves the ordinary end state.
+			lock := flock.New(m.path(j.ID, ".reap"), flock.SetFlag(os.O_RDONLY))
+			locked, err := lock.TryRLock()
+			_ = lock.Close()
+			if !locked && err == nil {
+				st = jobState{Unknown: true, publishing: true, Text: "finishing (recording exit code)"}
+			}
+		}
 		// The job may have recorded its exit code and ended after the
 		// read above: look again before reporting it ended without one,
 		// or in an unknown state when tmux did not answer.
@@ -1121,7 +1138,7 @@ func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bo
 		return fmt.Errorf("job %d was started by another gomcp process; without tmux only that process can send it input", j.ID)
 	}
 	if p.stdin == nil {
-		return fmt.Errorf("job %d started in the foreground with closed stdin; use job_kill to signal it", j.ID)
+		return fmt.Errorf("job %d has closed stdin; use job_kill to signal it", j.ID)
 	}
 	if text != "" || enter {
 		if enter {
@@ -1167,7 +1184,7 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 		// record can still be removed: that deletes only its files and
 		// touches no process. A tmux job is left alone until tmux answers.
 		msg := fmt.Sprintf("job %d is in an %s state: not signalled", j.ID, st.Text)
-		if !remove || j.Backend == "tmux" {
+		if !remove || j.Backend == "tmux" || st.publishing {
 			return "", errors.New(msg + " or removed")
 		}
 		m.removeFiles(j.ID)
@@ -1300,7 +1317,7 @@ func (m *jobManager) removeFiles(id int) {
 	// Not while advanceMark writes the read mark, which it would leave behind.
 	m.marks.Lock()
 	defer m.marks.Unlock()
-	for _, ext := range []string{".log", ".exit", ".read", ".expired", ".ready", ".launch"} {
+	for _, ext := range []string{".log", ".exit", ".read", ".expired", ".ready", ".launch", ".reap"} {
 		_ = os.Remove(m.path(id, ext))
 	}
 	// writeAtomic's temporary files, left by a gomcp that died mid-write.

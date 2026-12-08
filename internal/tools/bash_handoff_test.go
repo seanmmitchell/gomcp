@@ -124,7 +124,7 @@ func TestBashHandoffCancelled(t *testing.T) {
 	needShell(t)
 	dir := t.TempDir()
 	m := newJobManager(filepath.Join(dir, "jobs"), "", "pipe", []string{"bash", "-c"})
-	h := bashHandoff{jobs: m, command: "sleep 30", limit: 24 * time.Hour}
+	h := managedCommand{jobs: m, command: "sleep 30", limit: 24 * time.Hour}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)

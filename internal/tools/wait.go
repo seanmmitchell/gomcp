@@ -19,6 +19,7 @@ import (
 )
 
 type waitIn struct {
+	toolJobOptions
 	Service  string `json:"service,omitempty" jsonschema:"systemd unit: wait until it reaches state"`
 	State    string `json:"state,omitempty" jsonschema:"with service: active (default), inactive, failed, activating, ..."`
 	Port     string `json:"port,omitempty" jsonschema:"TCP port (localhost) or host:port: wait until it accepts a connection"`
@@ -32,7 +33,6 @@ type waitIn struct {
 	Pattern  string `json:"pattern,omitempty" jsonschema:"regular expression for file or journal lines"`
 	Existing bool   `json:"existing,omitempty" jsonschema:"with file and pattern: also match lines already in the file (default: only lines written after the wait starts)"`
 	Job      int    `json:"job,omitempty" jsonschema:"background job id: wait until it ends"`
-	Timeout  int    `json:"timeout,omitempty" jsonschema:"seconds to wait before giving up (the default and the maximum are in the tool description)"`
 }
 
 func (r *registry) addWait() {
@@ -43,7 +43,7 @@ func (r *registry) addWait() {
 		reach, open = " "+pol.reach(), pol.openWorld()
 	}
 	const title = "Wait for a condition"
-	add(r, &mcp.Tool{
+	addJobTool(r, &mcp.Tool{
 		Name:  "wait_for",
 		Title: title,
 		Description: "Wait until one condition holds, instead of polling with sleep in bash: a systemd service " +

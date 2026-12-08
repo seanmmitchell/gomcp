@@ -175,6 +175,24 @@ Use `background: true` at launch for interactive jobs. A client cancellation bef
 the foreground execution. Set `--background-on-timeout` to enable handoff by default on a server.
 A call can set `background_on_timeout: false` to request a hard stop.
 
+#### Background searches, waits and host queries
+
+Pass `{"pattern":"build failed","path":".","background":true}` directly to `search_text`.
+It returns a job ID. Read the matching lines and summary with `job_output`. A failed search
+records its diagnostic and a nonzero exit code. `wait_for` with the job ID waits for completion,
+and `job_kill` stops a running search.
+
+The same arguments work on `find_files`, `read_file`, `file_info`, `list_directory`, `wait_for`,
+`journal`, `service_status`, `network_info`, `list_processes` and `list_packages`. These jobs run
+the native tool with its usual arguments, session directory and access checks. Results become
+available when the tool finishes. Background execution requires the server's job tools.
+
+Use `background_on_timeout: true` and a foreground `timeout` in seconds to wait for a result
+inline and hand off slow work using the same extension tiers as Bash. For `wait_for`, the
+foreground limit defaults to `--wait-timeout` and the extended wait also respects
+`--wait-max-timeout`. An immediate background wait keeps its normal condition timeout.
+Tools that call an external helper also retain that helper's own time limit.
+
 ### Recovering after an MCP server restart
 
 With the default audit database, ordinary foreground shell commands, file or journal waits and
@@ -565,7 +583,7 @@ as that file (keep it 0600 root:root).
 | `--sudo` | `GOMCP_SUDO` | false | run `journalctl`, `systemctl` and `ss` through `sudo -n` for a full view (under `timeout` when sudo also runs that without a password, so a stopped helper ends with what it started; with a NOPASSWD rule for just the helpers, add `/usr/bin/timeout` to it. Before sudo 1.9.15 gomcp finds out by trying it once per process, and sudo logs a try that needs a password as a failed sudo) |
 | `--shell` | `GOMCP_SHELL` | `bash -lc` | the command `bash` runs commands with |
 | `--timeout`, `--max-timeout` | `GOMCP_TIMEOUT`, `GOMCP_MAX_TIMEOUT` | 15m, 24h | default and longest timeout of a `bash` call |
-| `--background-on-timeout` | `GOMCP_BACKGROUND_ON_TIMEOUT` | false | continue eligible foreground Bash calls as jobs when the foreground timeout expires |
+| `--background-on-timeout` | `GOMCP_BACKGROUND_ON_TIMEOUT` | false | continue eligible foreground Bash and native tool calls as jobs when the foreground timeout expires |
 | `--wait-timeout`, `--wait-max-timeout` | `GOMCP_WAIT_TIMEOUT`, `GOMCP_WAIT_MAX_TIMEOUT` | 1m, 2h | default and longest `wait_for` timeout |
 | `--job-timeout` | `GOMCP_JOB_TIMEOUT` | 7d | time limit of a background job that sets none; `none` for no limit |
 | `--job-max-timeout` | `GOMCP_JOB_MAX_TIMEOUT` | none | longest limit a job may ask for; `none` lets a job run with no limit (`timeout: -1`) |
