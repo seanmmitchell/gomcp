@@ -27,6 +27,7 @@ func TestBackgroundSearch(t *testing.T) {
 	// A new registry follows the job using only its persisted metadata.
 	other := connect(t, cfg)
 	contains(t, ok(t, other, "wait_for", map[string]any{"session": s, "job": id, "timeout": 15}), "exited 0")
+	contains(t, ok(t, other, "wait_for", map[string]any{"session": s, "job": id, "pattern": "needle", "existing": true}), "needle")
 	contains(t, ok(t, other, "job_output", map[string]any{"session": s, "id": id}), inline)
 
 	args["pattern"], args["literal"] = "[", false

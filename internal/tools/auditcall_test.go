@@ -88,6 +88,7 @@ func (m *startAudit) Query(_ context.Context, q AuditQuery) ([]CallRecord, error
 		c := m.recs[i]
 		switch {
 		case q.ID != 0 && c.ID != q.ID,
+			q.BeforeID > 0 && c.ID >= q.BeforeID,
 			q.Tool != "" && c.Tool != q.Tool,
 			q.Host != "" && c.Host != q.Host,
 			q.Failed && c.OK && c.State == "",
@@ -202,6 +203,114 @@ func TestAuditRefusesDuplicateKeys(t *testing.T) {
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+// lostAuditReply models a committed insert whose confirmation didn't arrive.
+type lostAuditReply struct{ memAudit }
+
+func (a *lostAuditReply) Record(ctx context.Context, c CallRecord) error {
+	a.memAudit.Record(ctx, c)
+	return errors.New("lost database reply")
+}
+
+func TestAuditRejectedCallLostReply(t *testing.T) {
+	store := &lostAuditReply{}
+	cs := connect(t, Config{Audit: store, AuditRequired: true})
+	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "missing_tool"})
+	if err == nil || !strings.Contains(err.Error(), "unknown tool") {
+		t.Fatalf("unknown tool changed its protocol error: %v", err)
+	}
+	if got := store.all(); len(got) != 1 || got[0].Error != "unknown tool" {
+		t.Errorf("records after ambiguous insert = %+v", got)
+	}
+}
+
+func TestAuditMCPRejectionAfterShutdown(t *testing.T) {
+	calls, audit := NewCalls(), &memAudit{}
+	var log bytes.Buffer
+	cs := connect(t, Config{Calls: calls, Audit: audit, Logger: slog.New(slog.NewTextHandler(&log, nil))})
+	calls.Cancel()
+	params := &mcp.CallToolParams{Name: "missing_tool"}
+	if _, err := cs.CallTool(t.Context(), params); err == nil || !strings.Contains(err.Error(), "unknown tool") {
+		t.Fatalf("unknown tool changed its protocol error: %v", err)
+	}
+	if got := audit.all(); len(got) != 0 {
+		t.Errorf("wrote a record after closing admission: %+v", got)
+	}
+	contains(t, log.String(), "tool call rejected", "missing_tool", "unknown tool")
+}
+
+func TestRejectedSessionAttribution(t *testing.T) {
+	cfg := statefulConfig(t)
+	store := &memAudit{}
+	cfg.Audit = store
+	cs := connect(t, cfg)
+	const session = "s0a1b2c3d4e5f"
+	for i, tc := range []struct{ args, want string }{
+		{`{"SESSION":"s111111111111"}`, ""},
+		{`{"session":"s0a1b2c3d4e5f","Session":"s111111111111"}`, session},
+		{`{"session":"s0a1b2c3d4e5f","sess\u0069on":"s111111111111","unknown":true}`, ""},
+	} {
+		if _, failed := callRaw(t, cs, "list_directory", tc.args); !failed {
+			t.Fatalf("bad arguments were accepted: %s", tc.args)
+		}
+		recs := store.all()
+		if len(recs) != i+1 {
+			t.Fatalf("after %d rejected calls, got %d audit records", i+1, len(recs))
+		}
+		if got := recs[i]; got.AgentSession != tc.want || got.Error != "invalid tool arguments" {
+			t.Errorf("args %s: recorded session %q, error %q; want %q and a schema rejection", tc.args, got.AgentSession, got.Error, tc.want)
+		}
+	}
+}
+
+// Exercise the SDK's two refusal paths over MCP. Accepted calls keep their
+// original audit owner, whether they run here or in a worker.
+func TestAuditMCPRejections(t *testing.T) {
+	cfg := statefulConfig(t)
+	cfg.Transport, cfg.Remote = "stdio", "local-client"
+	local, worker := &memAudit{}, &memAudit{}
+	var log bytes.Buffer
+	cfg.Logger = slog.New(slog.NewTextHandler(&log, nil))
+	cfg.Audit = worker
+	exec := NewExecutor(cfg)
+	cfg.Audit, cfg.Forward = local, exec.Run
+	cs := connect(t, cfg)
+
+	const secret = "sensitive-input-marker"
+	const session = "s0a1b2c3d4e5f"
+	params := &mcp.CallToolParams{Name: "missing_tool", Arguments: map[string]any{"session": session, "extra": secret}}
+	if _, err := cs.CallTool(t.Context(), params); err == nil || !strings.Contains(err.Error(), "unknown tool") {
+		t.Fatalf("unknown tool changed its protocol error: %v", err)
+	}
+	// A schema error is a tool-error result. The bad session value and
+	// any validation details may contain secrets.
+	if _, failed := call(t, cs, "list_directory", map[string]any{"session": secret, "extra": secret}); !failed {
+		t.Fatal("invalid arguments succeeded")
+	}
+	fails(t, cs, "list_directory", map[string]any{"session": session}, "no session")
+	ok(t, cs, "session_list", nil)
+	recs := local.all()
+	if len(recs) != 3 || recs[2].Tool != "session_list" || !recs[2].OK {
+		t.Fatalf("transport records = %+v", recs)
+	}
+	for i, want := range []struct{ tool, reason, session string }{
+		{"missing_tool", "unknown tool", session},
+		{"list_directory", "invalid tool arguments", ""},
+	} {
+		c := recs[i]
+		if c.Tool != want.tool || c.Error != want.reason || c.AgentSession != want.session ||
+			c.OK || c.Duration != 0 || c.Started.IsZero() || c.Finished.Before(c.Started) ||
+			c.Args != "" || c.Output != "" || c.Client != "client test" || c.Remote != cfg.Remote || c.Transport != cfg.Transport {
+			t.Errorf("rejected call = %+v", c)
+		}
+	}
+	if calls := worker.all(); len(calls) != 1 || calls[0].Tool != "list_directory" || calls[0].OK {
+		t.Errorf("worker records = %+v", calls)
+	}
+	if text := log.String(); strings.Contains(text, secret) || strings.Count(text, "tool call rejected") != 2 {
+		t.Errorf("unexpected rejection log: %s", text)
+	}
 }
 
 // A call is recorded when it starts, so a call that never ends (gomcp
@@ -386,6 +495,92 @@ func TestAuditRecordsBeforeLogging(t *testing.T) {
 	if len(seen) != 2 {
 		t.Errorf("log lines %q", seen)
 	}
+}
+
+func TestAuditLogPagination(t *testing.T) {
+	a := &startAudit{local: true}
+	add := func(tool, arg string) {
+		t.Helper()
+		if err := a.Record(t.Context(), CallRecord{Started: time.Now(), Tool: tool, Args: arg, OK: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("bash", "oldest-marker")
+	add("read_file", "unrelated")
+	add("bash", "second")
+	add("bash", "third")
+	cs := connect(t, Config{Audit: a})
+	page := ok(t, cs, "audit_log", map[string]any{"tool": "bash", "limit": 2})
+	contains(t, page, "third", "second", "before_id=3")
+	if strings.Contains(page, "unrelated") || strings.Contains(page, "oldest-marker") {
+		t.Fatal(page)
+	}
+	add("bash", "arrived-later")
+	page = ok(t, cs, "audit_log", map[string]any{"tool": "bash", "limit": 1, "before_id": 3})
+	contains(t, page, "oldest-marker")
+	if strings.Contains(page, "before_id") || strings.Contains(page, "arrived-later") || strings.Contains(page, "second") {
+		t.Fatal(page)
+	}
+	contains(t, ok(t, cs, "audit_log", map[string]any{"before_id": 1}), "no matching tool calls")
+	fails(t, cs, "audit_log", map[string]any{"before_id": 0}, "before_id")
+	fails(t, cs, "audit_log", map[string]any{"id": 1, "before_id": 4}, "before_id")
+}
+
+func TestAuditLogPaginationUnderOutputCap(t *testing.T) {
+	a := &startAudit{local: true}
+	for range 24 {
+		if err := a.Record(t.Context(), CallRecord{Started: time.Now(), Tool: "bash", Args: strings.Repeat("x", 100)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cs := connect(t, Config{Audit: a, MaxOutput: 700})
+	args := map[string]any{"tool": "bash"}
+	next := 24
+	for next > 0 {
+		page := ok(t, cs, "audit_log", args)
+		start := next
+		for _, line := range strings.Split(page, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			id, err := strconv.Atoi(fields[0])
+			if err != nil {
+				continue
+			}
+			if id != next {
+				t.Fatalf("missing or repeated ID %d:\n%s", next, page)
+			}
+			next--
+		}
+		if start == next || strings.Contains(page, "elided") {
+			t.Fatal(page)
+		}
+		if next > 0 {
+			contains(t, page, "before_id="+strconv.Itoa(next+1))
+			args["before_id"] = next + 1
+		} else if strings.Contains(page, "before_id") {
+			t.Fatal(page)
+		}
+	}
+}
+
+func TestAuditLogWideRow(t *testing.T) {
+	a := &startAudit{local: true}
+	for range 2 {
+		if err := a.Record(t.Context(), CallRecord{Started: time.Now(), Tool: "bash", Client: strings.Repeat("x", 256)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cs := connect(t, Config{Audit: a, MaxOutput: 120})
+	if page := ok(t, cs, "audit_log", map[string]any{"tool": "bash"}); page != "id=2 before_id=2" {
+		t.Fatalf("wide row with more matches: %s", page)
+	}
+	if page := ok(t, cs, "audit_log", map[string]any{"tool": "bash", "before_id": 2}); page != "id=1" {
+		t.Fatalf("final wide row: %s", page)
+	}
+	cs = connect(t, Config{Audit: a, MaxOutput: 8})
+	fails(t, cs, "audit_log", map[string]any{"tool": "bash"}, "max-output is too small")
 }
 
 // audit_log shows only this host's calls unless AuditAllHosts.

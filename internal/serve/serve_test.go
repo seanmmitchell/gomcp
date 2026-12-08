@@ -135,15 +135,21 @@ func TestHandlerAuth(t *testing.T) {
 	if text := res.Content[0].(*mcp.TextContent).Text; !strings.HasPrefix(text, "status:") {
 		t.Errorf("guest_health = %q", text)
 	}
-	// The audit record carries the real client address, not a spoofed one.
+	// Unknown tools can fail at protocol level, unlike an ordinary tool
+	// error. Both calls must have the transport's real client address.
+	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "missing_tool"}); err == nil {
+		t.Fatal("unknown tool succeeded over HTTP")
+	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	if len(rec.recs) != 1 {
-		t.Fatalf("%d audit records, want 1", len(rec.recs))
+	if len(rec.recs) != 2 || rec.recs[0].Tool != "guest_health" ||
+		rec.recs[1].Tool != "missing_tool" || rec.recs[1].Error != "unknown tool" {
+		t.Fatalf("HTTP audit records = %+v", rec.recs)
 	}
-	r := rec.recs[0]
-	if r.Tool != "guest_health" || r.Transport != "http" || !strings.HasPrefix(r.Remote, "127.0.0.1:") {
-		t.Errorf("audit record = %+v", r)
+	for _, r := range rec.recs {
+		if r.Transport != "http" || !strings.HasPrefix(r.Remote, "127.0.0.1:") {
+			t.Errorf("audit record = %+v", r)
+		}
 	}
 }
 

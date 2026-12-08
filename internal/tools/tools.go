@@ -261,6 +261,9 @@ func Register(s *mcp.Server, cfg Config) ([]string, error) {
 		}
 	}
 	r.addAll()
+	if s != nil {
+		s.AddReceivingMiddleware(r.auditRejections)
+	}
 	var names []string
 	for _, i := range r.infos {
 		if i.Enabled {
@@ -531,13 +534,11 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 		return
 	}
 	mcp.AddTool(r.server, t, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
-		call := Invocation{Tool: t.Name, Arguments: req.Params.Arguments, Client: clientName(req), Remote: r.cfg.Remote}
-		if req.Session != nil {
-			call.Session = req.Session.ID()
+		if dispatched, ok := ctx.Value(dispatchKey{}).(*bool); ok {
+			*dispatched = true
 		}
-		if req.Extra != nil && req.Extra.Header.Get(RemoteHeader) != "" {
-			call.Remote = req.Extra.Header.Get(RemoteHeader)
-		}
+		call := r.origin(req)
+		call.Tool, call.Arguments = t.Name, req.Params.Arguments
 		var out string
 		var err error
 		if r.cfg.Forward != nil && t.Name != "guest_health" && t.Name != "audit_log" && t.Name != "session_list" {
@@ -557,6 +558,18 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 		}
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: out}}}, nil, nil
 	})
+}
+
+// origin identifies a request independently of its untrusted tool arguments.
+func (r *registry) origin(req *mcp.CallToolRequest) Invocation {
+	call := Invocation{Client: clientName(req), Remote: r.cfg.Remote}
+	if req.Session != nil {
+		call.Session = req.Session.ID()
+	}
+	if req.Extra != nil && req.Extra.Header.Get(RemoteHeader) != "" {
+		call.Remote = req.Extra.Header.Get(RemoteHeader)
+	}
+	return call
 }
 
 // ClientGone reports whether the HTTP request a call came in on has ended
@@ -589,16 +602,8 @@ func (r *registry) cancelled(ctx context.Context) error {
 // audit record (the transport sets it; clients cannot).
 const RemoteHeader = "X-Gomcp-Remote-Addr"
 
-// record starts the audit record of a call, if there is an audit store;
-// finish completes it. With early set and a store that records calls in
-// two steps (CallStarter), the start is written now, before the tool runs.
-// If that fails the call runs anyway and is recorded whole when it ends,
-// unless Config.AuditRequired refuses it (the error is set).
-func (r *registry) record(origin Invocation, tool, args, session string, start time.Time, early bool) *auditCall {
-	if r.cfg.Audit == nil {
-		return nil
-	}
-	c := CallRecord{
+func (r *registry) callRecord(origin Invocation, tool, args, session string, start time.Time) CallRecord {
+	return CallRecord{
 		Started:   start.UTC(),
 		Host:      r.host,
 		Tool:      tool,
@@ -611,6 +616,18 @@ func (r *registry) record(origin Invocation, tool, args, session string, start t
 
 		AgentSession: clipLine(session, 64),
 	}
+}
+
+// record starts the audit record of a call, if there is an audit store;
+// finish completes it. With early set and a store that records calls in
+// two steps (CallStarter), the start is written now, before the tool runs.
+// If that fails the call runs anyway and is recorded whole when it ends,
+// unless Config.AuditRequired refuses it (the error is set).
+func (r *registry) record(origin Invocation, tool, args, session string, start time.Time, early bool) *auditCall {
+	if r.cfg.Audit == nil {
+		return nil
+	}
+	c := r.callRecord(origin, tool, args, session, start)
 	a := &auditCall{r: r, rec: c}
 	s, ok := r.cfg.Audit.(CallStarter)
 	if !ok || !early {

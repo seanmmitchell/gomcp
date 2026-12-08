@@ -36,9 +36,8 @@ const sessionArgText = "required: your session id from session_start, like s1a2b
 // fill in required arguments far more reliably than ones a description
 // asks for. The SDK refuses a call without it before add sees it, as any
 // call that does not match its schema, so that refusal names session_start
-// only through the argument's description and leaves no audit record; a
-// malformed, unknown or closed session reaches add, which refuses and
-// records it.
+// only through the argument's description. The receiving middleware records
+// that rejection. A malformed, unknown or closed session reaches add.
 func sessionSchema[In any](free, follow bool) (*jsonschema.Schema, error) {
 	s, err := jsonschema.For[In](nil)
 	if err != nil {
@@ -266,6 +265,7 @@ func (r *registry) sessionStart(ctx context.Context, in sessionStartIn) (string,
 		return msg + "This server has no shell: the session groups your calls.", nil
 	}
 	msg += "workspace: " + m.Workspace + " (bash starts there; relative paths resolve there)\n"
+	msg += "Jobs and host services are shared across sessions.\n"
 	if !posixShell(r.cfg.Shell) {
 		return msg + fmt.Sprintf("The shell here (%s) is not a POSIX shell: each bash call starts in the session's "+
 			"directory, but a change of directory or environment does not carry over to the next call: do the steps "+

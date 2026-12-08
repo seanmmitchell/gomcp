@@ -72,7 +72,7 @@ func (r *registry) addJobs() {
 	add(r, &mcp.Tool{
 		Name:  "job_list",
 		Title: "List background jobs",
-		Description: "List background jobs (from this and earlier connections) with id, state, exit code, age, " +
+		Description: "List background jobs across sessions and connections with id, state, exit code, age, " +
 			"time limit, working directory and command, plus the tmux command a person can use to watch each one.",
 	}, false, r.jobList)
 }
@@ -165,9 +165,8 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	if len(jobs) == 0 {
 		return "no background jobs (start one with bash and background: true)", nil
 	}
-	// The SESSION column, once a gomcp in stateful mode has started a job.
-	// Every session sees, and may stop, every job.
-	sessions := slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.AgentSession != "" })
+	// Older jobs may have no session recorded. Show that alongside the current sessions.
+	sessions := r.cfg.stateful() || slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.AgentSession != "" })
 	tmuxJobs := slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.Backend == "tmux" })
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)

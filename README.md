@@ -28,7 +28,7 @@ Issues and pull requests are welcome; see [Development](#development).
 | `job_input` | Type a line, or send keys such as `C-c`, `Up` or `Enter`, to a running job, then return what it printed | **yes** |
 | `job_kill` | Signal a job's process group (TERM by default) and optionally remove the job | **yes** |
 | `job_list` | Background jobs with state, exit code, age, time limit, command and (stateful mode) session | no |
-| `wait_for` | Wait, with a timeout, until a service is active, a port opens or closes, a URL returns 200 (or a given status or text), a line appears in a file or the journal, or a job ends | no |
+| `wait_for` | Wait, with a timeout, until a service is active, a port opens or closes, a URL returns 200 (or a given status or text), a line appears in a file, the journal or job output, or a job ends | no |
 | `read_file` | Read a text file by line range. Refuses binary files | no |
 | `write_file` | Write or append to a file and create parent directories. Writes in place: the file keeps its owner, mode, ACLs and links, and programs that have it open see the new content (a narrower `mode` does not shut them out). A failed write (disk full, quota, size limit) leaves the old content, or says if it could not put it back; a failed append says how much of the text it added, which stays. A crash or kill during the write can leave a mix of old and new, and readers can see a partly written file. Files in `/proc`, `/sys` and similar kernel file systems are opened with `O_TRUNC` and written at once. So is a file on a FUSE mount that refuses in-place writes (mountpoint-s3, rclone mount without a VFS cache), so a failed write there can leave it short; on macOS and FreeBSD only while bash is enabled (without it such a write fails). A file that a lease holder (an NFS or SMB client) has open is written once it lets go, waited for up to 15 seconds past `fs.lease-break-time` in all, per call | **yes** |
 | `edit_file` | Replace exact text, unique unless `replace_all`. Handles CRLF files. Returns a unified diff of the change; `dry_run` shows the diff without writing. Writes in place like `write_file`, and fails instead of overwriting a change made since the read | **yes** |
@@ -238,7 +238,13 @@ background job):
 | `url` (+ `status`, `contains`, `insecure`) | a URL returns 2xx, or that status, and optionally contains text |
 | `file` (+ `pattern`, `existing`) | a file exists, or a new line matching a regex is written to it |
 | `journal` + `pattern` | a new journal line for a unit matches a regex |
-| `job` | a background job ends |
+| `job` (+ `pattern`, `existing`) | a background job ends, or a line in its output matches a regex |
+
+With `job` and `pattern`, use `existing: true` to search from the beginning of the job log,
+including output returned at launch. By default the wait watches lines starting after the call
+begins. It searches displayed text and leaves the `job_output` read position alone. An unterminated
+prompt is checked as its line grows, when the log stays quiet for a poll, and when the job ends.
+Lines over 8 MiB are skipped. The wait returns an error if the job ends before a match. Searching job output requires `job_output` to be enabled.
 
 On timeout it fails with the last thing it saw, for example `last seen: status 503 Service Unavailable`.
 A failed connection or request is reported by its kind (`connection refused`, `timed out`,
@@ -286,7 +292,21 @@ Every tool call goes to an audit database as well as to the log. Each record hol
 duration, host, tool, arguments, result (output capped at 64 kB), error, client name and version,
 MCP session, transport and remote address, and in [stateful mode](#stateful-mode-sessions) the
 session the call was made in. Use it to review what an agent did on a machine, or
-let the model review it with the `audit_log` tool.
+let the model review it with the `audit_log` tool. Results are newest first, up to `limit`
+per page (default 50, maximum 1000). If older matches exist, the footer gives a `before_id`:
+repeat the same filters with that value to continue below the last displayed ID. Newer calls
+can arrive between requests without moving the cursor. Each page applies `since` relative to the
+time of that request. A call can age out of the window or finish between pages. If one row exceeds the
+output budget, the page gives its `id` for lookup and the next `before_id` if available.
+
+When MCP rejects a decoded `tools/call` request before dispatch because the tool name is
+unknown or the tool arguments are invalid, gomcp logs a warning and records a failed call
+with zero execution time. The record includes the requested tool, client information and,
+in stateful mode, a valid ID in a single top-level `session` argument.
+The reason is either `unknown tool` or `invalid tool arguments`. The arguments and the SDK's
+validation message are omitted because they can contain sensitive values. If the insert fails,
+gomcp logs the storage error and preserves the MCP response. Rejections arriving after shutdown
+has closed the audit writer are logged as warnings.
 
 A call is recorded when it starts, before the tool runs, and completed when it ends. A call without
 a result shows as `RUNNING` while the gomcp process that runs it is alive, and as `INTERRUPTED` once
@@ -505,7 +525,8 @@ claude mcp add my-vm -- ssh -T -o BatchMode=yes my-vm /usr/local/bin/gomcp
 ## Serve HTTP for Open WebUI and other network clients
 
 The HTTP mode serves [streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http)
-at `http://<address>/mcp`. It runs stateless and requires a bearer token on every request.
+at `http://<address>/mcp`. Each request to `/mcp` requires a bearer token.
+The HTTP transport is stateless in both gomcp session modes.
 `/healthz` answers `ok` without a token. While the transport is running, closing the HTTP request cancels its tool call. If the transport
 itself restarts, the execution process can still finish and record the result.
 
@@ -517,6 +538,18 @@ tar xzf gomcp_v0.1.0_linux_amd64.tar.gz && cd gomcp_v0.1.0_linux_amd64
 sudo ./deploy/install.sh --user localadmin --listen 192.0.2.10:8765 --allow 192.0.2.20
 sudo cat /etc/gomcp/token
 ```
+
+On a shared host, set `GOMCP_MODE=stateful` in `/etc/gomcp/gomcp.env`. If the service account
+has no writable home, set `GOMCP_WORKSPACE_DIR=/var/lib/gomcp/workspaces` for shell sessions.
+The stock units create `/var/lib/gomcp` for the service account. On a fresh installation with
+no writable home or configured data directory, also set `GOMCP_DATA_DIR=/var/lib/gomcp`.
+On an existing installation, keep its data directory so its jobs and audit history stay available.
+Let active calls and jobs finish, then run `sudo systemctl restart gomcp-calls.service gomcp.service`
+with the stock units.
+Reconnect and call `session_start` once per independent task. With `bash` enabled, use the returned
+workspace for that task's files. Jobs and host services are shared across sessions. When job tools are enabled,
+`job_list` shows the session that started each job (`-` for a job started without a session).
+Use `audit_log` with `in_session` to find one session's calls when auditing is enabled.
 
 Running it again upgrades the binary and unit. It keeps the token, `/etc/gomcp/gomcp.env` (unless
 `--force`) and the firewall. It warns when a group or others could read the kept token, or its
