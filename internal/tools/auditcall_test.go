@@ -224,6 +224,21 @@ func TestAuditRejectedCallLostReply(t *testing.T) {
 	}
 }
 
+func TestAuditMCPRejectionAfterShutdown(t *testing.T) {
+	calls, audit := NewCalls(), &memAudit{}
+	var log bytes.Buffer
+	cs := connect(t, Config{Calls: calls, Audit: audit, Logger: slog.New(slog.NewTextHandler(&log, nil))})
+	calls.Cancel()
+	params := &mcp.CallToolParams{Name: "missing_tool"}
+	if _, err := cs.CallTool(t.Context(), params); err == nil || !strings.Contains(err.Error(), "unknown tool") {
+		t.Fatalf("unknown tool changed its protocol error: %v", err)
+	}
+	if got := audit.all(); len(got) != 0 {
+		t.Errorf("wrote a record after closing admission: %+v", got)
+	}
+	contains(t, log.String(), "tool call rejected", "missing_tool", "unknown tool")
+}
+
 // Exercise the SDK's two refusal paths over MCP. Accepted calls keep their
 // original audit owner, whether they run here or in a worker.
 func TestAuditMCPRejections(t *testing.T) {

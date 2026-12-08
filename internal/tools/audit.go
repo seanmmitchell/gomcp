@@ -554,22 +554,29 @@ func (r *registry) auditRejections(next mcp.MethodHandler) mcp.MethodHandler {
 		}
 		tool := clipLine(call.Params.Name, 128)
 		origin := r.origin(call)
-		if r.cfg.Audit != nil {
-			_, done, _ := r.cfg.Calls.begin(ctx)
-			defer done()
-			c := r.callRecord(origin, tool, "", session, start)
-			c.Finished, c.Error = time.Now().UTC(), reason
-			// This failed call never ran. Insert it once: if the database
-			// committed but lost the reply, a retry would invent a second refusal.
-			writeCtx, cancel := context.WithTimeout(context.Background(), auditWriteTimeout)
-			err := r.cfg.Audit.Record(writeCtx, c)
-			cancel()
-			if err != nil {
-				r.cfg.Logger.Error("audit: recording the rejected call failed", "tool", tool, "error", err)
-			}
-		}
+		r.recordRejection(ctx, origin, tool, session, start, reason)
 		r.cfg.Logger.Warn("tool call rejected", "tool", tool, "reason", reason, "session", session, "client", origin.Client, "remote", origin.Remote)
 		return res, err
+	}
+}
+
+func (r *registry) recordRejection(ctx context.Context, origin Invocation, tool, session string, start time.Time, reason string) {
+	if r.cfg.Audit == nil {
+		return
+	}
+	_, done, err := r.cfg.Calls.begin(ctx)
+	if err != nil {
+		return // shutdown closed admission; the caller still logs the refusal
+	}
+	defer done()
+	c := r.callRecord(origin, tool, "", session, start)
+	c.Finished, c.Error = time.Now().UTC(), reason
+	// Insert once: if the database committed but lost the reply, retrying
+	// would invent a second refusal.
+	writeCtx, cancel := context.WithTimeout(context.Background(), auditWriteTimeout)
+	defer cancel()
+	if err := r.cfg.Audit.Record(writeCtx, c); err != nil {
+		r.cfg.Logger.Error("audit: recording the rejected call failed", "tool", tool, "error", err)
 	}
 }
 

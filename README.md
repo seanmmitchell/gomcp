@@ -249,7 +249,8 @@ and records a failed call with zero execution time. The record includes the requ
 client information and, in stateful mode, a well-formed session ID supplied by the caller.
 The reason is either `unknown tool` or `invalid tool arguments`. The arguments and the SDK's
 validation message are omitted because they can contain sensitive values. If the insert fails,
-gomcp logs the storage error and preserves the MCP response.
+gomcp logs the storage error and preserves the MCP response. Rejections arriving after shutdown
+has closed the audit writer are logged as warnings.
 
 A call is recorded when it starts, before the tool runs, and completed when it ends. A call without
 a result shows as `RUNNING` while the gomcp process that runs it is alive, and as `INTERRUPTED` once
