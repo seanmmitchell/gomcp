@@ -1,6 +1,8 @@
 package tools
 
 import (
+	"encoding/json"
+	"errors"
 	"regexp"
 	"strings"
 	"unicode"
@@ -8,15 +10,53 @@ import (
 )
 
 type patternOptions struct {
-	MatchLeadAndTailWhitespace bool `json:"match_lead_and_tail_whitespace,omitempty" jsonschema:"require literal whitespace at the beginning and end of the search pattern (default: ignore surrounding whitespace)"`
+	MatchLeadAndTailWhitespace whitespaceMode `json:"match_lead_and_tail_whitespace,omitempty" jsonschema:"auto (default) matches with or without surrounding pattern whitespace, true requires it, false ignores it"`
+}
+
+// The wire format accepts JSON booleans and the string "auto". Keep false
+// distinct from the zero value when forwarding arguments to a native job.
+type whitespaceMode string
+
+const (
+	whitespaceAuto    whitespaceMode = ""
+	whitespaceExact   whitespaceMode = "true"
+	whitespaceTrimmed whitespaceMode = "false"
+)
+
+func (m *whitespaceMode) UnmarshalJSON(data []byte) error {
+	switch string(data) {
+	case "true", "false":
+		*m = whitespaceMode(data)
+	default:
+		var name string
+		if json.Unmarshal(data, &name) != nil || name != "auto" {
+			return errors.New(`match_lead_and_tail_whitespace must be "auto", true, or false`)
+		}
+		*m = whitespaceAuto
+	}
+	return nil
+}
+
+func (m whitespaceMode) MarshalJSON() ([]byte, error) {
+	if m == whitespaceAuto {
+		return []byte(`"auto"`), nil
+	}
+	return []byte(m), nil
+}
+
+// These searches test whether a pattern occurs anywhere in the input.
+// Removing literal edge padding therefore admits both the padded and the
+// unpadded occurrence. No alternation is needed for auto in that case.
+func (o patternOptions) expression(s string, literal bool) string {
+	if o.MatchLeadAndTailWhitespace == whitespaceExact {
+		return s
+	}
+	return trimExpression(s, literal)
 }
 
 // Ignore padding around a pasted expression. A whitespace-only query still
 // searches for that whitespace. In a regex, preserve an escaped final space.
-func (o patternOptions) expression(s string, literal bool) string {
-	if o.MatchLeadAndTailWhitespace {
-		return s
-	}
+func trimExpression(s string, literal bool) string {
 	left := strings.TrimLeftFunc(s, unicode.IsSpace)
 	if left == "" {
 		return s

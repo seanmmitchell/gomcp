@@ -261,9 +261,10 @@ Lines over 8 MiB are skipped. If the job ends before a match, the error includes
 and a short excerpt from the end of its output. Searching job output requires `job_output` to be enabled.
 
 `wait_for`, `search_text`, `journal` (`grep`), and the `wait_for` argument on `job_output` and
-`job_input` ignore literal whitespace around a search pattern by default. Set
-`match_lead_and_tail_whitespace: true` to require that whitespace. Spaces inside a pattern,
-regex escapes such as `\s`, and patterns made entirely of whitespace keep their meaning.
+`job_input` accept `match_lead_and_tail_whitespace`. Omit it or pass `"auto"` to find
+occurrences with or without the literal whitespace around the query. Pass `true` to
+require the supplied padding or `false` to search with the padding removed. Spaces inside
+a pattern, regex escapes such as `\s`, and whitespace-only searches keep their meaning.
 On a completed job line, both `beat 40$` and `beat 40\s` match before or at the line ending.
 An explicit `\r\n` matches a CRLF ending. Unterminated prompts have no line ending.
 

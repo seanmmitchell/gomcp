@@ -52,6 +52,10 @@ func TestFileSearchPatternWhitespace(t *testing.T) {
 	for _, literal := range []bool{true, false} {
 		args := map[string]any{"path": path, "pattern": " DONE ", "literal": literal}
 		contains(t, ok(t, cs, "search_text", args), "3 matches")
+		args["match_lead_and_tail_whitespace"] = "auto"
+		contains(t, ok(t, cs, "search_text", args), "3 matches")
+		args["match_lead_and_tail_whitespace"] = false
+		contains(t, ok(t, cs, "search_text", args), "3 matches")
 		args["match_lead_and_tail_whitespace"] = true
 		contains(t, ok(t, cs, "search_text", args), "1 matches", ":2:  DONE ")
 	}
