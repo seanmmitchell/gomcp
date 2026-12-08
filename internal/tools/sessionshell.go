@@ -108,7 +108,7 @@ __gomcp_dump() ( set +euxvaC -f; unset IFS; __gomcp_ok=; __gomcp_s=; __gomcp_a='
 __gomcp_save() { [ -z "$__gomcp_saved" ] || return 0; __gomcp_saved=1;
 	( set +euC; command umask 077; __gomcp_cwd >"$__gomcp_d/cwd"; __gomcp_dump >"$__gomcp_d/final"; : >"$__gomcp_d/done" ) || :; };
 __gomcp_ret() { return "$__gomcp_rc"; };
-{ __gomcp_cwd >"$__gomcp_d/cwd0"; __gomcp_dump >"$__gomcp_d/start"; } 2>/dev/null;
+{ __gomcp_cwd >"$__gomcp_d/cwd0"; __gomcp_dump >"$__gomcp_d/start"; : >"$__gomcp_d/restored"; } 2>/dev/null;
 trap '{ __gomcp_save; } 2>/dev/null' EXIT;
 trap '{ __gomcp_save; } 2>/dev/null; trap - TERM; command kill -TERM "$$"' TERM;
 set --; eval "$__gomcp_c"; { __gomcp_rc=$?; [ -z "$__gomcp_t" ] || trap - ERR DEBUG RETURN; __gomcp_save; __gomcp_ret; } 2>/dev/null
@@ -281,13 +281,13 @@ func sessionVars(m sessionMeta) []string {
 // runInSession runs a foreground bash call in the session in ctx and
 // stores what it changed. It returns run's result, a note to put before
 // the output and one to put after it.
-func (r *registry) runInSession(ctx context.Context, m sessionMeta, in bashIn, timeout time.Duration) (res result, before, after string, err error) {
+func (r *registry) runInSession(ctx context.Context, m sessionMeta, in bashIn, timeout time.Duration, runner func(context.Context, runOpts, string, ...string) (result, error)) (res result, before, after string, err error) {
 	dir, before := r.sessionStartDir(m, in.Cwd)
 	if !posixShell(r.cfg.Shell) {
 		// It keeps no state: the shell as without sessions, in the
 		// session's directory.
 		argv := append(slices.Clone(r.cfg.Shell), in.Command)
-		res, err = run(ctx, runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir)}, argv[0], argv[1:]...)
+		res, err = runner(ctx, runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir)}, argv[0], argv[1:]...)
 		return res, before, "", err
 	}
 	out, err := r.sessions.shellCall(m.ID, callDeadline(timeout))
@@ -297,10 +297,17 @@ func (r *registry) runInSession(ctx context.Context, m sessionMeta, in bashIn, t
 		}
 		return result{}, "", "", err
 	}
-	defer os.RemoveAll(out)
 	argv := r.sessionArgv(m, in.Command, dir, out, "")
+	defer os.RemoveAll(out)
 	// Every argument double-quoted on Windows (see quoteArgs).
-	res, err = run(ctx, runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir), QuoteArgs: true}, argv[0], argv[1:]...)
+	opts := runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir),
+		QuoteArgs: true, ready: filepath.Join(out, "restored")}
+	res, err = runner(ctx, opts, argv[0], argv[1:]...)
+	if res.job != nil {
+		// The shell has consumed the snapshot. A handed-off command never
+		// commits a late cd/export.
+		return res, before, "", err
+	}
 	if err != nil {
 		return res, before, "", err
 	}

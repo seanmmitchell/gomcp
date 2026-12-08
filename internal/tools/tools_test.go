@@ -381,5 +381,5 @@ func TestInstructions(t *testing.T) {
 	got := Instructions(h, Config{Shell: []string{"bash", "-lc"}}, "Ollama is at 10.0.0.4.")
 	contains(t, got, "box (Kali GNU/Linux Rolling, amd64, 4 vCPU, 16GB RAM)", "passwordless sudo", "`bash -lc`", "/home/localadmin", "Ollama is at 10.0.0.4.")
 	contains(t, Instructions(h, Config{ReadOnly: true}, ""), "read-only", "wait_for")
-	contains(t, Instructions(h, Config{Audit: &memAudit{}}, ""), "background: true", "audit_log")
+	contains(t, Instructions(h, Config{Audit: &memAudit{}}, ""), "Prefer bash background: true", "background_on_timeout", "wait_for timeout leaves the job running", "audit_log")
 }

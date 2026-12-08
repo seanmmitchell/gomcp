@@ -23,6 +23,13 @@ const tmuxDirPrefix = "gomcp-tmux-"
 // panic, or go test's timeout) cannot clean up; the next run removes what
 // it left.
 func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "tool-job" {
+		if err := RunToolJob(context.Background(), os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	os.Exit(runTests(m))
 }
 

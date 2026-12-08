@@ -27,14 +27,17 @@ func Instructions(h Host, cfg Config, extra string) string {
 			b.WriteString("It has its own workspace directory, where its bash calls start. ")
 		}
 	}
-	jobs := "Run long or interactive commands (servers, scans, REPLs, msfconsole, ssh) with bash background: true " +
-		"and drive them with job_output, job_input and job_kill. " +
-		"A foreground bash call is stopped after " + FormatDuration(cfg.DefaultTimeout) + " unless its timeout says otherwise (at most " +
-		FormatDuration(cfg.MaxTimeout) + "; the bash tool says how). " + jobLimitText(cfg) + " "
+	jobs := "Prefer bash background: true when running commands, especially if the runtime is uncertain or the command is interactive. " +
+		"Use foreground for quick results. Follow jobs with job_output, job_input and job_kill. " +
+		"The foreground timeout defaults to " + FormatDuration(cfg.DefaultTimeout) + " (at most " +
+		FormatDuration(cfg.MaxTimeout) + "). " + handoffHelp(cfg) + " " + jobLimitText(cfg) + " "
+	if slices.Contains(cfg.Disabled, "job_output") {
+		jobs = "Use foreground calls to receive command output. Timeout handoff requires job_output. "
+	}
 	switch {
 	case cfg.stateful() && shell && posixShell(cfg.Shell):
 		b.WriteString("Each bash call runs `" + strings.Join(cfg.Shell, " ") + "` in the session's working directory with " +
-			"the variables it exported: cd, export and unset carry over to the session's next calls, like one terminal " +
+			"the variables it exported: foreground calls that finish inline carry cd, export and unset over to the session's next calls, like one terminal " +
 			"(shell variables that are not exported, functions, aliases and shell options do not). " + jobs +
 			"Close a session with session_close when its task is done. ")
 	case !shell && len(writers) == 0:
@@ -51,7 +54,10 @@ func Instructions(h Host, cfg Config, extra string) string {
 		b.WriteString("Each bash call is a fresh non-interactive `" + strings.Join(cfg.Shell, " ") +
 			"`; state like cd or exported variables does not persist between calls, so chain with && or pass cwd. " + jobs)
 	}
-	b.WriteString("Use wait_for instead of sleep loops to wait for a service, port, URL, log line or job. ")
+	b.WriteString("Use wait_for instead of sleep loops to wait for a service, port, URL, log line or job. A wait_for timeout leaves the job running; follow its existing ID. ")
+	if !cfg.ReadOnly && !slices.Contains(cfg.Disabled, "bash") && !slices.Contains(cfg.Disabled, "job_output") {
+		b.WriteString("For long searches, waits and host queries, use background: true on the dedicated tool itself, then read its result with job_output. ")
+	}
 	if cfg.Audit != nil && !slices.Contains(cfg.Disabled, "audit_log") {
 		b.WriteString("Every tool call is recorded. After a server restart, use session_list in stateful mode and audit_log to find the original call and its result before submitting work again. ")
 	}

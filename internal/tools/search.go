@@ -33,6 +33,7 @@ func resultBudget(maxOutput int) int { return max(maxOutput-300, maxOutput/2) }
 var pseudoFS = map[string]bool{"/proc": true, "/sys": true, "/dev": true}
 
 type findIn struct {
+	toolJobOptions
 	Path       string `json:"path,omitempty" jsonschema:"directory to search (default: the home directory)"`
 	Name       string `json:"name,omitempty" jsonschema:"glob matched against each entry's base name, e.g. *.conf or id_*"`
 	Type       string `json:"type,omitempty" jsonschema:"only entries of this type: file, dir or symlink"`
@@ -42,6 +43,7 @@ type findIn struct {
 }
 
 type searchIn struct {
+	toolJobOptions
 	Pattern    string `json:"pattern" jsonschema:"RE2 regular expression (or plain text with literal) to look for in each line"`
 	Path       string `json:"path,omitempty" jsonschema:"file or directory to search (default: the home directory)"`
 	Glob       string `json:"glob,omitempty" jsonschema:"only search files whose base name matches this glob, e.g. *.py"`
@@ -55,7 +57,7 @@ func (r *registry) addSearch() {
 	if r.enabled("bash", true) {
 		large = "use bash with grep"
 	}
-	add(r, &mcp.Tool{
+	addJobTool(r, &mcp.Tool{
 		Name:  "find_files",
 		Title: "Find files",
 		Description: "Find files and directories under a path by name glob, type and depth, like find(1). " +
@@ -63,7 +65,7 @@ func (r *registry) addSearch() {
 			"stops at limit, or when it fills the output.",
 	}, false, r.findFiles)
 
-	add(r, &mcp.Tool{
+	addJobTool(r, &mcp.Tool{
 		Name:  "search_text",
 		Title: "Search file contents",
 		Description: "Search the lines of a file, or of every text file under a directory, for a regular " +

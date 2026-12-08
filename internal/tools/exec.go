@@ -20,6 +20,7 @@ type result struct {
 	Output   string // combined stdout and stderr, clipped
 	ExitCode int
 	TimedOut bool
+	job      *jobMeta // a foreground command handed back as a running job
 }
 
 // runOpts tunes run.
@@ -33,6 +34,8 @@ type runOpts struct {
 	// QuoteArgs passes every argument in double quotes on Windows (see
 	// quoteArgs); elsewhere it does nothing.
 	QuoteArgs bool
+	// A managed session shell creates this file after sourcing its snapshot.
+	ready string
 }
 
 // killGrace is how long a command that is stopped (timeout or
@@ -96,7 +99,14 @@ func runCommand(ctx context.Context, o runOpts, name string, args ...string) (re
 	}
 	out := newCapWriter(o.Max)
 	cmd.Stdout, cmd.Stderr = out, out // one writer: exec serialises the writes
-	setProcessGroup(cmd)
+	stopCommand := stopProcessGroup
+	if _, job := ctx.Value(toolJobContextKey{}).(string); job {
+		// The native worker leads the job. Its helpers must receive a
+		// job-wide KILL even when the worker cannot forward the signal.
+		stopCommand = stopJobHelper
+	} else {
+		setProcessGroup(cmd)
+	}
 	// Cancel runs only when ctx ends before the command has exited, so it
 	// tells a real timeout from a command that exited in time but left a
 	// background child (nohup x &) holding the pipes past the deadline.
@@ -105,7 +115,7 @@ func runCommand(ctx context.Context, o runOpts, name string, args ...string) (re
 	cmd.Cancel = func() error {
 		cancelled.Store(true)
 		var err error
-		release, err = stopProcessGroup(cmd, killGrace)
+		release, err = stopCommand(cmd, killGrace)
 		return err
 	}
 	// A background child that inherited the pipes must not keep us waiting.

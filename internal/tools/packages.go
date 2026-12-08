@@ -16,6 +16,7 @@ import (
 )
 
 type packagesIn struct {
+	toolJobOptions
 	Filter string `json:"filter,omitempty" jsonschema:"only packages whose name contains this text, or matches it as a glob when it has * or ? (case-insensitive)"`
 	Limit  int    `json:"limit,omitempty" jsonschema:"most packages to return (default 200)"`
 }
@@ -79,7 +80,7 @@ func spacePair(l string) (pkg, bool) {
 }
 
 func (r *registry) addPackages() {
-	add(r, &mcp.Tool{
+	addJobTool(r, &mcp.Tool{
 		Name:  "list_packages",
 		Title: "Installed packages",
 		Description: "List installed packages and their versions from the system package manager (dpkg, " +

@@ -15,12 +15,42 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // setProcessGroup starts the command in a new process group, so a timeout
 // can kill everything it started.
 func setProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
+
+// A native worker runs one helper at a time in its own job group. On a
+// helper-local deadline, let the worker survive to report the error. Wait
+// bounds the direct child's grace period; before starting the next helper,
+// clean up descendants that kept running after the direct child exited.
+func stopJobHelper(cmd *exec.Cmd, _ time.Duration) (release func(), err error) {
+	err = cmd.Process.Signal(syscall.SIGTERM)
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), killGrace)
+		defer cancel()
+		leader := os.Getpid()
+		members, _ := groupMembers(ctx, leader)
+		for _, pid := range members {
+			if pid == leader {
+				continue
+			}
+			p, err := os.FindProcess(pid)
+			if err != nil {
+				continue
+			}
+			// A process listed earlier may have exited or left the job.
+			if pgid, err := unix.Getpgid(pid); err == nil && pgid == leader {
+				_ = p.Kill()
+			}
+			_ = p.Release()
+		}
+	}, err
 }
 
 // stopProcessGroup stops the command and the rest of its process group:

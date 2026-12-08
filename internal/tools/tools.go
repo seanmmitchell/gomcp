@@ -32,8 +32,9 @@ type Config struct {
 	MaxOutput int
 	// DefaultTimeout and MaxTimeout bound a foreground bash call. Defaults
 	// 15m and 24h.
-	DefaultTimeout time.Duration
-	MaxTimeout     time.Duration
+	DefaultTimeout      time.Duration
+	MaxTimeout          time.Duration
+	BackgroundOnTimeout bool // default handoff policy for Bash and eligible native tools
 	// WaitTimeout and WaitMaxTimeout bound wait_for. Defaults 60s and 2h:
 	// it is for an agent's next step, not for long waits (a background job
 	// is).
@@ -331,8 +332,9 @@ type registry struct {
 	jobs   *jobManager
 	host   string
 	// sessions is the session store (stateful mode; unused otherwise).
-	sessions *sessionStore
-	execute  map[string]func(context.Context, Invocation) (string, error)
+	sessions    *sessionStore
+	execute     map[string]func(context.Context, Invocation) (string, error)
+	jobHandlers map[string]func(context.Context, json.RawMessage) (string, error)
 }
 
 func newRegistry(s *mcp.Server, cfg Config) *registry {

@@ -46,7 +46,7 @@ func (r *registry) addJobs() {
 	add(r, &mcp.Tool{
 		Name:  "job_output",
 		Title: "Read a background job's output",
-		Description: "Read new output from a background job (started by bash with background set), with its " +
+		Description: "Read new output from a background job started or handed off by bash or a native tool, with its " +
 			"state and exit code once it ends. Each call continues where the last one stopped; offset rereads. " +
 			"wait and wait_for block until output arrives, a pattern such as a prompt appears, or the job " +
 			"ends. screen returns the visible terminal of a tmux job.",
