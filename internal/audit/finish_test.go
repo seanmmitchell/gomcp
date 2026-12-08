@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -111,6 +112,74 @@ func TestFinishRetried(t *testing.T) {
 	st.Close()
 	if !strings.Contains(logs.String(), "stored the result of a call after trying again") {
 		t.Errorf("log:\n%s", logs.String())
+	}
+}
+
+// Stopping one drain waiter must not cancel the background retry that
+// owns the results. A later waiter can still drain them all.
+func TestWaitForResultsAfterCanceledWait(t *testing.T) {
+	setRetries(t, 10*time.Millisecond, 20*time.Millisecond)
+	var logs bytes.Buffer
+	worker, observer := keptStores(t, &logs)
+	var recovering atomic.Bool
+	retrying := make(chan struct{})
+	firstRetry := sync.OnceFunc(func() { close(retrying) })
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	hookResults(t, worker, func() error {
+		if !recovering.Load() {
+			return errors.New("audit unavailable")
+		}
+		firstRetry()
+		<-release
+		return nil
+	})
+
+	results := []tools.CallRecord{{Tool: "wait_for", OK: true, Output: "ready"}, {Tool: "wait_for", Error: "timed out"}}
+	var ids []int64
+	for _, result := range results {
+		id, err := worker.Begin(t.Context(), tools.CallRecord{Started: time.Now(), Host: "kali", PID: os.Getpid(), Tool: result.Tool})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := worker.Finish(t.Context(), id, result); err == nil {
+			t.Fatal("completion succeeded while the database was unavailable")
+		}
+		ids = append(ids, id)
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	recovering.Store(true)
+	select {
+	case <-retrying:
+	case <-ctx.Done():
+		t.Fatal("retry did not start")
+	}
+	wait, cancel := context.WithCancel(ctx)
+	returned := make(chan struct{})
+	go func() { worker.WaitForResults(wait); close(returned) }()
+	cancel()
+	select {
+	case <-returned:
+	case <-ctx.Done():
+		t.Fatal("canceling a drain waiter left it blocked on the database")
+	}
+	for _, id := range ids {
+		if r := get(t, observer, id); r.State == "" {
+			t.Fatalf("receipt %d finished while its retry was blocked", id)
+		}
+	}
+	unblock()
+	worker.WaitForResults(ctx)
+	if err := ctx.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range ids {
+		r := get(t, observer, id)
+		if r.State != "" || r.OK != results[i].OK || r.Output != results[i].Output || r.Error != results[i].Error {
+			t.Fatalf("drained receipt %d: %+v, want %+v", id, r, results[i])
+		}
 	}
 }
 
