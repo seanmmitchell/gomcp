@@ -477,9 +477,11 @@ sudo cat /etc/gomcp/token
 
 On a shared host, set `GOMCP_MODE=stateful` in `/etc/gomcp/gomcp.env`. If the service account
 has no writable home, set `GOMCP_WORKSPACE_DIR=/var/lib/gomcp/workspaces` for shell sessions.
-The stock units create `/var/lib/gomcp` for the service account. Keep the existing data directory
-so the service can still find its jobs and audit history. Let active calls and jobs finish,
-then run `sudo systemctl restart gomcp-calls.service gomcp.service` with the stock units.
+The stock units create `/var/lib/gomcp` for the service account. On a fresh installation with
+no writable home or configured data directory, also set `GOMCP_DATA_DIR=/var/lib/gomcp`.
+On an existing installation, keep its data directory so its jobs and audit history stay available.
+Let active calls and jobs finish, then run `sudo systemctl restart gomcp-calls.service gomcp.service`
+with the stock units.
 Reconnect and call `session_start` once per independent task. With `bash` enabled, use the returned
 workspace for that task's files. Jobs and host services are shared across sessions. When job tools are enabled,
 `job_list` shows the session that started each job (`-` for a job started without a session).
