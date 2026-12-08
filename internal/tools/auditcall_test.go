@@ -88,6 +88,7 @@ func (m *startAudit) Query(_ context.Context, q AuditQuery) ([]CallRecord, error
 		c := m.recs[i]
 		switch {
 		case q.ID != 0 && c.ID != q.ID,
+			q.BeforeID > 0 && c.ID >= q.BeforeID,
 			q.Tool != "" && c.Tool != q.Tool,
 			q.Host != "" && c.Host != q.Host,
 			q.Failed && c.OK && c.State == "",
@@ -386,6 +387,92 @@ func TestAuditRecordsBeforeLogging(t *testing.T) {
 	if len(seen) != 2 {
 		t.Errorf("log lines %q", seen)
 	}
+}
+
+func TestAuditLogPagination(t *testing.T) {
+	a := &startAudit{local: true}
+	add := func(tool, arg string) {
+		t.Helper()
+		if err := a.Record(t.Context(), CallRecord{Started: time.Now(), Tool: tool, Args: arg, OK: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("bash", "oldest-marker")
+	add("read_file", "unrelated")
+	add("bash", "second")
+	add("bash", "third")
+	cs := connect(t, Config{Audit: a})
+	page := ok(t, cs, "audit_log", map[string]any{"tool": "bash", "limit": 2})
+	contains(t, page, "third", "second", "before_id=3")
+	if strings.Contains(page, "unrelated") || strings.Contains(page, "oldest-marker") {
+		t.Fatal(page)
+	}
+	add("bash", "arrived-later")
+	page = ok(t, cs, "audit_log", map[string]any{"tool": "bash", "limit": 1, "before_id": 3})
+	contains(t, page, "oldest-marker")
+	if strings.Contains(page, "before_id") || strings.Contains(page, "arrived-later") || strings.Contains(page, "second") {
+		t.Fatal(page)
+	}
+	contains(t, ok(t, cs, "audit_log", map[string]any{"before_id": 1}), "no matching tool calls")
+	fails(t, cs, "audit_log", map[string]any{"before_id": 0}, "before_id")
+	fails(t, cs, "audit_log", map[string]any{"id": 1, "before_id": 4}, "before_id")
+}
+
+func TestAuditLogPaginationUnderOutputCap(t *testing.T) {
+	a := &startAudit{local: true}
+	for range 24 {
+		if err := a.Record(t.Context(), CallRecord{Started: time.Now(), Tool: "bash", Args: strings.Repeat("x", 100)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cs := connect(t, Config{Audit: a, MaxOutput: 700})
+	args := map[string]any{"tool": "bash"}
+	next := 24
+	for next > 0 {
+		page := ok(t, cs, "audit_log", args)
+		start := next
+		for _, line := range strings.Split(page, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			id, err := strconv.Atoi(fields[0])
+			if err != nil {
+				continue
+			}
+			if id != next {
+				t.Fatalf("missing or repeated ID %d:\n%s", next, page)
+			}
+			next--
+		}
+		if start == next || strings.Contains(page, "elided") {
+			t.Fatal(page)
+		}
+		if next > 0 {
+			contains(t, page, "before_id="+strconv.Itoa(next+1))
+			args["before_id"] = next + 1
+		} else if strings.Contains(page, "before_id") {
+			t.Fatal(page)
+		}
+	}
+}
+
+func TestAuditLogWideRow(t *testing.T) {
+	a := &startAudit{local: true}
+	for range 2 {
+		if err := a.Record(t.Context(), CallRecord{Started: time.Now(), Tool: "bash", Client: strings.Repeat("x", 256)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cs := connect(t, Config{Audit: a, MaxOutput: 120})
+	if page := ok(t, cs, "audit_log", map[string]any{"tool": "bash"}); page != "id=2 before_id=2" {
+		t.Fatalf("wide row with more matches: %s", page)
+	}
+	if page := ok(t, cs, "audit_log", map[string]any{"tool": "bash", "before_id": 2}); page != "id=1" {
+		t.Fatalf("final wide row: %s", page)
+	}
+	cs = connect(t, Config{Audit: a, MaxOutput: 8})
+	fails(t, cs, "audit_log", map[string]any{"tool": "bash"}, "max-output is too small")
 }
 
 // audit_log shows only this host's calls unless AuditAllHosts.

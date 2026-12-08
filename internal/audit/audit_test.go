@@ -214,6 +214,9 @@ func exercise(t *testing.T, st *Store) {
 	if len(all) != 4 || all[0].Tool != "bash" || all[0].Host != "kali" || all[3].Host != "old-host" || all[0].State != "" {
 		t.Fatalf("all, newest first = %+v", all)
 	}
+	if got := q(tools.AuditQuery{BeforeID: all[0].ID, Tool: "bash", Limit: 1}); len(got) != 1 || got[0].ID != all[3].ID {
+		t.Fatalf("older matching calls = %+v, want only ID %d", got, all[3].ID)
+	}
 	newest := all[0]
 	if !newest.Started.Equal(now) || !newest.Finished.Equal(now.Add(20*time.Millisecond)) || newest.Duration != 20*time.Millisecond || newest.Session != "s1" || newest.Transport != "http" || newest.AgentSession != "0a1b2c3d" {
 		t.Errorf("round trip lost fields: %+v", newest)

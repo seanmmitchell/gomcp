@@ -242,7 +242,12 @@ Every tool call goes to an audit database as well as to the log. Each record hol
 duration, host, tool, arguments, result (output capped at 64 kB), error, client name and version,
 MCP session, transport and remote address, and in [stateful mode](#stateful-mode-sessions) the
 session the call was made in. Use it to review what an agent did on a machine, or
-let the model review it with the `audit_log` tool.
+let the model review it with the `audit_log` tool. Results are newest first, up to `limit`
+per page (default 50, maximum 1000). If older matches exist, the footer gives a `before_id`:
+repeat the same filters with that value to continue below the last displayed ID. Newer calls
+can arrive between requests without moving the cursor. Each page applies `since` relative to the
+time of that request. A call can age out of the window or finish between pages. If one row exceeds the
+output budget, the page gives its `id` for lookup and the next `before_id` if available.
 
 A call is recorded when it starts, before the tool runs, and completed when it ends. A call without
 a result shows as `RUNNING` while the gomcp process that runs it is alive, and as `INTERRUPTED` once
