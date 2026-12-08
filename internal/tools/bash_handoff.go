@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -44,7 +45,8 @@ type managedCommand struct {
 	command    string
 	limit      time.Duration
 	background bool
-	input      io.Reader // private request for a native tool worker
+	input      func(ready string) (io.Reader, error) // private native worker request
+	waitCursor bool
 }
 
 // Recording the pipe job from launch gives the same process and complete log
@@ -72,6 +74,16 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 	if err := ctx.Err(); err != nil {
 		return result{}, err
 	}
+	var input io.Reader
+	if h.input != nil {
+		if h.waitCursor {
+			o.ready = m.path(id, ".ready")
+		}
+		input, err = h.input(o.ready)
+		if err != nil {
+			return result{}, err
+		}
+	}
 	// Another server can observe a short-lived worker exit before this
 	// process has published its status. Release the lock after publication.
 	publishing := flock.New(m.path(id, ".reap"))
@@ -84,7 +96,7 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 	processCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
 	cmd := exec.CommandContext(processCtx, name, args...)
 	cmd.Dir, cmd.Env = o.Dir, o.Env
-	cmd.Stdin = h.input
+	cmd.Stdin = input
 	cmd.Stdout, cmd.Stderr = log, log
 	if o.QuoteArgs {
 		quoteArgs(cmd)
@@ -120,34 +132,75 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 		<-done
 		return result{}, fmt.Errorf("recording foreground job: %w", err)
 	}
-	if h.background && ctx.Err() == nil {
-		keep = true
-		return result{job: &j}, nil
-	}
-
-	timer := time.NewTimer(time.Until(start.Add(o.Timeout)))
-	defer timer.Stop()
-	select {
-	case <-done:
-	case <-ctx.Done():
-		stop()
-		<-done
-	case <-timer.C:
-		// Prefer an already completed process or cancelled request when
-		// the deadline races with either. Only a tool timeout detaches.
+	if !h.background {
+		timer := time.NewTimer(time.Until(start.Add(o.Timeout)))
+		defer timer.Stop()
 		select {
 		case <-done:
-		default:
-			if ctx.Err() == nil {
-				keep = true
-				return result{job: &j}, nil
-			}
-			stop()
-			<-done
+		case <-ctx.Done():
+		case <-timer.C:
 		}
 	}
+	// An immediate background call returns a handle even if it already
+	// finished. Foreground calls prefer an available inline result.
+	handoff := h.background
+	select {
+	case <-done:
+	default:
+		handoff = true
+	}
+	if handoff && ctx.Err() == nil {
+		if err := awaitJobReady(ctx, o.ready, done, j.Deadline); err != nil {
+			stop()
+			<-done
+			return result{}, err
+		}
+		if ctx.Err() == nil {
+			keep = true
+			return result{job: &j}, nil
+		}
+	}
+	stop()
+	<-done
 	out, err := foregroundLog(log, o.Max)
 	return result{Output: out, ExitCode: cmd.ProcessState.ExitCode()}, err
+}
+
+// The child owns its initial cursor or shell snapshot. Publish a handle
+// only after it can safely observe subsequent writes or session closure.
+// An early exit (including a validation failure) is recorded in the job.
+func awaitJobReady(ctx context.Context, path string, done <-chan struct{}, deadline *time.Time) error {
+	if path == "" {
+		return nil
+	}
+	if deadline != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, *deadline)
+		defer cancel()
+	}
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		// Closing a session during a stalled login removes the snapshot.
+		if _, err := os.Stat(filepath.Dir(path)); err != nil {
+			return fmt.Errorf("accessing job startup directory: %w", err)
+		}
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
 }
 
 // Use the same head/tail clipping as run, without reading a large job log

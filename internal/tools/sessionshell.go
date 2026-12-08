@@ -108,7 +108,7 @@ __gomcp_dump() ( set +euxvaC -f; unset IFS; __gomcp_ok=; __gomcp_s=; __gomcp_a='
 __gomcp_save() { [ -z "$__gomcp_saved" ] || return 0; __gomcp_saved=1;
 	( set +euC; command umask 077; __gomcp_cwd >"$__gomcp_d/cwd"; __gomcp_dump >"$__gomcp_d/final"; : >"$__gomcp_d/done" ) || :; };
 __gomcp_ret() { return "$__gomcp_rc"; };
-{ __gomcp_cwd >"$__gomcp_d/cwd0"; __gomcp_dump >"$__gomcp_d/start"; } 2>/dev/null;
+{ __gomcp_cwd >"$__gomcp_d/cwd0"; __gomcp_dump >"$__gomcp_d/start"; : >"$__gomcp_d/restored"; } 2>/dev/null;
 trap '{ __gomcp_save; } 2>/dev/null' EXIT;
 trap '{ __gomcp_save; } 2>/dev/null; trap - TERM; command kill -TERM "$$"' TERM;
 set --; eval "$__gomcp_c"; { __gomcp_rc=$?; [ -z "$__gomcp_t" ] || trap - ERR DEBUG RETURN; __gomcp_save; __gomcp_ret; } 2>/dev/null
@@ -298,18 +298,16 @@ func (r *registry) runInSession(ctx context.Context, m sessionMeta, in bashIn, t
 		return result{}, "", "", err
 	}
 	argv := r.sessionArgv(m, in.Command, dir, out, "")
+	defer os.RemoveAll(out)
 	// Every argument double-quoted on Windows (see quoteArgs).
-	res, err = runner(ctx, runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir), QuoteArgs: true}, argv[0], argv[1:]...)
-	if j := res.job; j != nil {
-		// The login shell may still be reading its restore script. A handed-off
-		// command never applies a late cd/export over later session work.
-		go func() {
-			<-j.done
-			_ = os.RemoveAll(out)
-		}()
+	opts := runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir),
+		QuoteArgs: true, ready: filepath.Join(out, "restored")}
+	res, err = runner(ctx, opts, argv[0], argv[1:]...)
+	if res.job != nil {
+		// The shell has consumed the snapshot. A handed-off command never
+		// commits a late cd/export.
 		return res, before, "", err
 	}
-	defer os.RemoveAll(out)
 	if err != nil {
 		return res, before, "", err
 	}

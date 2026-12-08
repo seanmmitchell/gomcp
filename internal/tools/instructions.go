@@ -31,6 +31,9 @@ func Instructions(h Host, cfg Config, extra string) string {
 		"Use foreground for quick results. Follow jobs with job_output, job_input and job_kill. " +
 		"The foreground timeout defaults to " + FormatDuration(cfg.DefaultTimeout) + " (at most " +
 		FormatDuration(cfg.MaxTimeout) + "). " + handoffHelp(cfg) + " " + jobLimitText(cfg) + " "
+	if slices.Contains(cfg.Disabled, "job_output") {
+		jobs = "Use foreground calls to receive command output. Timeout handoff requires job_output. "
+	}
 	switch {
 	case cfg.stateful() && shell && posixShell(cfg.Shell):
 		b.WriteString("Each bash call runs `" + strings.Join(cfg.Shell, " ") + "` in the session's working directory with " +

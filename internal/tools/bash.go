@@ -25,6 +25,13 @@ var bashAsRoot = isRoot
 
 func (r *registry) addBash() {
 	shell := strings.Join(r.cfg.Shell, " ")
+	canHandoff := r.enabled("job_output", false)
+	jobs := "Prefer background: true, especially for long-running or interactive commands. " +
+		"The command becomes a job (in tmux when installed, so a person can watch) that " +
+		"you read with job_output, type into with job_input and stop with job_kill. " + handoffHelp(r.cfg) + " " + jobLimitText(r.cfg)
+	if !canHandoff {
+		jobs = "Use foreground execution to receive the output. Timeout handoff requires job_output."
+	}
 	stop := "the command and its children are killed"
 	// Unless it runs as root, the server cannot signal root processes; sudo
 	// passes the SIGTERM on to its own command alone.
@@ -58,12 +65,10 @@ func (r *registry) addBash() {
 		Title: "Run a shell command",
 		Description: fmt.Sprintf("Run a shell command with `%s` and return its combined stdout and stderr, "+
 			"followed by the exit code. %s stdin is empty. Use sudo for "+
-			"root. At a foreground hard timeout (default %s, max %s) %s. %s "+
-			"Long output is elided from the middle. Prefer background: true, especially for long-running or interactive commands. "+
-			"The command becomes a job (in tmux when installed, so a person can watch) that "+
-			"you read with job_output, type into with job_input and stop with job_kill. %s Prefer the "+
+			"root. At a foreground hard timeout (default %s, max %s) %s. "+
+			"Long output is elided from the middle. %s Prefer the "+
 			"dedicated tools (read_file, edit_file, search_text, wait_for, journal, ...) when one fits.",
-			shell, state, FormatDuration(r.cfg.DefaultTimeout), FormatDuration(r.cfg.MaxTimeout), stop, handoffHelp(r.cfg), jobLimitText(r.cfg)),
+			shell, state, FormatDuration(r.cfg.DefaultTimeout), FormatDuration(r.cfg.MaxTimeout), stop, jobs),
 		Annotations: &mcp.ToolAnnotations{Title: "Run a shell command", DestructiveHint: ptr(true), OpenWorldHint: ptr(true)},
 	}, true, func(ctx context.Context, in bashIn) (string, error) {
 		if strings.TrimSpace(in.Command) == "" {
@@ -74,9 +79,12 @@ func (r *registry) addBash() {
 		}
 		timeout := timeoutFor(in.Timeout, r.cfg.DefaultTimeout, r.cfg.MaxTimeout)
 		runner := run
-		allow := r.cfg.BackgroundOnTimeout
+		allow := r.cfg.BackgroundOnTimeout && canHandoff
 		if in.BackgroundOnTimeout != nil {
 			allow = *in.BackgroundOnTimeout
+			if allow && !canHandoff {
+				return "", errors.New("background execution needs job_output enabled")
+			}
 		}
 		if limit := extendedJobLimit(timeout, r.cfg.JobMaxTimeout); allow && limit > timeout {
 			handoff := managedCommand{jobs: r.jobs, command: in.Command, limit: limit}

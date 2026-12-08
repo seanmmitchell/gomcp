@@ -111,6 +111,11 @@ func (r *registry) waitFor(ctx context.Context, in waitIn) (string, error) {
 	}
 
 	start := time.Now()
+	if ready, _ := ctx.Value(toolJobContextKey{}).(string); ready != "" {
+		if err := os.WriteFile(ready, nil, 0600); err != nil {
+			return "", fmt.Errorf("acknowledging wait startup: %w", err)
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	last := ""

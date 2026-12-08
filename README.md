@@ -173,7 +173,9 @@ Eligible calls use a pipe job to record combined output from launch. While the f
 original closed stdin, and session directory or environment changes stay local to the job.
 Use `background: true` at launch for interactive jobs. A client cancellation before handoff stops
 the foreground execution. Set `--background-on-timeout` to enable handoff by default on a server.
-A call can set `background_on_timeout: false` to request a hard stop.
+A call can set `background_on_timeout: false` to request a hard stop. Handoff requires
+`job_output`. A session shell acknowledges that it has restored its variables before the
+caller receives the job ID, so the session can be closed immediately afterward.
 
 #### Background searches, waits and host queries
 
@@ -191,6 +193,8 @@ Use `background_on_timeout: true` and a foreground `timeout` in seconds to wait 
 inline and hand off slow work using the same extension tiers as Bash. For `wait_for`, the
 foreground limit defaults to `--wait-timeout` and the extended wait also respects
 `--wait-max-timeout`. An immediate background wait keeps its normal condition timeout.
+A background pattern wait sets its starting position before returning the job ID, so it can
+observe a matching line written immediately after the reply.
 Tools that call an external helper also retain that helper's own time limit.
 
 ### Recovering after an MCP server restart

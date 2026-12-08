@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -31,6 +32,13 @@ type toolJobRequest struct {
 	Tool    string
 	Args    json.RawMessage
 	Session sessionMeta
+	Ready   string // acknowledgement after wait_for has initialized its cursor
+}
+
+func (r toolJobRequest) input(ready string) (io.Reader, error) {
+	r.Ready = ready
+	payload, err := json.Marshal(r)
+	return bytes.NewReader(payload), err
 }
 
 func addJobTool[In interface{ jobOptions() toolJobOptions }](r *registry, tool *mcp.Tool, mutating bool, fn func(context.Context, In) (string, error)) {
@@ -78,9 +86,17 @@ func addJobTool[In interface{ jobOptions() toolJobOptions }](r *registry, tool *
 				ctx, cancel = context.WithTimeout(ctx, timeout)
 				defer cancel()
 			}
-			return fn(ctx, in)
+			out, err := fn(ctx, in)
+			if err == nil {
+				err = ctx.Err()
+			}
+			return out, err
 		}
 		cfg := r.cfg
+		// These stores belong to the server even when the worker starts in
+		// a different session directory.
+		cfg.DataDir = filepath.Dir(r.jobs.dir)
+		cfg.WorkspaceDir = r.sessions.workspace
 		if opts.Background {
 			limit, _ = r.jobLimit(opts.Timeout)
 		} else if isWait {
@@ -95,15 +111,12 @@ func addJobTool[In interface{ jobOptions() toolJobOptions }](r *registry, tool *
 		}
 		session, _ := sessionFrom(ctx)
 		request := toolJobRequest{Config: cfg, Tool: tool.Name, Args: args, Session: session}
-		payload, err := json.Marshal(request)
-		if err != nil {
-			return "", err
-		}
 		exe, err := os.Executable()
 		if err != nil {
 			return "", err
 		}
-		command := managedCommand{jobs: r.jobs, command: tool.Name, limit: limit, background: opts.Background, input: bytes.NewReader(payload)}
+		command := managedCommand{jobs: r.jobs, command: tool.Name, limit: limit, background: opts.Background, input: request.input}
+		command.waitCursor = isWait && wait.Pattern != "" && (!wait.Existing || wait.Journal != "")
 		res, err := command.run(ctx, runOpts{Dir: expandPath(r.dir(ctx)), Timeout: timeout, Max: cfg.MaxOutput}, exe, "tool-job")
 		if err != nil {
 			return "", err
@@ -133,6 +146,7 @@ func RunToolJob(ctx context.Context, input io.Reader, output io.Writer) error {
 	if err := json.NewDecoder(input).Decode(&request); err != nil {
 		return err
 	}
+	ctx = context.WithValue(ctx, toolJobContextKey{}, request.Ready)
 	r := newRegistry(nil, request.Config)
 	r.jobHandlers = make(map[string]func(context.Context, json.RawMessage) (string, error))
 	r.addAll()
@@ -153,3 +167,7 @@ func RunToolJob(ctx context.Context, input io.Reader, output io.Writer) error {
 	_, err = io.WriteString(output, clip(out, r.cfg.MaxOutput))
 	return err
 }
+
+// A native job owns a process group. The value is the optional path where
+// a pattern wait acknowledges its starting position to the parent.
+type toolJobContextKey struct{}

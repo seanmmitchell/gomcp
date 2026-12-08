@@ -76,3 +76,33 @@ func TestNativeJobKill(t *testing.T) {
 	contains(t, ok(t, other, "job_kill", map[string]any{"id": id, "signal": "KILL"}), "SIGKILL")
 	contains(t, ok(t, cs, "wait_for", map[string]any{"job": id, "timeout": 10}), "exited")
 }
+
+func TestBackgroundWaitCursorAtAcknowledgement(t *testing.T) {
+	cs := connect(t, Config{JobBackend: "pipe"})
+	path := filepath.Join(t.TempDir(), "activity.log")
+	if err := os.WriteFile(path, []byte("READY old\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out := ok(t, cs, "wait_for", map[string]any{"file": path, "pattern": "^READY", "timeout": 8, "background": true})
+	id := jobID(t, out)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString("READY new\n")
+	if cerr := f.Close(); err != nil || cerr != nil {
+		t.Fatalf("appending event: %v, closing: %v", err, cerr)
+	}
+	contains(t, ok(t, cs, "wait_for", map[string]any{"job": id, "timeout": 12}), "exited 0")
+	contains(t, ok(t, cs, "job_output", map[string]any{"id": id}), "READY new")
+}
+
+func TestNativeJobRelativeDataDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cs := connect(t, Config{Mode: ModeStateful, DataDir: "state", WorkspaceDir: "workspaces", JobBackend: "pipe"})
+	s := startSession(t, cs, "relative job store")
+	first := jobID(t, ok(t, cs, "file_info", map[string]any{"session": s, "path": ".", "background": true}))
+	second := jobID(t, ok(t, cs, "wait_for", map[string]any{"session": s, "job": first, "background": true}))
+	contains(t, ok(t, cs, "wait_for", map[string]any{"session": s, "job": second, "timeout": 15}), "exited 0")
+	contains(t, ok(t, cs, "job_output", map[string]any{"session": s, "id": second}), "exited 0", "to end: yes")
+}

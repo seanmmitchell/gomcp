@@ -152,3 +152,42 @@ func TestBashHandoffCancelled(t *testing.T) {
 		t.Fatal("client cancellation handed off a job")
 	}
 }
+
+func TestBashHandoffWithoutJobOutput(t *testing.T) {
+	needShell(t)
+	cfg := Config{DataDir: t.TempDir(), BackgroundOnTimeout: true, Disabled: []string{"job_output"}, Shell: []string{"bash", "-c"}}
+	cs := connect(t, cfg)
+	args := map[string]any{"command": "sleep 10", "timeout": 1}
+	contains(t, ok(t, cs, "bash", args), "stopped after 1s timeout")
+	args["background_on_timeout"] = true
+	fails(t, cs, "bash", args, "job_output")
+	if jobs := newRegistry(nil, cfg).jobs.list(); len(jobs) != 0 {
+		t.Fatalf("unexpected jobs: %v", jobs)
+	}
+}
+
+func TestBashHandoffRestoresBeforeSessionClose(t *testing.T) {
+	needShell(t)
+	cfg := statefulConfig(t)
+	cfg.Shell = []string{"bash", "-c"}
+	cs := connect(t, cfg)
+	s := startSession(t, cs, "slow shell startup")
+	observer := startSession(t, cs, "watch job")
+	contains(t, sessionBash(t, cs, s)("export HANDOFF_VALUE=restored"), "[exit code 0]")
+	profile := filepath.Join(t.TempDir(), "profile")
+	if err := os.WriteFile(profile, []byte("sleep 2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BASH_ENV", filepath.ToSlash(profile))
+	release := filepath.Join(cfg.WorkspaceDir, s, "release")
+	out := ok(t, cs, "bash", map[string]any{"session": s, "timeout": 1, "background_on_timeout": true,
+		"command": "while [ ! -f release ]; do sleep 0.1; done; echo value=$HANDOFF_VALUE"})
+	job := jobID(t, out)
+	defer ok(t, cs, "job_kill", map[string]any{"session": observer, "id": job, "signal": "KILL"})
+	ok(t, cs, "session_close", map[string]any{"session": s})
+	if err := os.WriteFile(release, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, ok(t, cs, "wait_for", map[string]any{"session": observer, "job": job, "timeout": 15}), "exited 0")
+	contains(t, ok(t, cs, "job_output", map[string]any{"session": observer, "id": job}), "value=restored")
+}
