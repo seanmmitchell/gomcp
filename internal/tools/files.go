@@ -58,12 +58,16 @@ type infoIn struct {
 }
 
 func (r *registry) addFiles() {
+	readAccess := " File access uses the server account's permissions."
+	if r.enabled("bash", true) {
+		readAccess += " Use bash with sudo for root-only files."
+	}
 	addJobTool(r, &mcp.Tool{
 		Name:  "read_file",
 		Title: "Read a text file",
 		Description: "Read a text file, a range of lines at a time (offset/limit). The result ends with a note " +
 			"giving the next offset when more lines remain. Binary files are refused: use file_info, or bash " +
-			"with xxd. Root-only files need `sudo cat` through bash.",
+			"with xxd." + readAccess,
 	}, false, r.readFile)
 
 	add(r, &mcp.Tool{
@@ -570,6 +574,7 @@ func (r *registry) fileInfo(ctx context.Context, in infoIn) (string, error) {
 	case st.IsDir():
 		d, err := os.Open(path)
 		if err != nil {
+			field("entries", "unreadable: "+pathErr(err).Error())
 			break
 		}
 		defer d.Close()
@@ -578,6 +583,8 @@ func (r *registry) fileInfo(ctx context.Context, in infoIn) (string, error) {
 		}
 		if entries, err := d.ReadDir(-1); err == nil {
 			field("entries", strconv.Itoa(len(entries)))
+		} else {
+			field("entries", "unreadable: "+pathErr(err).Error())
 		}
 	case openErr != nil:
 		field("content", "unreadable: "+openErr.Error())

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strings"
 )
 
 // Each wait has its own position in the append-only job log. The unfinished
@@ -45,6 +46,11 @@ func (m *jobManager) waitForPattern(j jobMeta, pattern *regexp.Regexp, existing 
 		}
 	}
 
+	scope := ""
+	if t.offset > 0 {
+		scope = " (earlier output skipped; set existing: true to include it)"
+	}
+	expr := displayPattern(pattern.String())
 	return func(ctx context.Context) (match bool, seen string, err error) {
 		// The outer wait provides the last useful state and its timeout
 		// or cancellation error if the status probe or scan was cut short.
@@ -62,7 +68,7 @@ func (m *jobManager) waitForPattern(j jobMeta, pattern *regexp.Regexp, existing 
 		st := m.state(ctx, j)
 		state := fmt.Sprintf("job %d %s", j.ID, st.Text)
 		if st.Running || st.Unknown {
-			return false, state, nil
+			return false, state + scope, nil
 		}
 		if j.Backend == "tmux" {
 			m.settleLog(ctx, j)
@@ -73,8 +79,33 @@ func (m *jobManager) waitForPattern(j jobMeta, pattern *regexp.Regexp, existing 
 		if match || err != nil || ctx.Err() != nil {
 			return match, seen, err
 		}
-		return false, "", fmt.Errorf("%s without matching %q", state, pattern)
-	}, fmt.Sprintf("job %d output matching %q", j.ID, pattern), nil
+		return false, "", fmt.Errorf("%s without matching %s%s\nlast output: %s", state, expr, scope, t.lastOutput(ctx))
+	}, fmt.Sprintf("job %d output matching %s", j.ID, expr), nil
+}
+
+// Include the end of the job log even when all output predates a new-only
+// wait. Reading it for the diagnostic does not advance job_output's cursor.
+func (t *jobLogWait) lastOutput(ctx context.Context) string {
+	f, _, err := openRegularCtx(ctx, t.path, os.O_RDONLY, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return "(none)"
+	}
+	if err != nil {
+		return "(unavailable: " + err.Error() + ")"
+	}
+	defer f.Close()
+	data, _, skipped, err := readOpen(f, 0, 512)
+	if err != nil {
+		return "(unavailable: " + err.Error() + ")"
+	}
+	s := strings.TrimRight(cleanTerminal(data), "\n")
+	if skipped > 0 {
+		return "…" + s
+	}
+	if s == "" {
+		return "(no visible output)"
+	}
+	return s
 }
 
 func (t *jobLogWait) matchLine(complete bool) string {
@@ -82,7 +113,14 @@ func (t *jobLogWait) matchLine(complete bool) string {
 		return ""
 	}
 	line := cleanTerminal(t.line)
-	if (complete || line != "") && t.pattern.MatchString(line) {
+	ending := ""
+	if complete {
+		ending = "\n"
+		if len(t.line) > 0 && t.line[len(t.line)-1] == '\r' {
+			ending = "\r\n"
+		}
+	}
+	if (complete || line != "") && matchesLine(t.pattern, line+ending) {
 		return "matched: " + clipLine(line, 300)
 	}
 	return ""

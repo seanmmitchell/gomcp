@@ -53,7 +53,15 @@ OS, vCPUs, RAM, disk, user and sudo access.
 
 Paths may use `~`. Relative paths resolve against the service user's home directory, or in
 [stateful mode](#stateful-mode-sessions) against the session's working directory.
-The tools run with that user's rights. For root-only files, the model uses `sudo` through `bash`.
+File tools run with the service account's permissions. On Unix, use `sudo -n` through `bash`
+to inspect a root-only file. For repeated searches or paged reads, the service account can
+make a private copy in its working directory and pass the printed path to the file tools.
+
+```sh
+copy=$(mktemp ./report.XXXXXX) && sudo -n cat -- /root/report.txt > "$copy" && printf '%s\n' "$copy"
+```
+
+Remove the copy after use.
 On Windows the file tools open only local paths: they refuse UNC shares (`\\server\share`), drive
 letters mapped to shares and device paths (`\\.\`, `\\?\`, named pipes), which `bash` can still reach.
 They also refuse a path through a symlink or junction that leads anywhere but a local drive or volume
@@ -245,10 +253,19 @@ background job):
 | `job` (+ `pattern`, `existing`) | a background job ends, or a line in its output matches a regex |
 
 With `job` and `pattern`, use `existing: true` to search from the beginning of the job log,
-including output returned at launch. By default the wait watches lines starting after the call
+including output returned at launch. For example, `{"job": 7, "pattern": "^X-DONE rc=0$", "existing": true}`
+finds the completion marker even if the build has already finished. By default the wait watches lines starting after the call
 begins. It searches displayed text and leaves the `job_output` read position alone. An unterminated
 prompt is checked as its line grows, when the log stays quiet for a poll, and when the job ends.
-Lines over 8 MiB are skipped. The wait returns an error if the job ends before a match. Searching job output requires `job_output` to be enabled.
+Lines over 8 MiB are skipped. If the job ends before a match, the error includes its final status
+and a short excerpt from the end of its output. Searching job output requires `job_output` to be enabled.
+
+`wait_for`, `search_text`, `journal` (`grep`), and the `wait_for` argument on `job_output` and
+`job_input` ignore literal whitespace around a search pattern by default. Set
+`match_lead_and_tail_whitespace: true` to require that whitespace. Spaces inside a pattern,
+regex escapes such as `\s`, and patterns made entirely of whitespace keep their meaning.
+On a completed job line, both `beat 40$` and `beat 40\s` match before or at the line ending.
+An explicit `\r\n` matches a CRLF ending. Unterminated prompts have no line ending.
 
 On timeout it fails with the last thing it saw, for example `last seen: status 503 Service Unavailable`.
 A failed connection or request is reported by its kind (`connection refused`, `timed out`,

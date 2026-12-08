@@ -317,7 +317,8 @@ func filePathIn(dir, p string) (string, error) {
 // pathErr adds a hint to permission errors: the tools run unprivileged.
 func pathErr(err error) error {
 	if errors.Is(err, os.ErrPermission) {
-		return fmt.Errorf("%w (the server runs as %s; use the bash tool with sudo for root-only paths)", err, currentUser())
+		return bashHint(fmt.Errorf("%w (the server runs as %s; choose a path accessible to this account)", err, currentUser()),
+			"for a root-only artifact, use bash with sudo to inspect it or make a private, readable copy")
 	}
 	return err
 }

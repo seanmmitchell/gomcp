@@ -36,6 +36,34 @@ func TestFIFOIsRefused(t *testing.T) {
 	}
 }
 
+func TestUnreadableArtifact(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires an unprivileged user")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "artifact")
+	if err := os.WriteFile(path, []byte("marker\n"), 0); err != nil {
+		t.Fatal(err)
+	}
+	cs := connect(t, Config{})
+	for _, tool := range []string{"read_file", "search_text", "wait_for"} {
+		args := map[string]any{"path": path}
+		if tool == "search_text" {
+			args["pattern"] = "marker"
+		} else if tool == "wait_for" {
+			args = map[string]any{"file": path, "pattern": "marker", "existing": true, "timeout": 1}
+		}
+		fails(t, cs, tool, args, "private, readable copy")
+	}
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	fails(t, cs, "list_directory", map[string]any{"path": dir}, "server runs as")
+	contains(t, ok(t, cs, "file_info", map[string]any{"path": dir}), "unreadable", "server runs as")
+	fails(t, cs, "wait_for", map[string]any{"file": path, "timeout": 1}, "server runs as")
+}
+
 func TestWriteFileSetuidBits(t *testing.T) {
 	cs := connect(t, Config{})
 	dir := t.TempDir()

@@ -20,6 +20,7 @@ import (
 
 type waitIn struct {
 	toolJobOptions
+	patternOptions
 	Service  string `json:"service,omitempty" jsonschema:"systemd unit: wait until it reaches state"`
 	State    string `json:"state,omitempty" jsonschema:"with service: active (default), inactive, failed, activating, ..."`
 	Port     string `json:"port,omitempty" jsonschema:"TCP port (localhost) or host:port: wait until it accepts a connection"`
@@ -49,7 +50,8 @@ func (r *registry) addWait() {
 		Description: "Wait until one condition holds, instead of polling with sleep in bash: a systemd service " +
 			"reaches a state, a TCP port opens (or closes), a URL returns the expected status (and text), a " +
 			"file appears or gains a line matching pattern, the journal of a unit logs a line matching " +
-			"pattern, or a background job ends or prints a line matching pattern. A job pattern uses its own read position. " +
+			"pattern, or a background job ends or prints a line matching pattern. A job pattern watches new lines. " +
+			"Set existing: true for a marker the job may already have printed, including output returned at launch. " +
 			"Give exactly one of service, port, url, file, journal or " +
 			"job. Returns as soon as the condition holds, with how long it took; a timeout is an error that " +
 			"reports the last thing seen. Timeout " + FormatDuration(r.cfg.WaitTimeout) + " by default, at most " +
@@ -74,7 +76,7 @@ func (r *registry) waitFor(ctx context.Context, in waitIn) (string, error) {
 		return "", errors.New("give exactly one of service, port, url, file, journal or job")
 	}
 	timeout := timeoutFor(in.Timeout, r.cfg.WaitTimeout, r.cfg.WaitMaxTimeout)
-	pattern, err := compileOptional(in.Pattern, "pattern")
+	pattern, err := compileOptional(in.expression(in.Pattern, false), "pattern")
 	if err != nil {
 		return "", err
 	}
@@ -355,6 +357,9 @@ func waitFile(in waitIn, pattern *regexp.Regexp, private privateState) (waitChec
 				return false, "", err
 			}
 			st, err := os.Stat(path)
+			if errors.Is(err, os.ErrPermission) {
+				return false, "", pathErr(err)
+			}
 			if err != nil {
 				return false, "", nil
 			}
@@ -380,7 +385,7 @@ func waitFile(in waitIn, pattern *regexp.Regexp, private privateState) (waitChec
 			f.Close()
 		}
 	}
-	return t.check, fmt.Sprintf("a line matching %q in %s", in.Pattern, path), nil
+	return t.check, fmt.Sprintf("a line matching %s in %s", displayPattern(pattern.String()), path), nil
 }
 
 // fileTail follows a growing file for waitFile, line by line.
@@ -406,6 +411,9 @@ const tailRead = 8 << 20
 // none to read; the stat is of the open file.
 func (t *fileTail) open() (*os.File, os.FileInfo, error) {
 	st, err := os.Stat(t.path)
+	if errors.Is(err, os.ErrPermission) {
+		return nil, nil, pathErr(err)
+	}
 	if err != nil {
 		return nil, nil, nil
 	}
@@ -414,8 +422,8 @@ func (t *fileTail) open() (*os.File, os.FileInfo, error) {
 	}
 	f, st, err := openRegular(t.path, os.O_RDONLY, 0)
 	switch {
-	case err != nil && st != nil:
-		return nil, nil, err // it is no longer a regular file
+	case errors.Is(err, os.ErrPermission) || (err != nil && st != nil):
+		return nil, nil, err // unreadable or no longer a regular file
 	case err != nil:
 		return nil, nil, nil
 	}
@@ -493,9 +501,9 @@ func (t *fileTail) check(context.Context) (bool, string, error) {
 	// Complete lines are matched once; the offset then moves past them.
 	end := bytes.LastIndexByte(data, '\n')
 	if end >= 0 {
-		for _, l := range strings.Split(string(data[:end]), "\n") {
-			if l = strings.TrimSuffix(l, "\r"); t.pattern.MatchString(l) {
-				return true, "matched: " + clipLine(l, 300), nil
+		for l := range strings.SplitAfterSeq(string(data[:end+1]), "\n") {
+			if l != "" && matchesLine(t.pattern, l) {
+				return true, "matched: " + clipLine(strings.TrimRight(l, "\r\n"), 300), nil
 			}
 		}
 	}
@@ -539,17 +547,17 @@ func (r *registry) waitJournal(in waitIn, pattern *regexp.Regexp) (waitCheck, st
 		if done, err := helperFailed(ctx, res, err, "journalctl"); done {
 			return false, "", err
 		}
-		for _, l := range strings.Split(res.Output, "\n") {
+		for l := range strings.SplitAfterSeq(res.Output, "\n") {
 			if c, ok := strings.CutPrefix(l, "-- cursor: "); ok {
 				cursor = strings.TrimSpace(c)
 				continue
 			}
-			if l != "" && pattern.MatchString(strings.TrimSuffix(l, "\r")) {
-				return true, "matched: " + clipLine(l, 300), nil
+			if l != "" && matchesLine(pattern, l) {
+				return true, "matched: " + clipLine(strings.TrimRight(l, "\r\n"), 300), nil
 			}
 		}
 		return false, "", nil
-	}, fmt.Sprintf("a journal line from %s matching %q", in.Journal, in.Pattern), nil
+	}, fmt.Sprintf("a journal line from %s matching %s", in.Journal, displayPattern(pattern.String())), nil
 }
 
 func (r *registry) waitJob(in waitIn, pattern *regexp.Regexp) (waitCheck, string, error) {
