@@ -32,8 +32,9 @@ type Config struct {
 	MaxOutput int
 	// DefaultTimeout and MaxTimeout bound a foreground bash call. Defaults
 	// 15m and 24h.
-	DefaultTimeout time.Duration
-	MaxTimeout     time.Duration
+	DefaultTimeout      time.Duration
+	MaxTimeout          time.Duration
+	BackgroundOnTimeout bool // default for the foreground bash argument
 	// WaitTimeout and WaitMaxTimeout bound wait_for. Defaults 60s and 2h:
 	// it is for an agent's next step, not for long waits (a background job
 	// is).

@@ -20,6 +20,7 @@ type result struct {
 	Output   string // combined stdout and stderr, clipped
 	ExitCode int
 	TimedOut bool
+	job      *jobMeta // a foreground command handed back as a running job
 }
 
 // runOpts tunes run.

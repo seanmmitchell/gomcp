@@ -80,6 +80,7 @@ type jobMeta struct {
 	vars []string
 	// Windows retains the startup process group until the session handoff.
 	finishPipeStartup func(ready string) error
+	done              <-chan struct{} // local pipe process has published its exit status
 }
 
 // commandLine is what the job runs: the shell with its command, or argv.
@@ -544,9 +545,8 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 		return err
 	}
 	j.PID = p.pid
-	var reaped chan struct{}
+	reaped := make(chan struct{})
 	if p.finishStartup != nil {
-		reaped = make(chan struct{})
 		j.finishPipeStartup = func(ready string) error {
 			if err := p.finishStartup(ready); err != nil {
 				return err
@@ -559,21 +559,25 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 			return nil
 		}
 	}
+	m.trackPipe(j, p, reaped)
+	return nil
+}
+
+func (m *jobManager) trackPipe(j *jobMeta, p startedPipe, reaped chan struct{}) {
 	j.StartID, _ = processStartID(j.PID)
+	j.done = reaped
+	id := j.ID
 	m.mu.Lock()
-	m.pipes[j.ID] = &pipeJob{stdin: p.stdin}
+	m.pipes[id] = &pipeJob{stdin: p.stdin}
 	m.mu.Unlock()
 	go func() {
 		code := p.wait()
-		_ = os.WriteFile(m.path(j.ID, ".exit"), []byte(strconv.Itoa(code)+"\n"), 0o600)
+		_ = os.WriteFile(m.path(id, ".exit"), []byte(strconv.Itoa(code)+"\n"), 0o600)
 		m.mu.Lock()
-		delete(m.pipes, j.ID)
+		delete(m.pipes, id)
 		m.mu.Unlock()
-		if reaped != nil {
-			close(reaped)
-		}
+		close(reaped)
 	}()
-	return nil
 }
 
 type startedPipe struct {
@@ -1115,6 +1119,9 @@ func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bo
 	m.mu.Unlock()
 	if p == nil {
 		return fmt.Errorf("job %d was started by another gomcp process; without tmux only that process can send it input", j.ID)
+	}
+	if p.stdin == nil {
+		return fmt.Errorf("job %d started in the foreground with closed stdin; use job_kill to signal it", j.ID)
 	}
 	if text != "" || enter {
 		if enter {

@@ -23,7 +23,7 @@ Issues and pull requests are welcome; see [Development](#development).
 | Tool | What it does | Changes the host |
 | --- | --- | --- |
 | `guest_health` | One-call health check: OS, kernel, uptime, load, memory, swap, disk, failed units, NTP sync, sudo access, open sessions, running background jobs, active calls and their execution processes. Includes warnings | no |
-| `bash` | Run a command with `bash -lc`. Returns combined output and the exit code. On timeout (default 15 min, max 24 h) its process group gets SIGTERM, then SIGKILL 2 s later. When gomcp does not itself run as root, root processes get neither, except that `sudo` passes the SIGTERM on to its command, so wrap long root commands as `sudo timeout -k 5 <secs> cmd`. With `background: true` it starts a [background job](#background-jobs) instead | **yes** |
+| `bash` | Prefer `background: true` to start a [background job](#background-jobs). A foreground call returns combined output and the exit code. On a hard timeout (default 15 min, max 24 h) its process group gets SIGTERM, then SIGKILL 2 s later. When gomcp does not itself run as root, root processes get neither, except that `sudo` passes the SIGTERM on to its command, so wrap long root commands as `sudo timeout -k 5 <secs> cmd`. Set `background_on_timeout: true` to [continue an eligible foreground call as a job](#continue-a-foreground-command-at-its-timeout). | **yes** |
 | `job_output` | New output of a background job since the last read, or from an offset. Can wait for a regex, or show the visible screen | no |
 | `job_input` | Type a line, or send keys such as `C-c`, `Up` or `Enter`, to a running job, then return what it printed | **yes** |
 | `job_kill` | Signal a job's process group (TERM by default) and optionally remove the job | **yes** |
@@ -122,7 +122,8 @@ sessions end by idle expiry.
 
 ### Background jobs
 
-Builds, scans, servers and interactive programs don't fit in one tool call. `bash` with
+Prefer `background: true` for shell commands, especially builds, servers, interactive programs and commands of uncertain duration.
+Omit `background` or set it to `false` for quick foreground results and for commands that need to update shell session state. `bash` with
 `background: true` starts the command as a job and returns its ID and its first second of output.
 The model then follows it with `job_output`, answers prompts with `job_input`, and stops it with
 `job_kill`. `job_output` with `wait_for` blocks until a regex appears, which saves polling.
@@ -148,6 +149,31 @@ that ask for no limit. A job past its limit gets SIGTERM, then SIGKILL 10 second
 `job_output` and `job_list` say it was stopped at its time limit. `gomcp serve` checks for such
 jobs every minute; jobs started by any gomcp process that shares the data directory are covered,
 but nothing stops them while no `gomcp serve` is running.
+
+#### Continue a foreground command at its timeout
+
+Pass `{"command":"make","timeout":60,"background_on_timeout":true}` to wait up to a minute for
+a build. If the build finishes in time, the call returns its output and exit code. If it is still
+running at the deadline, the call returns a job ID and expiry. Use `job_output` or `wait_for` with
+that ID to follow the original build. A `wait_for` timeout leaves the build running.
+
+| Effective foreground timeout | Extra runtime from the foreground deadline |
+| --- | --- |
+| Under 8 hours | 1 day |
+| 8 hours to under 24 hours | 3 days |
+| 24 hours to under 72 hours | 7 days |
+| 72 hours or more | No extension |
+
+The server applies `--max-timeout` before choosing the tier. `--job-max-timeout` caps total time
+from launch. If that cap leaves no extra time, the foreground timeout stops the command.
+The extension is granted once. Explicit background jobs use their normal job timeout.
+
+Eligible calls use a pipe job to record combined output from launch. While the foreground call waits,
+`job_list` can show that record. An inline completion removes it. After handoff the job keeps its
+original closed stdin, and session directory or environment changes stay local to the job.
+Use `background: true` at launch for interactive jobs. A client cancellation before handoff stops
+the foreground execution. Set `--background-on-timeout` to enable handoff by default on a server.
+A call can set `background_on_timeout: false` to request a hard stop.
 
 ### Recovering after an MCP server restart
 
@@ -539,6 +565,7 @@ as that file (keep it 0600 root:root).
 | `--sudo` | `GOMCP_SUDO` | false | run `journalctl`, `systemctl` and `ss` through `sudo -n` for a full view (under `timeout` when sudo also runs that without a password, so a stopped helper ends with what it started; with a NOPASSWD rule for just the helpers, add `/usr/bin/timeout` to it. Before sudo 1.9.15 gomcp finds out by trying it once per process, and sudo logs a try that needs a password as a failed sudo) |
 | `--shell` | `GOMCP_SHELL` | `bash -lc` | the command `bash` runs commands with |
 | `--timeout`, `--max-timeout` | `GOMCP_TIMEOUT`, `GOMCP_MAX_TIMEOUT` | 15m, 24h | default and longest timeout of a `bash` call |
+| `--background-on-timeout` | `GOMCP_BACKGROUND_ON_TIMEOUT` | false | continue eligible foreground Bash calls as jobs when the foreground timeout expires |
 | `--wait-timeout`, `--wait-max-timeout` | `GOMCP_WAIT_TIMEOUT`, `GOMCP_WAIT_MAX_TIMEOUT` | 1m, 2h | default and longest `wait_for` timeout |
 | `--job-timeout` | `GOMCP_JOB_TIMEOUT` | 7d | time limit of a background job that sets none; `none` for no limit |
 | `--job-max-timeout` | `GOMCP_JOB_MAX_TIMEOUT` | none | longest limit a job may ask for; `none` lets a job run with no limit (`timeout: -1`) |

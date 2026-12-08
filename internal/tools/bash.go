@@ -6,15 +6,17 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type bashIn struct {
-	Command    string `json:"command" jsonschema:"the shell command to run"`
-	Timeout    int    `json:"timeout,omitempty" jsonschema:"seconds before the command is stopped. With background: the job's time limit, -1 for none"`
-	Cwd        string `json:"cwd,omitempty" jsonschema:"working directory (default: the home directory)"`
-	Background bool   `json:"background,omitempty" jsonschema:"start the command as a background job and return its id at once: for long-running or interactive commands (servers, scans, REPLs, msfconsole, ssh)"`
+	Command             string `json:"command" jsonschema:"the shell command to run"`
+	Timeout             int    `json:"timeout,omitempty" jsonschema:"foreground execution limit in seconds before stopping or handing off. With background: the job's time limit, -1 for none"`
+	Cwd                 string `json:"cwd,omitempty" jsonschema:"working directory (default: the home directory)"`
+	Background          bool   `json:"background,omitempty" jsonschema:"prefer true to start a job immediately, especially for interactive commands or uncertain runtimes; omit or use false for a quick foreground result"`
+	BackgroundOnTimeout *bool  `json:"background_on_timeout,omitempty" jsonschema:"continue a foreground command as a job when its execution timeout expires; false keeps a hard stop"`
 }
 
 // bashAsRoot is isRoot, replaced in tests to cover gomcp running as root
@@ -42,7 +44,7 @@ func (r *registry) addBash() {
 	switch {
 	case r.cfg.stateful() && posixShell(r.cfg.Shell):
 		state = "Each call is a non-interactive shell that starts in your session's working directory with the " +
-			"variables your session exported, and keeps them for its next calls: cd, export, unset and " +
+			"variables your session exported. A foreground result with an exit code keeps shell state for the next call: cd, export, unset and " +
 			"`source venv/bin/activate` carry over, like one terminal (shell variables that are not exported, " +
 			"functions, aliases and shell options do not), and the result says when the session's directory " +
 			"changed. cwd runs one call elsewhere without moving the session."
@@ -56,12 +58,12 @@ func (r *registry) addBash() {
 		Title: "Run a shell command",
 		Description: fmt.Sprintf("Run a shell command with `%s` and return its combined stdout and stderr, "+
 			"followed by the exit code. %s stdin is empty. Use sudo for "+
-			"root. After timeout seconds (default %s, max %s) %s. "+
-			"Long output is elided from the middle. For anything long-running or interactive set "+
-			"background: the command becomes a job (in tmux when installed, so a person can watch) that "+
+			"root. At a foreground hard timeout (default %s, max %s) %s. %s "+
+			"Long output is elided from the middle. Prefer background: true, especially for long-running or interactive commands. "+
+			"The command becomes a job (in tmux when installed, so a person can watch) that "+
 			"you read with job_output, type into with job_input and stop with job_kill. %s Prefer the "+
 			"dedicated tools (read_file, edit_file, search_text, wait_for, journal, ...) when one fits.",
-			shell, state, FormatDuration(r.cfg.DefaultTimeout), FormatDuration(r.cfg.MaxTimeout), stop, jobLimitText(r.cfg)),
+			shell, state, FormatDuration(r.cfg.DefaultTimeout), FormatDuration(r.cfg.MaxTimeout), stop, handoffHelp(r.cfg), jobLimitText(r.cfg)),
 		Annotations: &mcp.ToolAnnotations{Title: "Run a shell command", DestructiveHint: ptr(true), OpenWorldHint: ptr(true)},
 	}, true, func(ctx context.Context, in bashIn) (string, error) {
 		if strings.TrimSpace(in.Command) == "" {
@@ -71,19 +73,31 @@ func (r *registry) addBash() {
 			return r.startBackground(ctx, in)
 		}
 		timeout := timeoutFor(in.Timeout, r.cfg.DefaultTimeout, r.cfg.MaxTimeout)
+		runner := run
+		allow := r.cfg.BackgroundOnTimeout
+		if in.BackgroundOnTimeout != nil {
+			allow = *in.BackgroundOnTimeout
+		}
+		if limit := extendedJobLimit(timeout, r.cfg.JobMaxTimeout); allow && limit > timeout {
+			handoff := bashHandoff{jobs: r.jobs, command: in.Command, limit: limit}
+			runner = handoff.run
+		}
 		var (
 			res           result
 			before, after string
 			err           error
 		)
 		if m, ok := sessionFrom(ctx); ok {
-			res, before, after, err = r.runInSession(ctx, m, in, timeout)
+			res, before, after, err = r.runInSession(ctx, m, in, timeout, runner)
 		} else {
 			args := append(append([]string{}, r.cfg.Shell[1:]...), in.Command)
-			res, err = run(ctx, runOpts{Dir: expandPath(in.Cwd), Timeout: timeout, Max: r.cfg.MaxOutput}, r.cfg.Shell[0], args...)
+			res, err = runner(ctx, runOpts{Dir: expandPath(in.Cwd), Timeout: timeout, Max: r.cfg.MaxOutput}, r.cfg.Shell[0], args...)
 		}
 		if err != nil {
 			return "", err
+		}
+		if j := res.job; j != nil {
+			return fmt.Sprintf("%s[foreground timeout %s; continuing as background job %d, expires at %s. Use job_output to read it or job_kill to stop it.]", before, timeout, j.ID, j.Deadline.Format(time.RFC3339)), nil
 		}
 		out := before + res.Output
 		if out != "" && !strings.HasSuffix(out, "\n") {

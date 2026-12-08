@@ -281,13 +281,13 @@ func sessionVars(m sessionMeta) []string {
 // runInSession runs a foreground bash call in the session in ctx and
 // stores what it changed. It returns run's result, a note to put before
 // the output and one to put after it.
-func (r *registry) runInSession(ctx context.Context, m sessionMeta, in bashIn, timeout time.Duration) (res result, before, after string, err error) {
+func (r *registry) runInSession(ctx context.Context, m sessionMeta, in bashIn, timeout time.Duration, runner func(context.Context, runOpts, string, ...string) (result, error)) (res result, before, after string, err error) {
 	dir, before := r.sessionStartDir(m, in.Cwd)
 	if !posixShell(r.cfg.Shell) {
 		// It keeps no state: the shell as without sessions, in the
 		// session's directory.
 		argv := append(slices.Clone(r.cfg.Shell), in.Command)
-		res, err = run(ctx, runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir)}, argv[0], argv[1:]...)
+		res, err = runner(ctx, runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir)}, argv[0], argv[1:]...)
 		return res, before, "", err
 	}
 	out, err := r.sessions.shellCall(m.ID, callDeadline(timeout))
@@ -297,10 +297,19 @@ func (r *registry) runInSession(ctx context.Context, m sessionMeta, in bashIn, t
 		}
 		return result{}, "", "", err
 	}
-	defer os.RemoveAll(out)
 	argv := r.sessionArgv(m, in.Command, dir, out, "")
 	// Every argument double-quoted on Windows (see quoteArgs).
-	res, err = run(ctx, runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir), QuoteArgs: true}, argv[0], argv[1:]...)
+	res, err = runner(ctx, runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir), QuoteArgs: true}, argv[0], argv[1:]...)
+	if j := res.job; j != nil {
+		// The login shell may still be reading its restore script. A handed-off
+		// command never applies a late cd/export over later session work.
+		go func() {
+			<-j.done
+			_ = os.RemoveAll(out)
+		}()
+		return res, before, "", err
+	}
+	defer os.RemoveAll(out)
 	if err != nil {
 		return res, before, "", err
 	}
