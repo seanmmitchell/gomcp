@@ -263,8 +263,9 @@ and a short excerpt from the end of its output. Searching job output requires `j
 `wait_for`, `search_text`, `journal` (`grep`), and the `wait_for` argument on `job_output` and
 `job_input` accept `match_lead_and_tail_whitespace`. Omit it or pass `"auto"` to find
 occurrences with or without the literal whitespace around the query. Pass `true` to
-require the supplied padding or `false` to search with the padding removed. Spaces inside
-a pattern, regex escapes such as `\s`, and whitespace-only searches keep their meaning.
+require the supplied padding or `false` to search with the query padding removed. With
+`false`, searching for `DONE` still finds a line containing ` DONE `. Spaces inside a
+pattern, regex escapes such as `\s`, and whitespace-only searches keep their meaning.
 On a completed job line, both `beat 40$` and `beat 40\s` match before or at the line ending.
 An explicit `\r\n` matches a CRLF ending. Unterminated prompts have no line ending.
 
