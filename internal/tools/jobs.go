@@ -78,6 +78,8 @@ type jobMeta struct {
 	argv []string
 	// Session metadata for shells that do not use the POSIX wrapper.
 	vars []string
+	// Windows retains the startup process group until the session handoff.
+	finishPipeStartup func(ready string) error
 }
 
 // commandLine is what the job runs: the shell with its command, or argv.
@@ -187,7 +189,6 @@ type jobManager struct {
 }
 
 type pipeJob struct {
-	cmd   *exec.Cmd
 	stdin io.WriteCloser
 	busy  atomic.Bool // a write to stdin is still waiting for the job to read
 }
@@ -264,11 +265,13 @@ func (m *jobManager) attachHint(j jobMeta) string {
 	if j.Backend != "tmux" {
 		return ""
 	}
+	// Quoted: zsh (the default shell on Kali and macOS) expands a word
+	// that starts with = to a command's path.
 	return fmt.Sprintf("tmux -L %s attach -t %s", shellQuote(m.jobSocket(j)), shellQuote(tmuxSession(j.Session)))
 }
 
 // allocate reserves the next job id by creating its metadata file.
-func (m *jobManager) allocate() (int, error) {
+func (m *jobManager) allocate(session string) (int, error) {
 	if err := os.MkdirAll(m.dir, 0o700); err != nil {
 		return 0, err
 	}
@@ -286,7 +289,16 @@ func (m *jobManager) allocate() (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		f.Close()
+		if err := f.Close(); err != nil {
+			_ = os.Remove(m.path(id, ".json"))
+			return 0, err
+		}
+		// Publish ownership before either backend can start. A reader that
+		// finds only the reservation can still rule out unrelated sessions.
+		if err := writeAtomic(m.path(id, ".launch"), []byte(session)); err != nil {
+			_ = os.Remove(m.path(id, ".json"))
+			return 0, err
+		}
 		// Write and rename, so another process never reads a torn file.
 		tmp := filepath.Join(m.dir, fmt.Sprintf("next.%d.tmp", id))
 		if err := os.WriteFile(tmp, []byte(strconv.Itoa(id+1)), 0o600); err == nil {
@@ -301,7 +313,11 @@ func (m *jobManager) allocate() (int, error) {
 
 func (m *jobManager) save(j jobMeta) error {
 	b, _ := json.MarshalIndent(j, "", "  ")
-	return os.WriteFile(m.path(j.ID, ".json"), b, 0o600)
+	if err := writeAtomic(m.path(j.ID, ".json"), b); err != nil {
+		return err
+	}
+	_ = os.Remove(m.path(j.ID, ".launch"))
+	return nil
 }
 
 func (m *jobManager) load(id int) (jobMeta, error) {
@@ -332,12 +348,26 @@ func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.
 // jobLaunch supplies session metadata or builds the shell wrapper with a
 // job-owned handoff marker after the job ID has been allocated.
 type jobLaunch struct {
-	session string
-	vars    []string
-	argv    func(ready string) []string
+	session  string
+	vars     []string
+	argv     func(ready string) []string
+	snapshot string
 }
 
 func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit time.Duration, launch jobLaunch) (jobMeta, error) {
+	j, err := m.launchJob(ctx, command, cwd, limit, launch)
+	if launch.snapshot != "" {
+		err = m.finishStartup(ctx, j, launch.snapshot, err)
+	}
+	// Checking old jobs can involve other tmux servers. Do it after the
+	// new job has finished its handoff and can run independently.
+	if j.ID != 0 {
+		m.prune(ctx)
+	}
+	return j, err
+}
+
+func (m *jobManager) launchJob(ctx context.Context, command, cwd string, limit time.Duration, launch jobLaunch) (jobMeta, error) {
 	// Absolute, so a tmux job (which changes to it from its pane's own
 	// start directory) and a pipe job resolve it the same way.
 	if abs, err := filepath.Abs(cwd); err == nil {
@@ -346,7 +376,7 @@ func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit tim
 	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
 		return jobMeta{}, fmt.Errorf("cwd %s is not a directory", cwd)
 	}
-	id, err := m.allocate()
+	id, err := m.allocate(launch.session)
 	if err != nil {
 		return jobMeta{}, fmt.Errorf("allocating a job: %w", err)
 	}
@@ -370,7 +400,6 @@ func (m *jobManager) startIn(ctx context.Context, command, cwd string, limit tim
 	if err := m.save(j); err != nil {
 		return j, err
 	}
-	m.prune(ctx)
 	return j, nil
 }
 
@@ -497,44 +526,76 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 	if err != nil {
 		return err
 	}
+	defer logf.Close()
 	argv := j.commandLine(m.shell)
 	cmd := exec.Command(argv[0], argv[1:]...)
+	start := startPipeCommand
 	if len(j.argv) > 0 {
 		quoteArgs(cmd) // the session wrapper, in an MSYS shell on Windows (see quoteArgs)
+		start = startSessionPipe
 	}
 	cmd.Dir = j.Cwd
 	if len(j.vars) != 0 {
 		cmd.Env = append(cmd.Environ(), j.vars...)
 	}
-	cmd.Stdout, cmd.Stderr = logf, logf
 	setProcessGroup(cmd)
-	stdin, err := cmd.StdinPipe()
+	p, err := start(cmd, logf)
 	if err != nil {
-		logf.Close()
 		return err
 	}
-	if err := cmd.Start(); err != nil {
-		logf.Close()
-		return err
+	j.PID = p.pid
+	var reaped chan struct{}
+	if p.finishStartup != nil {
+		reaped = make(chan struct{})
+		j.finishPipeStartup = func(ready string) error {
+			if err := p.finishStartup(ready); err != nil {
+				return err
+			}
+			if ready == "" {
+				// The group has exited. Finish publishing the exit status
+				// before the caller can remove this job's files.
+				<-reaped
+			}
+			return nil
+		}
 	}
-	logf.Close() // the child has its own copy
-	j.PID = cmd.Process.Pid
 	j.StartID, _ = processStartID(j.PID)
 	m.mu.Lock()
-	m.pipes[j.ID] = &pipeJob{cmd: cmd, stdin: stdin}
+	m.pipes[j.ID] = &pipeJob{stdin: p.stdin}
 	m.mu.Unlock()
 	go func() {
-		_ = cmd.Wait()
-		code := -1
-		if cmd.ProcessState != nil {
-			code = cmd.ProcessState.ExitCode()
-		}
+		code := p.wait()
 		_ = os.WriteFile(m.path(j.ID, ".exit"), []byte(strconv.Itoa(code)+"\n"), 0o600)
 		m.mu.Lock()
 		delete(m.pipes, j.ID)
 		m.mu.Unlock()
+		if reaped != nil {
+			close(reaped)
+		}
 	}()
 	return nil
+}
+
+type startedPipe struct {
+	pid           int
+	stdin         io.WriteCloser
+	wait          func() int
+	finishStartup func(ready string) error
+}
+
+func startPipeCommand(cmd *exec.Cmd, log *os.File) (startedPipe, error) {
+	cmd.Stdout, cmd.Stderr = log, log
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return startedPipe{}, err
+	}
+	if err := cmd.Start(); err != nil {
+		return startedPipe{}, err
+	}
+	return startedPipe{pid: cmd.Process.Pid, stdin: stdin, wait: func() int {
+		_ = cmd.Wait()
+		return cmd.ProcessState.ExitCode()
+	}}, nil
 }
 
 // jobState is a job's status for display.
@@ -1232,7 +1293,7 @@ func (m *jobManager) removeFiles(id int) {
 	// Not while advanceMark writes the read mark, which it would leave behind.
 	m.marks.Lock()
 	defer m.marks.Unlock()
-	for _, ext := range []string{".log", ".exit", ".read", ".expired", ".ready"} {
+	for _, ext := range []string{".log", ".exit", ".read", ".expired", ".ready", ".launch"} {
 		_ = os.Remove(m.path(id, ext))
 	}
 	// writeAtomic's temporary files, left by a gomcp that died mid-write.
@@ -1247,12 +1308,12 @@ func (m *jobManager) removeFiles(id int) {
 
 // list returns every job, oldest first.
 func (m *jobManager) list() []jobMeta {
-	jobs, _ := m.readJobs()
+	jobs, _ := m.readJobs(sessionMeta{})
 	return jobs
 }
 
 // Cleanup also needs to know if the list is incomplete.
-func (m *jobManager) readJobs() ([]jobMeta, error) {
+func (m *jobManager) readJobs(session sessionMeta) ([]jobMeta, error) {
 	entries, err := os.ReadDir(m.dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -1273,7 +1334,7 @@ func (m *jobManager) readJobs() ([]jobMeta, error) {
 		}
 		if j, err := m.load(id); err == nil {
 			jobs = append(jobs, j)
-		} else if _, statErr := os.Stat(m.path(id, ".json")); !errors.Is(statErr, os.ErrNotExist) {
+		} else if m.incompleteJobMayBelong(id, session) {
 			readErr = fmt.Errorf("reading job %d: %w", id, err)
 		}
 	}
@@ -1283,7 +1344,7 @@ func (m *jobManager) readJobs() ([]jobMeta, error) {
 
 // activity observes jobs without expiring them or returning commands or output.
 func (m *jobManager) activity(ctx context.Context) (running, unknown int, err error) {
-	jobs, err := m.readJobs()
+	jobs, err := m.readJobs(sessionMeta{})
 	if err != nil {
 		return 0, 0, err
 	}
@@ -1301,12 +1362,53 @@ func (m *jobManager) activity(ctx context.Context) (running, unknown int, err er
 	return running, unknown, nil
 }
 
+// Incomplete metadata can belong to this session even after a restart.
+// Both backends set up the job log before running its command. An old,
+// empty reservation with no launch artifacts never got that far.
+func (m *jobManager) incompleteJobMayBelong(id int, session sessionMeta) bool {
+	info, err := os.Stat(m.path(id, ".json"))
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	if session.ID == "" {
+		// A host-wide health check needs to know about every unreadable record.
+		return true
+	}
+	owner, err := os.ReadFile(m.path(id, ".launch"))
+	switch {
+	case err == nil:
+		if len(owner) == 0 || validSessionID(string(owner)) && string(owner) != session.ID {
+			return false
+		}
+	case errors.Is(err, os.ErrNotExist):
+		// A legacy reservation may predate the session. Allow for coarse
+		// filesystem timestamps. A known owner's record takes precedence.
+		if info.Size() == 0 && session.Created.Sub(info.ModTime()) > time.Minute {
+			return false
+		}
+	default:
+		return true
+	}
+	if _, ended := m.exitState(jobMeta{ID: id}); ended {
+		return false
+	}
+	if info.Size() != 0 || time.Since(info.ModTime()) < time.Minute {
+		return true
+	}
+	for _, ext := range []string{".log", ".ready"} {
+		if _, err := os.Stat(m.path(id, ext)); !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+	}
+	return false
+}
+
 // sessionJobsInUse includes jobs that cannot currently be confirmed finished.
-func (m *jobManager) sessionJobsInUse(ctx context.Context, id string) ([]string, error) {
-	jobs, err := m.readJobs()
+func (m *jobManager) sessionJobsInUse(ctx context.Context, session sessionMeta) ([]string, error) {
+	jobs, err := m.readJobs(session)
 	var ids []string
 	for _, j := range jobs {
-		if j.AgentSession != id {
+		if j.AgentSession != session.ID {
 			continue
 		}
 		if st := m.state(ctx, j); st.Running || st.Unknown {

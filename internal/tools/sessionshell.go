@@ -64,8 +64,8 @@ import (
 // exit, which would run ~/.bash_logout in a login shell.
 // It is one line, so bash numbers the lines of the command as it would
 // for `bash -c command` (bash 4 and later; bash 3.2, macOS's /bin/bash,
-// numbers the lines of an eval from 1). $(pwd -W) gives the Windows path
-// under MSYS (Git Bash) and fails elsewhere.
+// numbers the lines of an eval from 1). On Windows cygpath converts the
+// logical shell directory and expands short names without resolving junctions.
 //
 // What is not saved: a call whose shell is killed (SIGKILL, every
 // timeout on Windows), replaced (exec) or ends through an EXIT trap of the
@@ -79,12 +79,17 @@ import (
 var sessionScript = oneLine(`
 GOMCP_SESSION=$1; GOMCP_WORKSPACE=$2; export GOMCP_SESSION GOMCP_WORKSPACE;
 __gomcp_e=$3; __gomcp_w=$4; __gomcp_d=$5; __gomcp_c=$6; __gomcp_ready=$7; __gomcp_os=$8; shift 8; __gomcp_saved=; __gomcp_b=; __gomcp_awk=; __gomcp_t=${BASH_VERSION:+1};
-[ "$PWD" -ef "$__gomcp_w" ] || command cd -- "$__gomcp_w" || exit 125;
+__gomcp_cwd() { if [ "$__gomcp_os" = windows ]; then /usr/bin/cygpath -aml -- "$(command pwd -L)" 2>/dev/null || command pwd -W; else command pwd -L; fi; };
+__gomcp_here=$PWD;
+if [ "$__gomcp_os" = windows ]; then __gomcp_here=$(__gomcp_cwd); __gomcp_long=$(/usr/bin/cygpath -aml -- "$__gomcp_w" 2>/dev/null) && __gomcp_w=$__gomcp_long; fi;
+[ "$__gomcp_here" = "$__gomcp_w" ] || command cd -- "$__gomcp_w" || exit 125;
 case $- in *x*) __gomcp_x=1; set +x ;; *) __gomcp_x= ;; esac;
 case $- in *v*) __gomcp_v=1; set +v ;; *) __gomcp_v= ;; esac;
 command . "$__gomcp_e" || { command printf '%s\n' "gomcp: could not restore the session's variables from $__gomcp_e (was the session closed?)" >&2; exit 125; };
 [ -z "$__gomcp_v" ] || set -v; [ -z "$__gomcp_x" ] || set -x;
-if [ -n "$__gomcp_ready" ]; then : >"$__gomcp_ready" || exit 125; exec "$@" "$__gomcp_c" "$0"; fi;
+if [ -n "$__gomcp_ready" ]; then : >"$__gomcp_ready" || exit 125;
+	if [ "$__gomcp_os" = windows ]; then while [ ! -s "$__gomcp_ready" ]; do command -p sleep 0.05 || exit 125; done; fi;
+	exec "$@" "$__gomcp_c" "$0"; fi;
 if [ -n "$__gomcp_t" ] && command -v compgen >/dev/null 2>&1; then __gomcp_b=1;
 else __gomcp_awk=$(command -v awk 2>/dev/null || command -p -v awk 2>/dev/null); fi;
 __gomcp_dump() ( set +euxvaC -f; unset IFS; __gomcp_ok=; __gomcp_s=; __gomcp_a=' ';
@@ -100,7 +105,6 @@ __gomcp_dump() ( set +euxvaC -f; unset IFS; __gomcp_ok=; __gomcp_s=; __gomcp_a='
 		done;
 	fi;
 	[ -n "$__gomcp_ok" ] && command printf '__GOMCP_END=\000' );
-__gomcp_cwd() { if [ "$__gomcp_os" = windows ]; then command pwd -W 2>/dev/null || /usr/bin/cygpath -am .; else command pwd; fi; };
 __gomcp_save() { [ -z "$__gomcp_saved" ] || return 0; __gomcp_saved=1;
 	( set +euC; command umask 077; __gomcp_cwd >"$__gomcp_d/cwd"; __gomcp_dump >"$__gomcp_d/final"; : >"$__gomcp_d/done" ) || :; };
 __gomcp_ret() { return "$__gomcp_rc"; };
@@ -133,9 +137,32 @@ func posixShell(shell []string) bool {
 		return false
 	}
 	name := strings.TrimSuffix(strings.ToLower(filepath.Base(shell[0])), ".exe")
-	flag := shell[len(shell)-1]
-	return slices.Contains([]string{"bash", "sh", "dash", "ash"}, name) &&
-		strings.HasPrefix(flag, "-") && !strings.HasPrefix(flag, "--") && strings.HasSuffix(flag, "c")
+	if !slices.Contains([]string{"bash", "sh", "dash", "ash"}, name) {
+		return false
+	}
+	command := false
+	for i := 1; i < len(shell); i++ {
+		arg := shell[i]
+		switch {
+		case arg == "--" || arg == "-":
+			return command && i == len(shell)-1
+		case arg == "--rcfile" || arg == "--init-file":
+			i++
+		case strings.HasPrefix(arg, "--"):
+			continue
+		case strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "+"):
+			command = command || arg[0] == '-' && strings.ContainsRune(arg, 'c')
+			if strings.ContainsAny(arg, "oO") {
+				i++
+			}
+		default:
+			return false // a script or command was already supplied
+		}
+		if i >= len(shell) {
+			return false // the caller's command would become an option argument
+		}
+	}
+	return command
 }
 
 // sessionArgv restores the snapshot in call before running the command.
@@ -188,8 +215,8 @@ func plainShell(shell []string) []string {
 
 // shellCall writes a per-call restore script from the single committed env
 // file. Values stay off command lines, including the tmux client's argv.
-func (s *sessionStore) shellCall(id string, timeout time.Duration) (string, error) {
-	out, err := s.callDir(id, timeout)
+func (s *sessionStore) shellCall(id, prefix string) (string, error) {
+	out, err := s.callDir(id, prefix)
 	if err != nil {
 		return "", err
 	}
@@ -263,7 +290,7 @@ func (r *registry) runInSession(ctx context.Context, m sessionMeta, in bashIn, t
 		res, err = run(ctx, runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir)}, argv[0], argv[1:]...)
 		return res, before, "", err
 	}
-	out, err := r.sessions.shellCall(m.ID, timeout)
+	out, err := r.sessions.shellCall(m.ID, callDeadline(timeout))
 	if err != nil {
 		if r.sessions.closed(m.ID) {
 			return result{}, "", "", errors.New("the session was closed during this call")
@@ -327,8 +354,8 @@ func (r *registry) saveCall(m sessionMeta, out string, ownCwd, gone bool) string
 	cwdb, _ := read("cwd")
 	shellCwd := strings.TrimSuffix(string(cwdb), "\n")
 	cwd := filepath.Clean(shellCwd)
-	moved := shellCwd != "" && (gone || string(cwd0) != string(cwdb) &&
-		!sameDir(cwd, filepath.Clean(strings.TrimSuffix(string(cwd0), "\n")))) // not just a Windows short name
+	startCwd := filepath.Clean(strings.TrimSuffix(string(cwd0), "\n"))
+	moved := shellCwd != "" && (gone || startCwd != cwd)
 	// Another call of the session may have moved it while this one ran.
 	now := m.Cwd
 	if cur, err := r.sessions.load(m.ID); err == nil {
@@ -358,14 +385,4 @@ func (r *registry) saveCall(m sessionMeta, out string, ownCwd, gone bool) string
 		notes = append(notes, "[session cwd: "+cwd+other+"]")
 	}
 	return strings.Join(notes, "\n")
-}
-
-// sameDir reports whether a and b are the same existing directory.
-func sameDir(a, b string) bool {
-	if samePath(a, b) {
-		return true
-	}
-	fa, err1 := os.Stat(a)
-	fb, err2 := os.Stat(b)
-	return errors.Join(err1, err2) == nil && os.SameFile(fa, fb)
 }

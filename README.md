@@ -90,8 +90,10 @@ before. It runs a fixed wrapper script that changes to the session's directory, 
 the session exported, runs the command with `eval`, and when the command ends writes the working
 directory and the exported variables for gomcp to compare with those it started with. The command is
 an argument of the script, never part of it. For a background job, the wrapper changes directory and
-loads a private snapshot of the session's variables before gomcp reports the job as started. It then
-uses `exec` to run the configured shell with its login flag removed. This lets `job_kill` signals
+loads a private snapshot of the session's variables before gomcp reports the job as started. The
+job's timeout includes shell startup. Closing the session while a login profile is still waiting
+for input cancels that launch. After restoring the snapshot, the wrapper uses `exec` to run the
+configured shell with its login flag removed. This lets `job_kill` signals
 reach the command. Functions and unexported variables from the login profile do not reach such a job. That
 needs a POSIX shell (`bash`, `sh`, `dash`, `ash`): with another `--shell`, such as PowerShell on
 Windows without Git Bash on `PATH`, each call starts in the session's directory and keeps nothing. On
