@@ -17,7 +17,8 @@ import (
 )
 
 type jobOutputIn struct {
-	ID       int    `json:"id" jsonschema:"job id from bash (background) or job_list"`
+	ID       int    `json:"id" jsonschema:"job id from the launch result or job_list"`
+	Title    string `json:"title,omitempty" jsonschema:"include the job's short title so people can identify this fetch while it runs. Use the launch title or summarize the known purpose. Omit commands and secrets"`
 	Offset   *int64 `json:"offset,omitempty" jsonschema:"byte offset to read from (default: continue after the last read; 0 rereads everything)"`
 	Wait     int    `json:"wait,omitempty" jsonschema:"seconds to wait for new output, a wait_for match or the job's end (default 0, max 300)"`
 	WaitFor  string `json:"wait_for,omitempty" jsonschema:"regular expression: stop waiting once the new output matches it, e.g. a prompt such as 'msf6.*> $'"`
@@ -47,7 +48,7 @@ func (r *registry) addJobs() {
 		Name:  "job_output",
 		Title: "Read a background job's output",
 		Description: "Read new output from a background job started or handed off by bash or a native tool, with its " +
-			"state and exit code once it ends. Each call continues where the last one stopped; offset rereads. " +
+			"state and exit code once it ends. Include its title alongside the id on each read. Each call continues where the last one stopped; offset rereads. " +
 			"wait and wait_for block until output arrives, a pattern such as a prompt appears, or the job " +
 			"ends. screen returns the visible terminal of a tmux job.",
 	}, false, r.jobOutput)
@@ -72,7 +73,7 @@ func (r *registry) addJobs() {
 	add(r, &mcp.Tool{
 		Name:  "job_list",
 		Title: "List background jobs",
-		Description: "List background jobs across sessions and connections with id, state, exit code, age, " +
+		Description: "List background jobs across sessions and connections with id, title when supplied, state, exit code, age, " +
 			"time limit, working directory and command, plus the tmux command a person can use to watch each one.",
 	}, false, r.jobList)
 }
@@ -106,6 +107,11 @@ func (r *registry) jobOutput(ctx context.Context, in jobOutputIn) (string, error
 	j, err := r.job(in.ID)
 	if err != nil {
 		return "", err
+	}
+	// A poll can describe an untitled job for this call. The launch title
+	// stays authoritative across readers.
+	if j.Title == "" {
+		j.Title = cleanJobTitle(in.Title)
 	}
 	until, err := compileOptional(in.WaitFor, "wait_for")
 	if err != nil {
@@ -168,6 +174,7 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	// Older jobs may have no session recorded. Show that alongside the current sessions.
 	sessions := r.cfg.stateful() || slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.AgentSession != "" })
 	tmuxJobs := slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.Backend == "tmux" })
+	titles := slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.Title != "" })
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 	header := "ID\tSTATE\tAGE\tLIMIT"
@@ -176,6 +183,9 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	}
 	if tmuxJobs {
 		header += "\tATTACH"
+	}
+	if titles {
+		header += "\tTITLE"
 	}
 	fmt.Fprintln(tw, header+"\tCWD\tCOMMAND")
 	canAttach := tmuxJobs && have("tmux")
@@ -194,6 +204,9 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 				attached = attached || hint != ""
 			}
 			fmt.Fprintf(tw, "\t%s", orDash(hint))
+		}
+		if titles {
+			fmt.Fprintf(tw, "\t%s", orDash(j.Title))
 		}
 		fmt.Fprintf(tw, "\t%s\t%s\n", j.Cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
 	}
@@ -373,20 +386,17 @@ func (m *jobManager) finishStartup(ctx context.Context, j jobMeta, dir string, e
 // startBackground is bash with background set.
 func (r *registry) startBackground(ctx context.Context, in bashIn) (string, error) {
 	limit, note := r.jobLimit(in.Timeout)
-	var (
-		j      jobMeta
-		err    error
-		before string // where the job started, if not where the session is
-	)
+	var before string // where the job started, if not where the session is
+	dir := expandPath(in.Cwd)
+	launch := jobLaunch{title: in.Title}
 	if m, ok := sessionFrom(ctx); ok {
 		// In the session's directory, with its variables; the job does not
 		// change the session.
-		var dir string
 		dir, before = r.sessionStartDir(m, in.Cwd)
 		if abs, aerr := filepath.Abs(dir); aerr == nil {
 			dir = abs // the job and the session's shell get the same directory
 		}
-		launch := jobLaunch{session: m.ID}
+		launch.session = m.ID
 		if posixShell(r.cfg.Shell) {
 			startup, err := r.sessions.shellCall(m.ID, startupPrefix)
 			if err != nil {
@@ -397,10 +407,8 @@ func (r *registry) startBackground(ctx context.Context, in bashIn) (string, erro
 		} else {
 			launch.vars = sessionVars(m)
 		}
-		j, err = r.jobs.startIn(ctx, in.Command, dir, limit, launch)
-	} else {
-		j, err = r.jobs.start(ctx, in.Command, expandPath(in.Cwd), limit)
 	}
+	j, err := r.jobs.startIn(ctx, in.Command, dir, limit, launch)
 	if err != nil {
 		return "", err
 	}
@@ -408,7 +416,7 @@ func (r *registry) startBackground(ctx context.Context, in bashIn) (string, erro
 	if err != nil {
 		first = "(could not read output: " + err.Error() + ")"
 	}
-	msg := fmt.Sprintf("started background job %d (%s backend). Use job_output to read it, job_input to type into it and job_kill to stop it.", j.ID, j.Backend)
+	msg := fmt.Sprintf("started background %s (%s backend). Use job_output to read it, job_input to type into it and job_kill to stop it.", j.label(), j.Backend)
 	if hint := r.jobs.attachHint(j); hint != "" {
 		msg += fmt.Sprintf(" A person can watch it with: %s (as %s)", hint, currentUser())
 	}

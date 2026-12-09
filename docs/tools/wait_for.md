@@ -20,6 +20,7 @@ Wait until a host condition is true, a matching line appears, or a job finishes.
 | `existing` | boolean | No | With `file` or `job` and `pattern`, also consider earlier lines. Defaults to false. |
 | `job` | integer | One of six | Positive job ID. Wait for completion, or for output when `pattern` is supplied. |
 | `timeout` | integer | No | Condition timeout in seconds. Defaults to 60, capped at 7,200 by default. The same foreground deadline controls an eligible handoff. |
+| `title` | string | No | Short purpose to save if this call starts a job. Reuse it in `job_output` calls. Omit commands and secrets. |
 | `background` | boolean | No | Start the tool as a job and return its ID. Defaults to false. Requires `job_output`. |
 | `background_on_timeout` | boolean or null | No | Continue eligible foreground work as a job at the deadline. Omit or pass null for the server default (false unless configured). Requires `job_output`. |
 | `session` | string | Stateful only | An open ID from `session_start`. Omit this field in stateless mode. |

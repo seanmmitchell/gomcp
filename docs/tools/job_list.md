@@ -13,7 +13,8 @@ Find jobs and the IDs needed to read or control them. Available when `bash` and 
 Lists jobs in the shared data directory across clients and sessions. The table includes ID,
 state, age, time limit, working directory and command. A running job shows the time left,
 `due` or `none`. A finished job shows the configured duration or `none` and can show its exit
-code. The table includes a session column when relevant and an attach command for tmux jobs
+code. A title column appears when at least one listed job has a saved launch title.
+The table includes a session column when relevant and an attach command for tmux jobs
 whose pane ownership can be verified. An empty inventory returns `no background jobs` with a launch hint.
 
 The listing checks for overdue jobs before reading their state. An unknown state means gomcp

@@ -13,6 +13,7 @@ import (
 
 type bashIn struct {
 	Command             string `json:"command" jsonschema:"the shell command to run"`
+	Title               string `json:"title,omitempty" jsonschema:"short human-readable purpose of the job, e.g. Build the container image. Omit commands and secrets. Reuse this title in job_output calls"`
 	Timeout             int    `json:"timeout,omitempty" jsonschema:"foreground execution limit in seconds before stopping or handing off. With background: the job's time limit, -1 for none"`
 	Cwd                 string `json:"cwd,omitempty" jsonschema:"working directory (default: the home directory)"`
 	Background          bool   `json:"background,omitempty" jsonschema:"prefer true to start a job immediately, especially for interactive commands or uncertain runtimes; omit or use false for a quick foreground result"`
@@ -87,7 +88,7 @@ func (r *registry) addBash() {
 			}
 		}
 		if limit := extendedJobLimit(timeout, r.cfg.JobMaxTimeout); allow && limit > timeout {
-			handoff := managedCommand{jobs: r.jobs, command: in.Command, limit: limit}
+			handoff := managedCommand{jobs: r.jobs, command: in.Command, title: in.Title, limit: limit}
 			runner = handoff.run
 		}
 		var (
@@ -105,7 +106,7 @@ func (r *registry) addBash() {
 			return "", err
 		}
 		if j := res.job; j != nil {
-			return fmt.Sprintf("%s[foreground timeout %s; continuing as background job %d, expires at %s. Use job_output to read it or job_kill to stop it.]", before, timeout, j.ID, j.Deadline.Format(time.RFC3339)), nil
+			return fmt.Sprintf("%s[foreground timeout %s; continuing as background %s, expires at %s. Use job_output to read it or job_kill to stop it.]", before, timeout, j.label(), j.Deadline.Format(time.RFC3339)), nil
 		}
 		out := before + res.Output
 		if out != "" && !strings.HasSuffix(out, "\n") {

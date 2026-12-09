@@ -9,6 +9,7 @@ List the direct children of a directory. Available in stateless and stateful mod
 | `path` | string | No | Directory to list. Defaults to the session working directory or service user's home. |
 | `all` | boolean | No | Include entries whose names begin with a dot. Defaults to false. |
 | `limit` | integer | No | Maximum entries to show. Defaults to 1,000. |
+| `title` | string | No | Short purpose to save if this call starts a job. Reuse it in `job_output` calls. Omit commands and secrets. |
 | `background` | boolean | No | Start the tool as a job and return its ID. Defaults to false. Requires `job_output`. |
 | `background_on_timeout` | boolean or null | No | Continue eligible foreground work as a job at the deadline. Omit or pass null for the server default (false unless configured). Requires `job_output`. |
 | `timeout` | integer | No | Execution limit in seconds. An inline call without an explicit deadline uses the tool's normal behavior. Handoff uses the server foreground limits. An immediate job uses the job timeout policy. |

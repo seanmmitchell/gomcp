@@ -50,6 +50,7 @@ import (
 // jobMeta is a job's <id>.json.
 type jobMeta struct {
 	ID      int    `json:"id"`
+	Title   string `json:"title,omitempty"`
 	Command string `json:"command"`
 	Cwd     string `json:"cwd"`
 	Backend string `json:"backend"` // tmux or pipe
@@ -83,6 +84,17 @@ type jobMeta struct {
 	// Windows retains the startup process group until the session handoff.
 	finishPipeStartup func(ready string) error
 	done              <-chan struct{} // local pipe process has published its exit status
+}
+
+func cleanJobTitle(title string) string {
+	return clipLine(escape(strings.Join(strings.Fields(title), " "), false), 100)
+}
+
+func (j jobMeta) label() string {
+	if j.Title == "" {
+		return fmt.Sprintf("job %d", j.ID)
+	}
+	return fmt.Sprintf("job %d (%s)", j.ID, j.Title)
 }
 
 // commandLine is what the job runs: the shell with its command, or argv.
@@ -342,15 +354,10 @@ func (m *jobManager) tmuxCmd(ctx context.Context, j jobMeta, args ...string) (st
 	return output(ctx, runOpts{Timeout: 10 * time.Second}, "tmux", append([]string{"-L", m.jobSocket(j)}, args...)...)
 }
 
-// start launches command in the background. A positive limit is the time
-// it may run before expire stops it; 0 is no limit.
-func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.Duration) (jobMeta, error) {
-	return m.startIn(ctx, command, cwd, limit, jobLaunch{})
-}
-
 // jobLaunch supplies session metadata or builds the shell wrapper with a
 // job-owned handoff marker after the job ID has been allocated.
 type jobLaunch struct {
+	title    string
 	session  string
 	vars     []string
 	argv     func(ready string) []string
@@ -383,7 +390,7 @@ func (m *jobManager) launchJob(ctx context.Context, command, cwd string, limit t
 	if err != nil {
 		return jobMeta{}, fmt.Errorf("allocating a job: %w", err)
 	}
-	j := jobMeta{ID: id, Command: command, Cwd: cwd, Started: time.Now().UTC(), AgentSession: launch.session, vars: launch.vars}
+	j := jobMeta{ID: id, Command: command, Title: cleanJobTitle(launch.title), Cwd: cwd, Started: time.Now().UTC(), AgentSession: launch.session, vars: launch.vars}
 	if launch.argv != nil {
 		j.argv = launch.argv(m.path(id, ".ready"))
 	}
@@ -851,7 +858,7 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 			return "", err
 		}
 		st := m.state(ctx, j)
-		return fmt.Sprintf("[job %d: %s; visible screen]\n%s", j.ID, st.Text, strings.TrimRight(scr, "\n")), nil
+		return fmt.Sprintf("[%s: %s; visible screen]\n%s", j.label(), st.Text, strings.TrimRight(scr, "\n")), nil
 	}
 
 	logPath := m.path(j.ID, ".log")
@@ -917,7 +924,7 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	m.advanceMark(j.ID, mark, size)
 
 	text := cleanTerminal(data)
-	header := fmt.Sprintf("[job %d: %s; output bytes %d-%d", j.ID, st.Text, start, size)
+	header := fmt.Sprintf("[%s: %s; output bytes %d-%d", j.label(), st.Text, start, size)
 	if skipped > 0 {
 		header += fmt.Sprintf(", first %d new bytes skipped", skipped)
 	}
