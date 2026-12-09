@@ -47,6 +47,14 @@ func CheckWaitMode(mode WaitMode) error {
 	return err
 }
 
+// CanonicalWaitMode returns mode as parseWaitMode reads it (trimmed, ASCII
+// lower case, empty as local), or mode as it is when it is not a mode. The
+// worker handshake compares configurations, so both sides must spell a mode
+// the same.
+func CanonicalWaitMode(mode WaitMode) (WaitMode, error) {
+	return parseWaitMode(mode)
+}
+
 // CheckWaitTargets returns an error for an entry that is not an IP address,
 // a CIDR, a host name or "*", or is an address with an IPv6 zone, judged as
 // in mode allow. CheckWaitRules also applies what the mode forbids.
@@ -342,17 +350,29 @@ func (p *netPolicy) allowedIP(ip netip.Addr) bool {
 	if p.mode == WaitModeOpen || p.any && p.mode == WaitModeAllow {
 		return true
 	}
+	if p.mode == WaitModeBlock {
+		// Block is the opposite of local: an address nothing refuses is
+		// reachable wherever it is, this host or another machine.
+		return !p.blocked(ip)
+	}
 	// A rule matches an address whatever its zone. local gets the zone: it
 	// names the interface whose address this must be.
-	rule := false
-	if p.mode != WaitModeLocal { // in block the rules refuse, they do not allow
-		plain := plainAddr(ip)
-		rule = slices.ContainsFunc(p.nets, func(n netip.Prefix) bool { return n.Contains(plain) })
+	if p.mode == WaitModeAllow && slices.ContainsFunc(p.nets, func(n netip.Prefix) bool {
+		return n.Contains(plainAddr(ip))
+	}) {
+		return true
 	}
-	if p.mode == WaitModeBlock {
-		return !rule && p.local(ip.Unmap())
+	return p.local(ip.Unmap())
+}
+
+// blocked reports whether a block rule refuses ip. It is separate from
+// allowedIP because a name has several addresses: see dial.
+func (p *netPolicy) blocked(ip netip.Addr) bool {
+	if p.mode != WaitModeBlock {
+		return false
 	}
-	return rule || p.local(ip.Unmap())
+	plain := plainAddr(ip)
+	return slices.ContainsFunc(p.nets, func(n netip.Prefix) bool { return n.Contains(plain) })
 }
 
 // openWorld reports whether the policy allows a destination that is not
@@ -389,6 +409,9 @@ func (p *netPolicy) openWorld() bool {
 // CIDR as written, and a name as it is.
 func (p *netPolicy) rulesOf() []string {
 	var out []string
+	if p.any {
+		out = append(out, "*")
+	}
 	for _, n := range p.nets {
 		if n.IsSingleIP() {
 			out = append(out, n.Addr().String())
@@ -427,6 +450,9 @@ type blockedError struct {
 	ip       netip.Addr // else the address
 	redirect bool       // a redirect's target, which the server chose: not named
 	mode     WaitMode   // the policy's mode, which shapes the advice
+	// byAddr is a name refused because one of its addresses is, not
+	// because the name is (in block, where the address is what is listed).
+	byAddr bool
 }
 
 func (e *blockedError) Error() string {
@@ -439,6 +465,11 @@ func (e *blockedError) Error() string {
 	msg := dest + " is not an allowed destination"
 	if e.redirect {
 		msg = "redirected to a destination that is not allowed"
+	}
+	if e.mode == WaitModeBlock && e.byAddr {
+		// A name, refused for one address: the name itself is not listed.
+		return msg + ": wait_for port and url may connect to any host but the ones --wait-targets " +
+			"lists, and one of the addresses the name has is listed; take that one out to reach it"
 	}
 	switch e.mode {
 	case WaitModeOpen:
@@ -465,9 +496,11 @@ func asBlocked(err error) error {
 
 // dial connects to addr (host:port) within timeout, name lookup included,
 // but only to allowed addresses. A name is resolved here and each of its
-// addresses checked: those not allowed are skipped, and with none left the
-// error is a *blockedError, without a connection attempt. A name allowed
-// by name (or "*") may connect to whatever it resolves to.
+// addresses checked: in allow those not allowed are skipped, and with none
+// left the error is a *blockedError, without a connection attempt. In block
+// a single refused address refuses the whole name (see below). A name
+// allowed by name, and anything under "*", may connect to whatever it
+// resolves to.
 func (p *netPolicy) dial(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -492,14 +525,28 @@ func (p *netPolicy) dial(ctx context.Context, network, addr string, timeout time
 	// letters: the name looked up is the name allowed. With a trailing dot
 	// it is another DNS name (looked up without the search domains), and a
 	// name with other than ASCII characters never matches.
-	// A name rule is a rule of the allow mode only: in block a name is
-	// allowed only if every address it resolves to is (each is checked).
-	trusted := p.any || p.mode == WaitModeAllow && name != "" && slices.Contains(p.names, lowerASCII(name))
+	//
+	// Both a name rule and "*" are rules of the allow mode only. In local
+	// they are parsed but unused, and trusting them would widen the policy
+	// the description promises; in block neither can be one, since only
+	// addresses are compared.
+	trusted := p.mode == WaitModeAllow &&
+		(p.any || name != "" && slices.Contains(p.names, lowerASCII(name)))
 	var allowed []netip.Addr
+	refused := false
 	for _, ip := range ips {
+		// In block every address of a name must pass: one blocked address
+		// can be the one that answers, as a cloud metadata address does.
+		if p.blocked(ip) {
+			refused = true
+			continue
+		}
 		if trusted || p.allowedIP(ip) {
 			allowed = append(allowed, ip.Unmap())
 		}
+	}
+	if refused {
+		return nil, &blockedError{name: name, ip: ips[0], mode: p.mode, byAddr: name != ""}
 	}
 	if len(allowed) == 0 {
 		return nil, &blockedError{name: name, ip: ips[0], mode: p.mode}

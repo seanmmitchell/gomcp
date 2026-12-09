@@ -115,14 +115,90 @@ func TestWaitHostsFlag(t *testing.T) {
 		t.Errorf("no deprecation warning for --wait-hosts: %q", errOut)
 	}
 	// --wait-targets wins over it when both are given.
-	var o options
-	fs := flagSet("tools", &o, &bytes.Buffer{})
-	if err := fs.Parse([]string{"--wait-hosts", "192.0.2.1", "--wait-targets", "198.51.100.7"}); err != nil {
+	if o := parseTools(t, "--wait-hosts", "192.0.2.1", "--wait-targets", "198.51.100.7"); o.waitTargets != "198.51.100.7" {
+		t.Errorf("targets with both flags = %q", o.waitTargets)
+	}
+}
+
+// parseTools runs the tools flags without running the command, so a test can
+// see what the options settled to.
+func parseTools(t *testing.T, args ...string) *options {
+	t.Helper()
+	o := &options{}
+	fs := flagSet("tools", o, &bytes.Buffer{})
+	if err := fs.Parse(args); err != nil {
 		t.Fatal(err)
 	}
-	o.takeWaitTargets()
-	if o.waitTargets != "198.51.100.7" {
-		t.Errorf("targets with both flags = %q", o.waitTargets)
+	o.waitWarns = o.takeWaitTargets(givenFlags(fs))
+	return o
+}
+
+// TestLegacyWaitHostsSelectsAllow: a deployment configured only through the
+// deprecated name keeps reaching its hosts. With the new local default the
+// list would otherwise be parsed and ignored, while the warning claimed it
+// still worked. An explicit mode stays authoritative.
+func TestLegacyWaitHostsSelectsAllow(t *testing.T) {
+	if o := parseTools(t, "--wait-hosts", "192.0.2.7"); o.waitMode != string(tools.WaitModeAllow) || o.waitTargets != "192.0.2.7" {
+		t.Errorf("--wait-hosts alone: mode %q targets %q, want allow and the list", o.waitMode, o.waitTargets)
+	}
+	t.Setenv("GOMCP_WAIT_HOSTS", "192.0.2.7")
+	if o := parseTools(t); o.waitMode != string(tools.WaitModeAllow) || o.waitTargets != "192.0.2.7" {
+		t.Errorf("GOMCP_WAIT_HOSTS alone: mode %q targets %q, want allow and the list", o.waitMode, o.waitTargets)
+	}
+	// An explicit mode is not overridden by the legacy name.
+	if o := parseTools(t, "--wait-hosts", "192.0.2.7", "--wait-mode", "block"); o.waitMode != string(tools.WaitModeBlock) {
+		t.Errorf("explicit mode with --wait-hosts: %q, want block", o.waitMode)
+	}
+	if o := parseTools(t, "--wait-hosts", "192.0.2.7", "--wait-mode", "open"); o.waitMode != string(tools.WaitModeOpen) {
+		t.Errorf("explicit mode with --wait-hosts: %q, want open", o.waitMode)
+	}
+}
+
+// TestWaitTargetsFlagClears: a given flag outranks its variable even when it
+// is empty, so an inherited list can be cleared from the command line.
+func TestWaitTargetsFlagClears(t *testing.T) {
+	t.Setenv("GOMCP_WAIT_TARGETS", "192.0.2.1")
+	if o := parseTools(t); o.waitTargets != "192.0.2.1" {
+		t.Errorf("inherited targets = %q", o.waitTargets)
+	}
+	if o := parseTools(t, "--wait-targets="); o.waitTargets != "" {
+		t.Errorf("cleared targets = %q, want none", o.waitTargets)
+	}
+	// Clearing the alias while the new variable is set leaves its value.
+	t.Setenv("GOMCP_WAIT_HOSTS", "198.51.100.9")
+	if o := parseTools(t, "--wait-hosts="); o.waitTargets != "192.0.2.1" {
+		t.Errorf("cleared --wait-hosts = %q, want the new variable's value", o.waitTargets)
+	}
+	t.Setenv("GOMCP_WAIT_TARGETS", "")
+	if o := parseTools(t, "--wait-hosts="); o.waitTargets != "" {
+		t.Errorf("both cleared = %q, want none", o.waitTargets)
+	}
+	// Clearing the new flag does not resurrect the deprecated one.
+	t.Setenv("GOMCP_WAIT_TARGETS", "")
+	if o := parseTools(t, "--wait-targets=", "--wait-mode", "allow"); o.waitTargets != "" {
+		t.Errorf("cleared flag with the alias set = %q, want none", o.waitTargets)
+	}
+}
+
+// TestWaitModeCanonical: the mode is stored as the policy reads it, because
+// the execution service compares a fingerprint of the configuration and
+// would reject every call from a server that spelled it otherwise.
+func TestWaitModeCanonical(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"LOCAL", "local"}, {" Allow ", "allow"}, {"BLOCK", "block"}, {"", "local"},
+	} {
+		if o := parseTools(t, "--wait-mode", c.in); o.waitMode != c.want {
+			t.Errorf("%q: mode %q, want %q", c.in, o.waitMode, c.want)
+		}
+	}
+	t.Setenv("GOMCP_WAIT_MODE", "OPEN")
+	if o := parseTools(t); o.waitMode != "open" {
+		t.Errorf("GOMCP_WAIT_MODE=OPEN: mode %q, want open", o.waitMode)
+	}
+	// The unused-targets warning sees the canonical mode, so LOCAL does warn.
+	t.Setenv("GOMCP_WAIT_MODE", "LOCAL")
+	if w := waitTargetsUnused(tools.Config{WaitMode: tools.WaitMode(parseTools(t, "--wait-targets", "192.0.2.1").waitMode), WaitTargets: []string{"192.0.2.1"}}); w == "" {
+		t.Error("no unused-targets warning for mode LOCAL")
 	}
 }
 

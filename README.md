@@ -272,11 +272,14 @@ a Kubernetes Service's under a proxy that brings its interface up) counts as thi
 when the kernel forwards it elsewhere. kube-proxy's IPVS mode keeps its Service addresses on
 `kube-ipvs0`, which is down, so those do not count.
 
-The field's former name, `--wait-hosts` (`GOMCP_WAIT_HOSTS`), still works when `--wait-targets`
-is unset, with a warning that it is deprecated.
+The field's former name, `--wait-hosts` (`GOMCP_WAIT_HOSTS`), still works, with a warning that it
+deprecated. On its own it also selects `allow`, since under the new default it would otherwise be
+read and ignored: a server configured only through the old name keeps reaching its hosts. A mode
+given on the command line stays authoritative.
 
 `--wait-targets` is where those destinations are listed: IP addresses, CIDRs, host names or `*`
-(what each mode makes of them is below). A server that watches a few known hosts, or one that
+(what each mode makes of them is below). A flag given on the command line outranks its variable
+even when it is empty, so `--wait-targets=` clears an inherited list. A server that watches a few known hosts, or one that
 must not reach a few, then says so once instead of on every call. For example:
 
 ```sh
@@ -292,7 +295,15 @@ silently leave waits failing. In `open` the targets are unused too and are not c
 In `block`, an entry must be an address or a CIDR: a host name cannot be a rule, because it
 resolves to addresses and only those are compared, so the name would refuse nothing. `*` is
 refused in `block` too, since it would leave not even this host reachable; use `local`. A
-destination that is a name is allowed in `block` only if every address it resolves to is.
+destination that is a name is allowed in `block` only if *every* address it resolves to is, so a
+name that resolves to the cloud metadata address and to an ordinary one is refused: the metadata
+address would otherwise answer. For the same reason the refusal does not name which address was
+refused.
+
+In `local`, the rules are parsed but do not apply, `*` included: the reach stays this host only.
+A mode is stored in its lower-case form wherever it is read, so `LOCAL` and `local` are the same
+policy to the network check, to the open-world hint and to the execution service, which compares
+a fingerprint of the configuration.
 
 In `allow`, a host name allows only a name written the same, apart from the case of ASCII letters:
 `db.example.com` does not allow `db.example.com.`, which DNS looks up as another name (without
@@ -641,7 +652,7 @@ as that file (keep it 0600 root:root).
 | `--read-only` | `GOMCP_READ_ONLY` | false | turn off `bash` (and the job tools), `write_file`, `edit_file` |
 | `--disable` | `GOMCP_DISABLE` | | comma-separated tools to turn off |
 | `--wait-mode` | `GOMCP_WAIT_MODE` | `local` | what [`wait_for`](#wait_for) `port` and `url` may reach: `local`, `allow`, `block` or `open` |
-| `--wait-targets` | `GOMCP_WAIT_TARGETS` | none | comma-separated destinations `wait_for` `port` and `url` reach (`allow`) or do not (`block`): IPs, CIDRs, host names or `*` |
+| `--wait-targets` | `GOMCP_WAIT_TARGETS` | none | comma-separated destinations `wait_for` `port` and `url` reach (`allow`) or do not (`block`): IPs, CIDRs, host names, or `*` in `allow` only |
 | `--sudo` | `GOMCP_SUDO` | false | run `journalctl`, `systemctl` and `ss` through `sudo -n` for a full view (under `timeout` when sudo also runs that without a password, so a stopped helper ends with what it started; with a NOPASSWD rule for just the helpers, add `/usr/bin/timeout` to it. Before sudo 1.9.15 gomcp finds out by trying it once per process, and sudo logs a try that needs a password as a failed sudo) |
 | `--shell` | `GOMCP_SHELL` | `bash -lc` | the command `bash` runs commands with |
 | `--timeout`, `--max-timeout` | `GOMCP_TIMEOUT`, `GOMCP_MAX_TIMEOUT` | 15m, 24h | default and longest timeout of a `bash` call |

@@ -75,6 +75,9 @@ func testPolicyMode(t *testing.T, mode WaitMode, hosts []string, remote bool) *n
 		}
 		return out, nil
 	}
+	// A remote destination the policy let through is only proved reachable,
+	// not really connected, which the policy tests want. Tests of the dial
+	// itself use testDial, which fails on an address the policy skipped.
 	p.connect = func(ctx context.Context, d *net.Dialer, network, addr string) (net.Conn, error) {
 		ap, err := netip.ParseAddrPort(addr)
 		switch {
@@ -85,13 +88,16 @@ func testPolicyMode(t *testing.T, mode WaitMode, hosts []string, remote bool) *n
 		case blackhole.Contains(ap.Addr().Unmap()):
 			<-ctx.Done()
 			return nil, &net.OpError{Op: "dial", Net: network, Err: ctx.Err()}
-		default:
-			t.Errorf("dialed %s, which is not allowed", addr)
 		}
-		return nil, errors.New("not dialed in tests")
+		// Another address: report it as reached.
+		return nil, errReached
 	}
 	return p
 }
+
+// errReached marks a remote address the stub dial reached: not a blocked
+// destination, so the policy let it through.
+var errReached = errors.New("reached in test")
 
 // ownAddr returns a non-loopback IPv4 address of an interface of this host
 // that is up, if it has one.
@@ -872,6 +878,120 @@ func TestNetPolicyBlock(t *testing.T) {
 			case !c.ok && !strings.Contains(err.Error(), "--wait-targets"):
 				t.Errorf("%v %s: %v does not say what to change", c.hosts, c.host, err)
 			}
+		}
+	}
+}
+
+// TestNetPolicyBlockOffHost: block is the opposite of local, so an address
+// no rule refuses is reachable wherever it is. Every other block test here
+// runs with this host's own addresses, where reaching them is expected in
+// every mode, so this one turns local off and would pass on a policy that
+// only ever allowed this host.
+func TestNetPolicyBlockOffHost(t *testing.T) {
+	for _, c := range []struct {
+		hosts []string
+		ip    string
+		ok    bool
+	}{
+		{nil, "198.51.100.7", true}, // nothing ruled out
+		{nil, "203.0.113.9", true},
+		{[]string{"192.0.2.0/24"}, "198.51.100.7", true},
+		{[]string{"192.0.2.0/24"}, "192.0.2.10", false},
+		{[]string{"198.51.100.7"}, "198.51.100.7", false},
+		{[]string{"198.51.100.0/24"}, "198.51.100.7", false}, // a CIDR refuses its range
+		{[]string{"169.254.169.254", "fd00:ec2::254/128"}, "169.254.169.254", false},
+		{[]string{"169.254.169.254"}, "198.51.100.7", true},
+		{[]string{"169.254.169.254"}, "fd00:ec2::1", true},
+		{[]string{"2001:db8::/32"}, "2001:db8::5", false},
+		{[]string{"2001:db8::/32"}, "2001:db9::5", true},
+		// A rule for a mapped address refuses the plain one it reaches.
+		{[]string{"::ffff:192.0.2.10"}, "192.0.2.10", false},
+	} {
+		p := testPolicyMode(t, WaitModeBlock, c.hosts, true) // nothing is this host
+		if got := p.allowedIP(netip.MustParseAddr(c.ip)); got != c.ok {
+			t.Errorf("%v: allowedIP(%s) = %v, want %v", c.hosts, c.ip, got, c.ok)
+		}
+		addr := net.JoinHostPort(c.ip, "80") // brackets an IPv6 address
+		if err := p.control("tcp", addr, nil); c.ok && err != nil || !c.ok && asBlocked(err) == nil {
+			t.Errorf("%v: control(%s) = %v, want allowed %v", c.hosts, c.ip, err, c.ok)
+		}
+	}
+}
+
+// TestNetPolicyBlockMixedName: in block a name is allowed only if every
+// address it resolves to is. One refused address is enough, since it can be
+// the one that answers: a name with the cloud metadata address and an
+// ordinary one must not slip past a rule for the metadata address.
+func TestNetPolicyBlockMixedName(t *testing.T) {
+	for _, c := range []struct {
+		hosts  []string
+		addrs  []string
+		ok     bool
+		reason string
+	}{
+		{[]string{"169.254.169.254"}, []string{"169.254.169.254", "198.51.100.7"}, false, "one address refused"},
+		{[]string{"169.254.169.254"}, []string{"198.51.100.7", "169.254.169.254"}, false, "refused whichever order"},
+		{[]string{"169.254.169.254"}, []string{"198.51.100.7", "203.0.113.9"}, true, "none refused"},
+		{[]string{"169.254.169.254"}, []string{"169.254.169.254"}, false, "the only address"},
+		{nil, []string{"169.254.169.254", "198.51.100.7"}, true, "nothing ruled out"},
+	} {
+		p := testPolicyMode(t, WaitModeBlock, c.hosts, true)
+		p.lookup = func(context.Context, string) ([]netip.Addr, error) {
+			var out []netip.Addr
+			for _, a := range c.addrs {
+				out = append(out, netip.MustParseAddr(a))
+			}
+			return out, nil
+		}
+		_, err := p.dial(context.Background(), "tcp", "mixed.example.com:80", time.Second)
+		switch {
+		case c.ok && asBlocked(err) != nil:
+			t.Errorf("%v (%v): %v, want allowed (%s)", c.hosts, c.addrs, err, c.reason)
+		case !c.ok && asBlocked(err) == nil:
+			t.Errorf("%v (%v): %v, want refused (%s)", c.hosts, c.addrs, err, c.reason)
+		case !c.ok && !strings.Contains(err.Error(), "--wait-targets"):
+			t.Errorf("%v (%v): %v does not say what to change", c.hosts, c.addrs, err)
+		case !c.ok && strings.Contains(err.Error(), "so this one is listed there") &&
+			len(c.addrs) > 1 && !strings.Contains(err.Error(), "one of the addresses"):
+			// The name is not listed; one of its addresses is.
+			t.Errorf("%v (%v): %v blames the name, want the address", c.hosts, c.addrs, err)
+		}
+	}
+}
+
+// TestNetPolicyWildcardMode: "*" is a rule of the allow mode only. In local
+// the rules are parsed but unused, so a wildcard must not widen the policy
+// that the tool description promises.
+func TestNetPolicyWildcardMode(t *testing.T) {
+	remote := netip.MustParseAddr("198.51.100.7")
+	local := testPolicyMode(t, WaitModeLocal, []string{"*"}, true)
+	if local.allowedIP(remote) {
+		t.Error("local with *: remote address allowed, want refused")
+	}
+	if local.openWorld() {
+		t.Error("local with *: openWorld true, want false")
+	}
+	if !strings.Contains(local.reach(), "connect only to this host") {
+		t.Errorf("local with *: reach %q", local.reach())
+	}
+	allow := testPolicyMode(t, WaitModeAllow, []string{"*"}, true)
+	if !allow.allowedIP(remote) || !allow.openWorld() {
+		t.Error("allow with *: remote address refused or not open world")
+	}
+	// Through the dial, where trusting "*" also skips the check on the
+	// connecting socket: the stub fails the test on an address it is not
+	// meant to reach, so this passes only if the wildcard is not trusted.
+	for _, c := range []struct {
+		mode WaitMode
+		ok   bool
+	}{{WaitModeLocal, false}, {WaitModeAllow, true}, {WaitModeOpen, true}} {
+		p := testPolicyMode(t, c.mode, []string{"*"}, true)
+		_, err := p.dial(context.Background(), "tcp", "198.51.100.7:80", time.Second)
+		switch {
+		case c.ok && asBlocked(err) != nil:
+			t.Errorf("%s with *: %v, want the dial to happen", c.mode, err)
+		case !c.ok && asBlocked(err) == nil:
+			t.Errorf("%s with *: %v, want refused", c.mode, err)
 		}
 	}
 }
