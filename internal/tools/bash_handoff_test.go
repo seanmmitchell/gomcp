@@ -45,8 +45,8 @@ func TestBashTimeoutHandoff(t *testing.T) {
 		t.Fatalf("inline result left jobs: %+v", entries)
 	}
 	out := bash(`echo "$$:$HANDOFF_TEST" >> launches; echo before; while [ ! -f release ]; do sleep 0.1; done; cd ..; export HANDOFF_TEST=changed; echo "after $$"; exit 7`,
-		"timeout", 1, "background_on_timeout", true)
-	contains(t, out, "foreground timeout 1s", "continuing as background job", "expires at")
+		"timeout", 1, "background_on_timeout", true, "title", "Wait for release")
+	contains(t, out, "foreground timeout 1s", "continuing as background job", "(Wait for release)", "expires at")
 	id := jobID(t, out)
 	t.Cleanup(func() { _, _ = call(t, cs, "job_kill", map[string]any{"session": session, "id": id, "signal": "KILL"}) })
 	j, err := jobs.load(id)
@@ -59,7 +59,7 @@ func TestBashTimeoutHandoff(t *testing.T) {
 	// Follow the job through another registry using only its saved record.
 	other := connect(t, cfg)
 	args := map[string]any{"session": session, "id": id}
-	contains(t, ok(t, other, "job_output", args), "before", "running")
+	contains(t, ok(t, other, "job_output", args), "before", "(Wait for release): running")
 	fails(t, cs, "job_input", map[string]any{"session": session, "id": id, "input": "x"}, "closed stdin")
 	contains(t, bash("touch release"), "[exit code 0]")
 	contains(t, ok(t, other, "wait_for", map[string]any{"session": session, "job": id, "timeout": 15}), "exited 7")

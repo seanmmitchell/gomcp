@@ -128,6 +128,20 @@ Omit `background` or set it to `false` for quick foreground results and for comm
 The model then follows it with `job_output`, answers prompts with `job_input`, and stops it with
 `job_kill`. `job_output` with `wait_for` blocks until a regex appears, which saves polling.
 
+Give a shell or native tool job a short `title` describing its purpose, such as
+`Build the container image`. Include the same title when fetching output so clients can show
+it in the call's input while they wait.
+
+```json
+{"id":79,"title":"Build the container image","wait":30}
+```
+
+`job_list` and `job_output` show the saved title even after reconnecting. For a job started
+without a title, a title supplied on a read applies only to that read. Keep commands and
+credentials out of titles. In Open WebUI's Native mode, admins can also enable **Settings →
+Features → Tool Call Labels** for model-generated captions on collapsed calls.
+[Open WebUI configuration](https://docs.openwebui.com/reference/env-configuration/#enable_tool_call_labels)
+
 When tmux is installed, each job runs in its own tmux session on a private tmux server
 (`tmux -L gomcp`), so a person can watch or take over:
 

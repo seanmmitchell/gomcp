@@ -29,6 +29,7 @@ func Instructions(h Host, cfg Config, extra string) string {
 	}
 	jobs := "Prefer bash background: true when running commands, especially if the runtime is uncertain or the command is interactive. " +
 		"Use foreground for quick results. Follow jobs with job_output, job_input and job_kill. " +
+		"Give background jobs a short title describing their purpose and include it with the id on every job_output call. " +
 		"The foreground timeout defaults to " + FormatDuration(cfg.DefaultTimeout) + " (at most " +
 		FormatDuration(cfg.MaxTimeout) + "). " + handoffHelp(cfg) + " " + jobLimitText(cfg) + " "
 	if slices.Contains(cfg.Disabled, "job_output") {

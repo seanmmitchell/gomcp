@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -70,6 +71,17 @@ func TestCleanTerminal(t *testing.T) {
 	}
 }
 
+func TestCleanJobTitle(t *testing.T) {
+	title := cleanJobTitle("  Build\timage\n\x1b" + strings.Repeat("界", 100))
+	if !strings.HasPrefix(title, `Build image \x1b`) || !utf8.ValidString(title) || len(title) >= 150 {
+		t.Fatalf("unexpected display title %q", title)
+	}
+}
+
+func (m *jobManager) start(ctx context.Context, command, cwd string, limit time.Duration) (jobMeta, error) {
+	return m.startIn(ctx, command, cwd, limit, jobLaunch{})
+}
+
 func TestJobsPipe(t *testing.T) {
 	if !have("bash") {
 		t.Skip("bash not installed")
@@ -86,12 +98,12 @@ func TestJobsTmux(t *testing.T) {
 	cs := testJobs(t, Config{JobBackend: "tmux", TmuxSocket: socket}, "tmux")
 
 	// An interactive prompt: wait for it, answer it, read the screen.
-	got := ok(t, cs, "bash", map[string]any{"command": "read -p 'name? ' n; echo hi $n; sleep 60", "background": true})
+	got := ok(t, cs, "bash", map[string]any{"command": "read -p 'name? ' n; echo hi $n; sleep 60", "background": true, "title": "Read a name"})
 	contains(t, got, "tmux -L "+shellQuote(socket)+" attach -t '=gomcp-")
 	id := jobID(t, got)
 	contains(t, ok(t, cs, "job_output", map[string]any{"id": id, "offset": 0, "wait_for": `name\? $`, "wait": 10}), "name? ", "wait_for matched")
 	contains(t, ok(t, cs, "job_input", map[string]any{"id": id, "input": "bob", "wait_for": "hi bob"}), "hi bob")
-	contains(t, ok(t, cs, "job_output", map[string]any{"id": id, "screen": true}), "visible screen", "name? bob", "hi bob")
+	contains(t, ok(t, cs, "job_output", map[string]any{"id": id, "screen": true}), "(Read a name)", "visible screen", "name? bob", "hi bob")
 	// Ctrl-C ends the sleep.
 	ok(t, cs, "job_input", map[string]any{"id": id, "keys": []string{"C-c"}, "no_enter": true})
 	contains(t, ok(t, cs, "wait_for", map[string]any{"job": id, "timeout": 10}), "yes")
@@ -121,13 +133,13 @@ func TestTmuxArg(t *testing.T) {
 func testJobs(t *testing.T, cfg Config, backend string) *mcp.ClientSession {
 	cs := connect(t, cfg)
 
-	got := ok(t, cs, "bash", map[string]any{"command": "echo start; read line; echo got:$line; exit 4", "background": true})
-	contains(t, got, "started background job 1 ("+backend+" backend)", "start")
+	got := ok(t, cs, "bash", map[string]any{"command": "echo start; read line; echo got:$line; exit 4", "background": true, "title": "Read\n a line"})
+	contains(t, got, "started background job 1 (Read a line) ("+backend+" backend)", "start")
 	contains(t, ok(t, cs, "wait_for", map[string]any{"job": 1, "pattern": "^start$", "existing": true, "timeout": 5}), "matched: start")
 	contains(t, ok(t, cs, "job_input", map[string]any{"id": 1, "input": "hello", "wait_for": "got:hello", "wait": 10}), "got:hello")
 	contains(t, ok(t, cs, "wait_for", map[string]any{"job": 1, "timeout": 10}), "job 1 to end: yes", "exited 4")
 	all := ok(t, cs, "job_output", map[string]any{"id": 1, "offset": 0})
-	contains(t, all, "exited 4", "start", "got:hello")
+	contains(t, all, "[job 1 (Read a line): exited 4", "start", "got:hello")
 	contains(t, ok(t, cs, "job_list", nil), "exited 4", "echo start")
 	fails(t, cs, "job_input", map[string]any{"id": 1, "input": "more"}, "not running")
 	contains(t, ok(t, cs, "job_kill", map[string]any{"id": 1, "remove": true}), "removed")
