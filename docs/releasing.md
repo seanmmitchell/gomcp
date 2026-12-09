@@ -20,7 +20,7 @@ never takes changes that `dev` does not have.
 
 ## Branch rules
 
-The rulesets in [`.github/rulesets/`](../.github/rulesets) enforce this model:
+The rulesets in [`.github/rulesets/`](https://github.com/seanmmitchell/gomcp/tree/dev/.github/rulesets) enforce this model:
 
 | Ruleset | Applies to | Enforces |
 |---|---|---|
@@ -32,8 +32,8 @@ The rulesets in [`.github/rulesets/`](../.github/rulesets) enforce this model:
 
 Required checks on both branches: `Lint, vulnerabilities, release build`,
 `Test (ubuntu-latest)`, `Test (macos-latest)`, `Test (windows-latest)` (all
-from [`ci.yml`](../.github/workflows/ci.yml)), `No DO NOT MERGE label` (from
-[`do-not-merge.yml`](../.github/workflows/do-not-merge.yml)),
+from [`ci.yml`](https://github.com/seanmmitchell/gomcp/blob/dev/.github/workflows/ci.yml)), `No DO NOT MERGE label` (from
+[`do-not-merge.yml`](https://github.com/seanmmitchell/gomcp/blob/dev/.github/workflows/do-not-merge.yml)),
 `Socket Security: Pull Request Alerts` and `GitGuardian Security Checks`.
 `No DO NOT MERGE label` fails while the pull request has the `DO NOT MERGE`
 label and passes again when the label is removed, so the label blocks a
@@ -107,8 +107,8 @@ one).
    git tag -a vX.Y.Z -m "gomcp vX.Y.Z" && git push origin vX.Y.Z
    ```
 
-3. The [Release workflow](../.github/workflows/release.yml) checks that the
+3. The [Release workflow](https://github.com/seanmmitchell/gomcp/blob/dev/.github/workflows/release.yml) checks that the
    tagged commit is on `main`, runs the tests, cross-builds the archives for
    every platform in the Makefile without any cache, and publishes them with
    `SHA256SUMS` and notes generated from the merged pull requests, grouped
-   by label ([`.github/release.yml`](../.github/release.yml)).
+   by label ([`.github/release.yml`](https://github.com/seanmmitchell/gomcp/blob/dev/.github/release.yml)).

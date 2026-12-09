@@ -1,0 +1,37 @@
+# `job_input`
+
+Send text or terminal keys to a running job and read its reply. Available when `bash` and this job tool are enabled.
+
+## Arguments
+
+| Name | JSON type | Required | Meaning |
+| --- | --- | --- | --- |
+| `id` | integer | Yes | Positive ID of a running job. |
+| `input` | string | No | Literal text to type. Enter follows it by default. |
+| `no_enter` | boolean | No | Suppress Enter after text. Defaults to false. |
+| `keys` | array of strings or null | No | Ordered list of key names to send after text, such as `Enter`, `Tab`, `Up` or `C-c`. |
+| `wait` | integer | No | Seconds to wait for the reply. Defaults to 2, capped at 300. |
+| `wait_for` | string | No | Regular expression that ends the reply wait when it matches. |
+| `session` | string | Stateful only | An open ID from `session_start`. Omit this field in stateless mode. |
+
+## Result and behavior
+
+Text is sent first, followed by Enter unless suppressed, then any named keys. With keys alone
+there is no automatic Enter. With only an ID, the tool sends Enter. The reply starts at the
+previous end of the log and advances the job's output cursor.
+
+The pipe backend needs its owning execution process and open stdin. It supports text, Enter,
+`C-c` and `C-d`. Other special keys require tmux. Finished jobs, invalid keys, closed stdin or
+an unverifiable job state can produce errors. Input may already have reached the program if a
+later key fails. If a pipe write times out while stdin is full, the pending write can still
+finish when the program reads. Check the job's output before resending the same input.
+
+## Example arguments
+
+Use the ID of your own job in place of the sample ID.
+
+```json
+{"id":3,"input":"status","wait":2}
+```
+
+[Application specification](../application.md) · [Tool index](../../README.md#tools)
