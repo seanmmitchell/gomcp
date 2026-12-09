@@ -22,15 +22,23 @@ Query recorded calls and retrieve the retained result of a particular call. Avai
 List results are ordered by descending record ID. Repeat the same filters with the footer's
 `before_id` to continue. Each page evaluates `since` relative to its request time. A record can
 age out or finish between pages. If a row exceeds the output budget, the tool can return just
-its ID and the next cursor.
+its ID and, if more matches remain, the next cursor. If even that reply exceeds
+`--max-output`, the tool returns an error.
 
 An `id` lookup ignores `since` and `limit`. The host, tool, session, failure and text filters
 still apply. A filtered-out record produces the same error as a missing one. Failed-call
-searches include unfinished receipts.
+searches include unfinished receipts and calls rejected before dispatch. A rejected call
+records the requested tool name and a reason (`unknown tool` or `invalid tool arguments`).
+Its arguments and the SDK validation message are omitted. In stateful mode, the record
+includes the session ID only if the arguments contain one unambiguous, well-formed
+top-level `session` field.
 
 An unknown record ID, disallowed host, invalid cursor or unavailable text search produces an
 error. Servers without `bash` redact sensitive arguments, output and errors unless
-`--audit-log-details` is enabled. Shared PostgreSQL stores default to the current host.
+`--audit-log-details` is enabled. On a shared PostgreSQL store, queries (including ID
+lookups) are restricted to the current hostname by default. With `--audit-log-all-hosts`,
+omitting `host` searches every host visible to the database role. A local SQLite store
+also includes calls made under the machine's previous hostnames.
 
 ## Example arguments
 

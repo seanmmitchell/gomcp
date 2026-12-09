@@ -29,7 +29,9 @@ output through MCP requires that tool.
 In stateful mode, a completed foreground call can save its directory and exported variables
 when `bash`, `sh`, `dash` or `ash` takes the command through `-c` (for example, `bash -lc`).
 With other shells, including `ksh`, directory and environment changes last for one call.
-Background jobs inherit the session's shell state and keep later changes to themselves.
+For a supported shell, `cwd` overrides the directory for one foreground call while its
+exported variable changes can still carry over. Jobs started immediately or handed off
+at a timeout inherit the session's shell state and keep later changes to themselves.
 See [background jobs](../../README.md#background-jobs) for handoff tiers, process-group handling
 and job limits.
 

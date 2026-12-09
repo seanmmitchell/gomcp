@@ -23,7 +23,9 @@ Read recent system logs under the service account's access policy. Available in 
 
 ## Result and behavior
 
-With `journalctl`, the result contains the most recent matching entries in short ISO format.
+The server applies the whitespace setting to `grep` and validates the resulting expression
+with Go's regular expression engine. With `journalctl`, it passes that expression to
+`--grep` and returns the most recent matching entries in short ISO format.
 An empty match is a successful result. An invalid unit, priority or regular expression is an
 error. A helper timeout asks the caller to narrow the query.
 

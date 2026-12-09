@@ -23,9 +23,14 @@ Find matching lines in a file or across a directory tree. Available in stateless
 
 Returns `path:line: text` matches with 1-based line numbers and a summary. By default the
 search is case-sensitive. Recursive searches skip binary files, files over 32 MiB, special
-files and protected paths. A single explicitly requested file over 32 MiB produces an error.
+files and protected paths. An explicitly requested file over 32 MiB produces an error.
+If the service account lacks permission to open a named file, the call returns the permission
+error. A recursive search counts unreadable entries in its summary and continues.
 
-Matching uses the whole scanned line. The display keeps its first 300 bytes on a UTF-8 boundary
+Matching checks each scanned line both with and without its line ending. For example,
+`ready$` and `ready\r\n` can match the same CRLF-terminated line. Interior spaces,
+escaped whitespace and whitespace-only queries retain their meaning in every whitespace mode.
+The display keeps the first 300 bytes of the line on a UTF-8 boundary
 and adds a marker when clipped, so the matching text can fall outside the displayed excerpt.
 If a line exceeds the 1 MiB scanner limit, the rest of that file goes unsearched and the file
 counts as skipped. An empty pattern, invalid regular expression or malformed glob fails the call.

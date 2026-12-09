@@ -17,7 +17,9 @@ Inspect metadata for a single filesystem path. Available in stateless and statef
 
 Reports type, size, mode, modification time and owner when available. For a link it reports the
 target and resolution status. For a readable regular file it classifies empty, binary or text
-content and counts lines for text files up to 256 MiB. A directory can include an entry count.
+content and counts lines for text files up to 256 MiB. For a directory, `entries` gives
+the count. If the service account can inspect the directory's metadata but cannot list
+its contents, `entries` reports `unreadable` and the underlying error.
 
 A broken symlink can still return link metadata. A file whose metadata is visible but whose
 contents cannot be opened may report `unreadable`. Missing or protected paths produce errors.
