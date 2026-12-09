@@ -1,132 +1,244 @@
 # gomcp
 
-**gomcp** is a small [Model Context Protocol](https://modelcontextprotocol.io)
-server in a single static Go binary. It gives a model a shell, file tools and
-read-only views of the machine it runs on: health, processes, services, the
-journal, the network and installed packages.
+gomcp gives a [Model Context Protocol](https://modelcontextprotocol.io) client a shell, file access
+and a view of the host's health, processes, services and logs. It runs on the host as a single
+Go binary. Connect over SSH from Claude Code or over streamable HTTP from Open WebUI and other clients.
 
-Copy one file to a VM, run it, and Claude Code (over SSH), Open WebUI or
-any other MCP client can work on that machine. There is no Python, no virtualenv
-and no runtime to install. It is built on the official
-[MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk).
+> **Shell access.** A client can run commands with the service account's permissions, including
+> any passwordless sudo access. Use a host and network you control. Restrict HTTP access with a
+> firewall and protect the bearer token like an SSH key. Use `--read-only` for inspection.
 
-gomcp is MIT-licensed and public on [GitHub](https://github.com/seanmmitchell/gomcp).
-Issues and pull requests are welcome; see [Development](#development).
+[Install](#install) · [Connect a client](#connect-a-client) · [Tools](#tools) ·
+[Sessions](#stateful-mode-sessions) · [Background jobs](#background-jobs) ·
+[Audit log](#audit-log) · [Configuration](#configuration) · [Application specification](docs/application.md)
 
-> **Warning.** gomcp hands whoever can reach it a shell running as the service
-> user. Usually that user has sudo, so it amounts to root on the machine. Use it on machines and
-> networks you control. Keep the HTTP port behind a firewall, guard the token like an SSH
-> key, or run it with `--read-only`.
+## Install
+
+Download and extract the [release archive](https://github.com/seanmmitchell/gomcp/releases)
+for the **host running gomcp**. Releases cover Linux (amd64, arm64, armv7, 386), macOS and
+Windows (amd64, arm64), and FreeBSD (amd64). Linux supports the full tool set. On other systems
+the shell and file tools work, while host inspection depends on the utilities available.
+
+To install with Go, run `go install github.com/seanmmitchell/gomcp/cmd/gomcp@latest`.
+To build this checkout, use Go 1.26 or later and run `make build`. The binary is `bin/gomcp`.
+
+## Connect a client
+
+### Claude Code over SSH
+
+Copy the extracted binary to the remote user's home directory and register the SSH command on
+your client machine. SSH authenticates the client and carries MCP over standard input and output.
+
+```sh
+scp ./gomcp my-vm:gomcp
+claude mcp add my-vm -- ssh -T -o BatchMode=yes my-vm ./gomcp
+```
+
+### Open WebUI or another HTTP client
+
+On a Linux host with systemd, run the installer from the extracted release directory. Replace
+`localadmin` with the service account, `192.0.2.10` with the server's address and `192.0.2.20`
+with the client's address. The installer generates a token. Its `--allow` rule permits loopback
+and the specified client addresses on that port.
+
+```sh
+sudo ./deploy/install.sh --user localadmin --listen 192.0.2.10:8765 --allow 192.0.2.20
+sudo cat /etc/gomcp/token
+```
+
+In Open WebUI, add an MCP server using **streamable HTTP**, enter `http://192.0.2.10:8765/mcp`,
+and select **bearer** authentication with the generated token. Other clients send
+`Authorization: Bearer <token>` with every request to `/mcp`. Use HTTPS when the token would
+cross an untrusted network. The `/healthz` endpoint returns `ok` without authentication.
+
+<details>
+<summary>Run HTTP locally without systemd</summary>
+
+From a shell on the host, create a private token file and start the server on loopback.
+
+```sh
+(umask 077 && gomcp token > ~/.gomcp-token)
+gomcp serve --http 127.0.0.1:8765 --token-file ~/.gomcp-token --allowed-hosts 127.0.0.1
+```
+
+Connect the client to `http://127.0.0.1:8765/mcp`. To serve HTTPS directly, set both
+`--tls-cert` and `--tls-key`.
+
+</details>
 
 ## Tools
 
-| Tool | What it does | Changes the host |
+When a client connects, gomcp reports the host OS, CPU count, RAM, disk space, user and sudo access.
+Each tool returns plain text with a default content budget of 100,000 bytes. Clipped results
+can include an omission marker. Run `gomcp tools` to see which tools your configuration enables.
+
+The linked tool names open their specifications. The descriptions below reproduce the MCP
+`tools/list` text for a stateful server with `bash -lc`, SQLite auditing, all tools enabled
+and default limits. The main shell entry describes a non-root Unix host with `timeout` installed.
+The Windows shell description follows in an expandable section. Other configurations can
+advertise different descriptions.
+
+In **stateful mode**, every tool also accepts `session`, the ID returned by `session_start`.
+It is required except on `guest_health`, `session_start` and `session_list`, where it is optional.
+Stateless mode has no `session` parameter.
+
+### Host inspection
+
+| Tool | Description | Optional parameters |
 | --- | --- | --- |
-| `guest_health` | One-call health check: OS, kernel, uptime, load, memory, swap, disk, failed units, NTP sync, sudo access, open sessions, running background jobs, active calls and their execution processes. Includes warnings | no |
-| `bash` | Prefer `background: true` to start a [background job](#background-jobs). A foreground call returns combined output and the exit code. On a hard timeout (default 15 min, max 24 h) its process group gets SIGTERM, then SIGKILL 2 s later. When gomcp does not itself run as root, root processes get neither, except that `sudo` passes the SIGTERM on to its command, so wrap long root commands as `sudo timeout -k 5 <secs> cmd`. Set `background_on_timeout: true` to [continue an eligible foreground call as a job](#continue-a-foreground-command-at-its-timeout). | **yes** |
-| `job_output` | New output of a background job since the last read, or from an offset. Can wait for a regex, or show the visible screen | no |
-| `job_input` | Type a line, or send keys such as `C-c`, `Up` or `Enter`, to a running job, then return what it printed | **yes** |
-| `job_kill` | Signal a job's process group (TERM by default) and optionally remove the job | **yes** |
-| `job_list` | Background jobs with state, exit code, age, time limit, command and (stateful mode) session | no |
-| `wait_for` | Wait, with a timeout, until a service is active, a port opens or closes, a URL returns 200 (or a given status or text), a line appears in a file, the journal or job output, or a job ends | no |
-| `read_file` | Read a text file by line range. Refuses binary files | no |
-| `write_file` | Write or append to a file and create parent directories. Writes in place: the file keeps its owner, mode, ACLs and links, and programs that have it open see the new content (a narrower `mode` does not shut them out). A failed write (disk full, quota, size limit) leaves the old content, or says if it could not put it back; a failed append says how much of the text it added, which stays. A crash or kill during the write can leave a mix of old and new, and readers can see a partly written file. Files in `/proc`, `/sys` and similar kernel file systems are opened with `O_TRUNC` and written at once. So is a file on a FUSE mount that refuses in-place writes (mountpoint-s3, rclone mount without a VFS cache), so a failed write there can leave it short; on macOS and FreeBSD only while bash is enabled (without it such a write fails). A file that a lease holder (an NFS or SMB client) has open is written once it lets go, waited for up to 15 seconds past `fs.lease-break-time` in all, per call | **yes** |
-| `edit_file` | Replace exact text, unique unless `replace_all`. Handles CRLF files. Returns a unified diff of the change; `dry_run` shows the diff without writing. Writes in place like `write_file`, and fails instead of overwriting a change made since the read | **yes** |
-| `list_directory` | Entries with mode, size, mtime and symlink targets | no |
-| `file_info` | Type, size, mode, owner, mtime, link target, text/binary, line count | no |
-| `find_files` | Find by name glob, type and depth, like `find`. Stops at `limit` or when the output is full | no |
-| `search_text` | Regex search through files, like `grep -rn`. Skips binary and large files; stops at `max_results` or when the output is full | no |
-| `list_processes` | `ps`, sorted by CPU, memory, PID or age, with a filter | no |
-| `service_status` | One systemd unit in detail, or a list of running and failed services | no |
-| `journal` | `journalctl` by unit, time window, priority and pattern. Falls back to syslog | no |
-| `network_info` | Interfaces, routes, DNS, and listening sockets with owning processes | no |
-| `list_packages` | Installed packages from dpkg, rpm, pacman, apk or Homebrew | no |
-| `audit_log` | Search the [audit log](#audit-log) of past tool calls on this host by tool, age, text, failure or session; show one call in full | no |
-| `session_start` | [Stateful mode](#stateful-mode-sessions) only: start a session for a topic; returns its id and workspace | no |
-| `session_list` | Stateful mode only: the open sessions with age, last use, client, working directory and topic, or one in detail | no |
-| `session_close` | Stateful mode only: close a session, deleting the variables it kept, and remove its workspace if empty | **yes** |
+| [`guest_health`](docs/tools/guest_health.md) | One-call health check of this host: OS, kernel, uptime, load, memory, swap, disk usage of /, open sessions, running background jobs, active MCP calls and their processes, failed systemd units, clock sync, the server's user and sudo access, and warnings for anything that looks wrong. Start here when asked how the machine is doing. | None |
+| [`list_processes`](docs/tools/list_processes.md) | List running processes (from ps) with PID, parent, user, CPU and memory use, resident size, elapsed time and command line, sorted by CPU by default. Filter by user or command text. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `filter`, `sort`, `limit`, `title`, `background`, `background_on_timeout`, `timeout` |
+| [`service_status`](docs/tools/service_status.md) | Status of a systemd service (state, enablement, main PID, restarts, memory, recent log lines), or with no name a list of services, running and failed by default. Falls back to `service` on hosts without systemd. Read-only: start, stop and restart through bash. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `name`, `state`, `lines`, `title`, `background`, `background_on_timeout`, `timeout` |
+| [`journal`](docs/tools/journal.md) | Read recent systemd journal entries (journalctl), optionally for one unit, a time window, a minimum priority or a message pattern. Without journald it reads /var/log/syslog or /var/log/messages instead. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `unit`, `lines`, `since`, `until`, `priority`, `grep`, `boot`, `kernel`, `title`, `background`, `background_on_timeout`, `timeout` |
+| [`network_info`](docs/tools/network_info.md) | Network view of this host: interfaces with their addresses, MAC and MTU, routes, DNS resolvers, and listening sockets with their processes (ss), or all connections. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `sockets`, `title`, `background`, `background_on_timeout`, `timeout` |
+| [`list_packages`](docs/tools/list_packages.md) | List installed packages and their versions from the system package manager (dpkg, rpm, pacman, apk or Homebrew, whichever is present). Filter by name to check whether a tool is installed. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `filter`, `limit`, `title`, `background`, `background_on_timeout`, `timeout` |
 
-Every tool returns plain text, capped at 100 kB by default with the middle elided.
-The read-only tools carry the MCP `readOnlyHint`, so clients can auto-approve them.
-On connect, the server sends the model a short description of the host it is on:
-OS, vCPUs, RAM, disk, user and sudo access.
+### Files and directories
 
-Paths may use `~`. Relative paths resolve against the service user's home directory, or in
-[stateful mode](#stateful-mode-sessions) against the session's working directory.
-The tools run with that user's rights. For root-only files, the model uses `sudo` through `bash`.
-On Windows the file tools open only local paths: they refuse UNC shares (`\\server\share`), drive
-letters mapped to shares and device paths (`\\.\`, `\\?\`, named pipes), which `bash` can still reach.
-They also refuse a path through a symlink or junction that leads anywhere but a local drive or volume
-(any user can make a junction to the named pipes) or that they cannot read, and `wait_for` checks the
-path again before each look. A link that changes between that check and the open is not caught.
+Paths accept `~`. Relative paths start in the service user's home directory, or the working
+directory of a shell-enabled session. On Windows the file tools accept local paths only.
 
-### Stateful mode: sessions
+| Tool | Description | Required parameters | Optional parameters |
+| --- | --- | --- | --- |
+| [`read_file`](docs/tools/read_file.md) | Read a text file, a range of lines at a time (offset/limit). The result ends with a note giving the next offset when more lines remain. Binary files are refused: use file_info, or bash with xxd. Root-only files need `sudo cat` through bash. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `path` | `offset`, `limit`, `title`, `background`, `background_on_timeout`, `timeout` |
+| [`write_file`](docs/tools/write_file.md) | Write text to a file (or append to it), and create missing parent directories. The file is written in place: it keeps its owner, mode, ACLs and links, and programs that have it open see the new content (a narrower mode does not shut them out). A failed write (disk full, quota, size limit) leaves the old content, or says if it could not put it back; a failed append says how much of the text it added, which stays. A crash or kill during the write can leave a mix of old and new, and readers can see a partly written file. Files in /proc, /sys and similar are opened with O_TRUNC and written at once, and so is a file on a FUSE mount that refuses in-place writes (mountpoint-s3, rclone mount without a VFS cache), which a failed write there can leave short (on macOS and FreeBSD only while bash is enabled). A symlink is written through: its target changes, the link stays. Only regular files can be written. For a small change to an existing file use edit_file instead. | `path`, `content` | `append`, `mode` |
+| [`edit_file`](docs/tools/edit_file.md) | Replace exact text in a file and return a unified diff of the change. old_text must match the file exactly (whitespace included) and occur exactly once, unless replace_all is set; read the file first. Set dry_run to preview the diff without writing. The file is written in place, as write_file does: it keeps its owner, mode, ACLs and links, and a failed write (disk full, quota, size limit) leaves the old content, or says if it could not; a crash or kill during the write can leave a mix of old and new. If the file changes between the read and the write, the edit fails instead of overwriting the change. Files with CRLF line endings match old_text written with LF. | `path`, `old_text`, `new_text` | `replace_all`, `dry_run` |
+| [`list_directory`](docs/tools/list_directory.md) | List a directory's entries with type and permissions, size, modification time and symlink targets, sorted by name. Directories end in /. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | None | `path`, `all`, `limit`, `title`, `background`, `background_on_timeout`, `timeout` |
+| [`file_info`](docs/tools/file_info.md) | Describe a path without reading it whole: type, size, permissions, owner, modification time, symlink target, and for files whether they are text (with a line count) or binary (with a guessed content type). For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `path` | `title`, `background`, `background_on_timeout`, `timeout` |
+| [`find_files`](docs/tools/find_files.md) | Find files and directories under a path by name glob, type and depth, like find(1). /proc, /sys and /dev are skipped. Unreadable directories are counted, not fatal. The list stops at limit, or when it fills the output. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | None | `path`, `name`, `type`, `max_depth`, `ignore_case`, `limit`, `title`, `background`, `background_on_timeout`, `timeout` |
+| [`search_text`](docs/tools/search_text.md) | Search the lines of a file, or of every text file under a directory, for a regular expression, like grep -rn. Returns path:line: text, and stops at max_results or when the matches fill the output. Binary files, files over 32 MiB and /proc, /sys and /dev are skipped; a single file over 32 MiB is refused (use bash with grep). For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `pattern` | `path`, `glob`, `ignore_case`, `literal`, `max_results`, `title`, `background`, `background_on_timeout`, `timeout` |
 
-By default gomcp is stateless: every `bash` call is a fresh shell, so `cd` and `export` are lost
-between calls and agents chain commands with `&&`. With `--mode stateful` it keeps sessions. An agent
-first calls `session_start` with a topic and gets an id such as `s1a2b3c4d5e6f`, which it passes as
-`session` to every other tool; they refuse a call without an open session (`session_start`, `session_list` and
-`guest_health` need none). A session:
+<details>
+<summary>File writes and path handling</summary>
 
-- groups the agent's calls for one task: the audit log records each call's session (`audit_log`
-  with `in_session`, `gomcp audit --session`), and `job_list` shows the session that started each job;
-- has a workspace of its own, `<workspace-dir>/<id>` (by default `~/gomcp-workspaces/<id>`, mode 0700),
-  where its first `bash` call starts;
-- keeps the working directory and the exported variables of its `bash` calls: `cd`, `export`, `unset`
-  and `source venv/bin/activate` carry over to its later calls and to the background jobs it starts.
-  The file tools resolve relative paths, and default to, its working directory. A call's `cwd` runs it
-  elsewhere without moving the session. A `bash` result says when the call moved the session
-  (`[session cwd: /srv/app]`) and when its state could not be saved. If the session's directory is
-  removed, its next call starts in the workspace, says so, and moves the session to where it ends.
+In-place writes preserve the file's identity, ownership and links. Existing readers may see
+partial updates, and a crash can leave mixed content. After a failed replacement, gomcp tries to
+restore the old content and reports if restoration failed. A failed append reports how much it
+added. Permission or close errors can occur after the bytes were written. Inspect the file
+before repeating a write or append. `edit_file` checks for concurrent changes before writing.
 
-What does not carry over: shell variables that are not exported, functions, aliases, shell options,
-traps and umask; exported variables without a value, and exported bash arrays. A call saves nothing
-when its shell is killed (SIGKILL after a timeout's grace, or any timeout on Windows), replaced
-(`exec`), or ended by an `EXIT` trap of the command's own followed by `exit`. A new session starts
-afresh. For a whole interactive shell, run `bash` as a background job and drive it with `job_input`.
+Kernel files and FUSE mounts that refuse in-place writes can require truncation, so a failed
+write can leave a short file. On macOS and FreeBSD the FUSE fallback requires `bash` to be enabled.
+On Linux a write may wait for an NFS or SMB lease holder to release the file.
 
-Each call is still a fresh `bash -lc`, so timeouts, process-group kills, `sudo` and jobs work as
-before. It runs a fixed wrapper script that changes to the session's directory, sources the variables
-the session exported, runs the command with `eval`, and when the command ends writes the working
-directory and the exported variables for gomcp to compare with those it started with. The command is
-an argument of the script, never part of it. For a background job, the wrapper changes directory and
-loads a private snapshot of the session's variables before gomcp reports the job as started. The
-job's timeout includes shell startup. Closing the session while a login profile is still waiting
-for input cancels that launch. After restoring the snapshot, the wrapper uses `exec` to run the
-configured shell with its login flag removed. This lets `job_kill` signals
-reach the command. Functions and unexported variables from the login profile do not reach such a job. That
-needs a POSIX shell (`bash`, `sh`, `dash`, `ash`): with another `--shell`, such as PowerShell on
-Windows without Git Bash on `PATH`, each call starts in the session's directory and keeps nothing. On
-Windows the shell must be an MSYS2 or Cygwin one, as Git Bash's are: gomcp quotes the wrapper's
-arguments the way those read them.
+Windows file tools reject UNC shares, mapped network drives, device paths and links or junctions
+to nonlocal volumes. A target can change between a path check and the open. The shell uses the
+service account's normal filesystem access.
 
-Sessions live in `<data-dir>/sessions`, so the gomcp processes of one user and data directory (an HTTP
-service and SSH sessions) share them, and they outlive restarts. Two calls of one session in different
-processes that end at the same moment can lose one's variables: the last to finish wins. The
-variables a session exported are kept with their values (tokens, say), mode 0600 in the private data
-directory, until the session closes: with `session_close`, or after `--session-idle` (7 days) without
-a call. The idle period starts when the last active tool call finishes. Each session keeps the idle
-limit of the server that started it. Sessions expire while a stateful gomcp runs on that data directory: switching back to stateless leaves the variables
-on disk until one does. Closing deletes them and removes the workspace if it is empty and none of the
-session's background jobs still runs in it. If a job's status is unknown, cleanup waits until it can
-confirm the job has ended. A workspace with files is kept, and background jobs keep
-running. `session_list` shows the open sessions, most recently used first, and with `id` one session in
-detail, with the names (never the values) of its variables.
+</details>
 
-Sessions group calls; they do not isolate them. Every session sees, and may stop, every job, and
-`audit_log` shows every client's calls, as without sessions. On a server without `bash` sessions only
-group calls: they get no workspace, relative paths resolve against the home directory, `session_list`
-shows neither their directories nor their variables (unless `--audit-log-details`), and such a server
-cannot close a session that a server with `bash` started. `--read-only` turns `session_close` off: those
-sessions end by idle expiry.
+### Shell and background jobs
 
-### Background jobs
+| Tool | Description | Required parameters | Optional parameters |
+| --- | --- | --- | --- |
+| [`bash`](docs/tools/bash.md) | Run a shell command with `bash -lc` and return its combined stdout and stderr, followed by the exit code. Each call is a non-interactive shell that starts in your session's working directory with the variables your session exported. A foreground result with an exit code keeps shell state for the next call: cd, export, unset and `source venv/bin/activate` carry over, like one terminal (shell variables that are not exported, functions, aliases and shell options do not), and the result says when the session's directory changed. cwd runs one call elsewhere without moving the session. stdin is empty. Use sudo for root. At a foreground hard timeout (default 15m, max 24h) the command's process group gets SIGTERM, then SIGKILL 2s later. Root processes get neither, except that sudo passes the SIGTERM on to the command it started: processes that command started, and one that ignores SIGTERM, can keep running as root, so wrap long root commands as `sudo timeout -k 5 <secs> cmd`. Long output is elided from the middle. Prefer background: true, especially for long-running or interactive commands. The command becomes a job (in tmux when installed, so a person can watch) that you read with job_output, type into with job_input and stop with job_kill. Set background_on_timeout to continue a foreground command as a job at its timeout (default false). For foreground limits under 8h, 1d or 3d it grants another 1d, 3d or 7d respectively, subject to the server's job maximum. At 3d and above or if the cap leaves no extra time, the command stops. A job is stopped after 7d, or after timeout seconds; timeout -1 lets it run with no limit, for something that must keep going after your work is done. Prefer the dedicated tools (read_file, edit_file, search_text, wait_for, journal, ...) when one fits. | `command` | `cwd`, `timeout`, `title`, `background`, `background_on_timeout` |
+| [`job_list`](docs/tools/job_list.md) | List background jobs across sessions and connections with id, title when supplied, state, exit code, age, time limit, working directory and command, plus the tmux command a person can use to watch each one. | None | None |
+| [`job_output`](docs/tools/job_output.md) | Read new output from a background job started or handed off by bash or a native tool, with its state and exit code once it ends. Include its title alongside the id on each read. Each call continues where the last one stopped; offset rereads. wait and wait_for block until output arrives, a pattern such as a prompt appears, or the job ends. screen returns the visible terminal of a tmux job. | `id` | `title`, `offset`, `wait`, `wait_for`, `screen`, `max_bytes` |
+| [`job_input`](docs/tools/job_input.md) | Send input to a running background job, as typed at its terminal: a line of text (Enter is pressed after it unless no_enter) and/or keys such as C-c (sent without Enter). Drives REPLs, msfconsole, ssh, database shells and prompts. Returns the job's reply, waiting up to wait seconds or until wait_for matches. | `id` | `input`, `keys`, `no_enter`, `wait`, `wait_for` |
+| [`job_kill`](docs/tools/job_kill.md) | Send a signal (TERM by default) to a background job's whole process group and report whether it ended. remove also deletes a finished job's session and output. To interrupt a program gently use job_input with keys ["C-c"]. | `id` | `signal`, `remove` |
 
-Prefer `background: true` for shell commands, especially builds, servers, interactive programs and commands of uncertain duration.
-Omit `background` or set it to `false` for quick foreground results and for commands that need to update shell session state. `bash` with
-`background: true` starts the command as a job and returns its ID and its first second of output.
-The model then follows it with `job_output`, answers prompts with `job_input`, and stops it with
-`job_kill`. `job_output` with `wait_for` blocks until a regex appears, which saves polling.
+<details>
+<summary>Windows shell description with Git Bash</summary>
+
+| Tool | Description |
+| --- | --- |
+| [`bash`](docs/tools/bash.md) | Run a shell command with `bash -lc` and return its combined stdout and stderr, followed by the exit code. Each call is a non-interactive shell that starts in your session's working directory with the variables your session exported. A foreground result with an exit code keeps shell state for the next call: cd, export, unset and `source venv/bin/activate` carry over, like one terminal (shell variables that are not exported, functions, aliases and shell options do not), and the result says when the session's directory changed. cwd runs one call elsewhere without moving the session. stdin is empty. Use sudo for root. At a foreground hard timeout (default 15m, max 24h) the command and its children are killed. Long output is elided from the middle. Prefer background: true, especially for long-running or interactive commands. The command becomes a job (in tmux when installed, so a person can watch) that you read with job_output, type into with job_input and stop with job_kill. Set background_on_timeout to continue a foreground command as a job at its timeout (default false). For foreground limits under 8h, 1d or 3d it grants another 1d, 3d or 7d respectively, subject to the server's job maximum. At 3d and above or if the cap leaves no extra time, the command stops. A job is stopped after 7d, or after timeout seconds; timeout -1 lets it run with no limit, for something that must keep going after your work is done. Prefer the dedicated tools (read_file, edit_file, search_text, wait_for, journal, ...) when one fits. |
+
+</details>
+
+Where listed, `background: true` returns a job ID immediately. `background_on_timeout: true`
+lets eligible work continue as a job when its foreground `timeout` (in seconds) expires.
+Use `job_output` to collect the result. [Background jobs](#background-jobs) explains limits,
+interactive input and what happens at a deadline.
+
+### wait_for
+
+| Tool | Description |
+| --- | --- |
+| [`wait_for`](docs/tools/wait_for.md) | Wait until one condition holds, instead of polling with sleep in bash: a systemd service reaches a state, a TCP port opens (or closes), a URL returns the expected status (and text), a file appears or gains a line matching pattern, the journal of a unit logs a line matching pattern, or a background job ends or prints a line matching pattern. A job pattern uses its own read position. Give exactly one of service, port, url, file, journal or job. Returns as soon as the condition holds, with how long it took; a timeout is an error that reports the last thing seen. Timeout 1m by default, at most 2h. port and url connect only to this host (localhost and its own addresses); any other destination is refused at once. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. |
+
+Choose exactly one condition. Each also accepts `timeout` (seconds), `title`, `background` and
+`background_on_timeout`. The journal condition also requires `pattern`.
+
+| Choose one parameter | Condition | Additional parameters |
+| --- | --- | --- |
+| `service` | A systemd unit reaches the requested state. | `state` defaults to `active`. |
+| `port` | A TCP port accepts connections. A bare port uses loopback. | `closed` waits for a refused connection. |
+| `url` | An HTTP GET returns a matching response (any 2xx by default). | `status` selects a status code, `contains` matches body text, and `insecure` accepts an unverified TLS certificate. |
+| `file` | A file exists, or a line in the file matches a regular expression. | `pattern` watches new lines. `existing` includes earlier lines. |
+| `journal` | A unit's journal message matches a regular expression. The first poll includes a brief lookback. | `pattern` is required. |
+| `job` | A job ends, or its output matches a regular expression. | `pattern` watches new output and requires `job_output`. `existing` includes earlier output. |
+
+For example, `{"job":3,"pattern":"ready","existing":true,"timeout":30}` checks the job's
+existing output and waits up to 30 seconds for a match. It leaves the `job_output` read
+position alone. Timing out leaves the job running.
+
+Port and URL waits can connect to loopback and this host's active interface addresses by default.
+`--wait-hosts` allows additional IPs, CIDRs or hostnames. Hostnames permit the addresses they
+resolve to, and `*` permits any destination. DNS lookups can leave the host even when a connection
+is refused. The destination check applies on connection and on each redirect.
+
+### Sessions and audit history
+
+The three `session_*` tools are available in stateful mode. `audit_log` is available when
+auditing is enabled. For these tools, the table includes the stateful `session` parameter explicitly.
+
+| Tool | Description | Required parameters | Optional parameters |
+| --- | --- | --- | --- |
+| [`session_start`](docs/tools/session_start.md) | Start a session and get its id. Call it before anything else, and pass the id as session to every other tool: it groups your calls in the audit log, and cd and export/unset in its bash calls carry over to its later calls. The session gets its own workspace directory, where its first bash call starts and relative paths resolve. Start one per task or topic (and one per parallel line of work or subagent); close it with session_close when the task is done. | `topic` | `session` |
+| [`session_list`](docs/tools/session_list.md) | List the open sessions, most recently used first, with id, age, last use, client, working directory and topic, from this and earlier connections. Use it to find your session again. id shows one session in detail. | None | `id`, `all`, `session` |
+| [`session_close`](docs/tools/session_close.md) | Close your session (the session argument) when its task is done: later calls with its id fail, and the variables it kept are deleted. Its workspace is kept unless it is empty, and its background jobs keep running (job_kill stops them). Sessions unused for a while are closed on their own. | `session` | None |
+| [`audit_log`](docs/tools/audit_log.md) | Search the audit log of tool calls made on this host by any MCP client, in this or earlier connections: when, which tool, arguments, success, duration and client. Use it to see what was already done or changed here before acting. id shows one call in full with its output. A call is recorded when it starts: one without a result is RUNNING, INTERRUPTED when gomcp stopped during it, or UNFINISHED when that cannot be told. It shows the arguments and output of every client's calls. | `session` in stateful mode | `id`, `tool`, `since`, `failed`, `contains`, `host`, `in_session`, `limit`, `before_id` |
+
+`--read-only` disables `bash`, all four `job_*` tools, `write_file`, `edit_file` and `session_close`.
+Disabling `bash` individually also disables the job tools. Read-only tools advertise the MCP
+`readOnlyHint` to clients.
+
+## Stateful mode: sessions
+
+By default each shell call starts fresh. With `--mode stateful`, gomcp can save the working
+directory and exported variables between calls when `bash`, `sh`, `dash` or `ash` takes the
+command through `-c`, as in `bash -lc`.
+
+1. Call `session_start` with a topic, such as `{"topic":"build the API"}`. With `bash` enabled,
+   the session starts in a private workspace under `~/gomcp-workspaces/<id>`.
+2. Pass the returned ID as `session` on subsequent calls. A completed foreground call in a
+   supported shell can carry `cd`, `export` and `unset` into the next call. Use `cwd` for a
+   one-off working directory. A background job inherits a snapshot of the session's shell state.
+3. Call `session_close` when finished. It deletes saved variables, including their values.
+   Files you created and running jobs survive. Idle sessions expire after seven days by default.
+
+Sessions organize work across connections. Clients sharing the same user and data directory can
+see each other's jobs and audit history and can stop each other's jobs. Use separate OS accounts
+and private data directories when clients need separate permissions.
+
+<details>
+<summary>Shell state, restart and idle expiry</summary>
+
+Each call still starts a new shell. Only the working directory and exported scalar variables with
+values persist. Functions, aliases, shell options, traps and umask last for one call. An `exec`,
+a killed shell or a command's own `EXIT` trap followed by `exit` can prevent state from being
+saved. Other shells, including `ksh` and PowerShell, start each call in the session directory
+and discard shell changes afterward. On Windows, use a supported MSYS2 or Cygwin shell such
+as Git Bash for persistence.
+
+Sessions live under `<data-dir>/sessions` and survive restarts. Exported values, which may include
+tokens, are stored in private files (0600 on Unix). Concurrent updates from separate server
+processes can overwrite one another. The idle timer starts after the last active call finishes
+and uses the limit of the server that created the session. Expiry requires a stateful server
+running against that data directory.
+
+On a server without `bash`, sessions group calls in the audit log. Relative paths resolve against
+the service user's home. A server with `--read-only` closes sessions by idle expiry.
+
+</details>
+
+## Background jobs
+
+For a long or interactive command, call `bash` with `{"command":"make build","background":true}`.
+Check the launch reply for a prompt. It includes initial output and advances the job's read
+position. To wait for a later prompt, pass the job ID and a `wait_for` expression to
+`job_output`. Use `job_input` to answer and `job_kill` to stop the job.
 
 Give a shell or native tool job a short `title` describing its purpose, such as
 `Build the container image`. Include the same title when fetching output so clients can show
@@ -142,366 +254,148 @@ credentials out of titles. In Open WebUI's Native mode, admins can also enable *
 Features → Tool Call Labels** for model-generated captions on collapsed calls.
 [Open WebUI configuration](https://docs.openwebui.com/reference/env-configuration/#enable_tool_call_labels)
 
-When tmux is installed, each job runs in its own tmux session on a private tmux server
-(`tmux -L gomcp`), so a person can watch or take over:
+On Unix, shell jobs use tmux when available unless the pipe backend is selected. Windows uses
+the pipe backend. For tmux jobs, run the attach command shown by `job_list` as the service
+user. For example, `tmux -L gomcp attach -t '=gomcp-3'` attaches to job 3 on the default socket.
+Detach with `Ctrl-b d`. The pipe backend captures output and accepts lines of input without a terminal.
+Job records and logs live under `<data-dir>/jobs`. When a job starts, gomcp prunes older jobs
+that it can confirm have finished, keeping the 50 most recent finished jobs at that check.
 
-```sh
-tmux -L gomcp ls                         # as the service user
-tmux -L gomcp attach -t '=gomcp-3'       # job 3 (= is an exact match, quoted for zsh); detach with Ctrl-b d
-```
+Commands started with `background: true` default to seven days. Set `timeout` in seconds or use
+`-1` to request no limit. `--job-max-timeout` caps the total runtime. A shell-enabled `gomcp serve` checks for overdue jobs every minute.
+On Unix it sends TERM and escalates to KILL after ten seconds if needed. On Windows it tries
+to stop the process tree and falls back to stopping the parent if that fails.
 
-Without tmux, or with `--job-backend pipe`, jobs run as plain processes with their output in a
-file. They can still be read, killed and sent lines of input, but have no terminal and can't be
-attached to. Job state and logs live in `<data-dir>/jobs`, so jobs outlive the MCP session that
-started them. The 50 most recent finished jobs are kept. With the installed systemd units and auditing enabled,
-restarting the MCP transport preserves the worker that owns the jobs, including pipe-job input.
+### Continue a foreground command at its timeout
 
-A job runs for at most 7 days (`--job-timeout`). The `bash` call that starts it can set its own
-limit in seconds with `timeout`, or ask for none with `timeout: -1`, for something that should
-keep running after the agent's work is done. `--job-max-timeout` caps every job, including those
-that ask for no limit. A job past its limit gets SIGTERM, then SIGKILL 10 seconds later, and
-`job_output` and `job_list` say it was stopped at its time limit. `gomcp serve` checks for such
-jobs every minute; jobs started by any gomcp process that shares the data directory are covered,
-but nothing stops them while no `gomcp serve` is running.
+Pass `{"command":"make build","timeout":60,"background_on_timeout":true}` to `bash`. If the build
+finishes within a minute, you get its output and exit code. Otherwise you get a job ID for the
+same build and its expiry. A job handed off this way keeps its original closed stdin. Start an
+interactive job with `background: true` so it can receive input.
 
-#### Continue a foreground command at its timeout
-
-Pass `{"command":"make","timeout":60,"background_on_timeout":true}` to wait up to a minute for
-a build. If the build finishes in time, the call returns its output and exit code. If it is still
-running at the deadline, the call returns a job ID and expiry. Use `job_output` or `wait_for` with
-that ID to follow the original build. A `wait_for` timeout leaves the build running.
-
-| Effective foreground timeout | Extra runtime from the foreground deadline |
+| Effective foreground timeout | Extra time after handoff |
 | --- | --- |
 | Under 8 hours | 1 day |
-| 8 hours to under 24 hours | 3 days |
-| 24 hours to under 72 hours | 7 days |
-| 72 hours or more | No extension |
+| 8 to under 24 hours | 3 days |
+| 24 to under 72 hours | 7 days |
+| 72 hours or more | None |
 
-The server applies `--max-timeout` before choosing the tier. `--job-max-timeout` caps total time
-from launch. If that cap leaves no extra time, the foreground timeout stops the command.
-The extension is granted once. Explicit background jobs use their normal job timeout.
+`--max-timeout` limits the foreground deadline. `--job-max-timeout` caps the total from launch.
+If no extension fits, the foreground timeout stops the command. On Unix, a hard foreground
+timeout sends TERM, then KILL two seconds later. A non-root server cannot signal root-owned
+descendants directly. To bound a privileged command, run it under `sudo timeout -k 5 <seconds> <command>`.
 
-Eligible calls use a pipe job to record combined output from launch. While the foreground call waits,
-`job_list` can show that record. An inline completion removes it. After handoff the job keeps its
-original closed stdin, and session directory or environment changes stay local to the job.
-Use `background: true` at launch for interactive jobs. A client cancellation before handoff stops
-the foreground execution. Set `--background-on-timeout` to enable handoff by default on a server.
-A call can set `background_on_timeout: false` to request a hard stop. Handoff requires
-`job_output`. A session shell acknowledges that it has restored its variables before the
-caller receives the job ID, so the session can be closed immediately afterward.
-
-#### Background searches, waits and host queries
-
-Pass `{"pattern":"build failed","path":".","background":true}` directly to `search_text`.
-It returns a job ID. Read the matching lines and summary with `job_output`. A failed search
-records its diagnostic and a nonzero exit code. `wait_for` with the job ID waits for completion,
-and `job_kill` stops a running search.
-
-The same arguments work on `find_files`, `read_file`, `file_info`, `list_directory`, `wait_for`,
-`journal`, `service_status`, `network_info`, `list_processes` and `list_packages`. These jobs run
-the native tool with its usual arguments, session directory and access checks. Results become
-available when the tool finishes. Background execution requires the server's job tools.
-
-Use `background_on_timeout: true` and a foreground `timeout` in seconds to wait for a result
-inline and hand off slow work using the same extension tiers as Bash. For `wait_for`, the
-foreground limit defaults to `--wait-timeout` and the extended wait also respects
-`--wait-max-timeout`. An immediate background wait keeps its normal condition timeout.
-A background pattern wait sets its starting position before returning the job ID, so it can
-observe a matching line written immediately after the reply.
-Tools that call an external helper also retain that helper's own time limit.
+File reads, searches, waits and host queries with the background parameters in the tool tables
+also support handoff. For example, send `{"path":".","pattern":"build failed","background":true}`
+to `search_text`, then use `job_output` for the results. These tools make their results available
+on completion. Background execution needs the job tools. With `background: true`, `wait_for`
+keeps its condition timeout (one minute by default), even if the job has a later expiry.
+A foreground wait that hands off can extend up to `--wait-max-timeout`. External helpers
+retain their own time limits.
 
 ### Recovering after an MCP server restart
 
-With the default audit database, ordinary foreground shell commands, file or journal waits and
-other tool calls run in an execution process. The original call owns its timeout, file position,
-session lock and audit ID. If the MCP transport dies, that call can finish while the client is
-disconnected. Closing the MCP client's stdio connection also leaves an accepted call running.
-An explicit MCP cancellation still stops the call.
+With auditing enabled, a call accepted by the execution worker can finish after a transport
+restart or stdio disconnect. `guest_health`, `audit_log` and `session_list` run in the transport
+itself. To cancel active work, send an MCP cancellation on its stdio connection or close the
+original HTTP request while the transport is running.
 
 1. Reconnect to the same host, data directory and audit database. Call `guest_health` to see
-   open sessions, live calls, the number of processes executing them, and running background jobs.
-   Health checks exclude themselves. Calls and jobs whose activity cannot be verified have separate counts.
-2. In stateful mode, use `session_list` to find the existing workspace and pass its ID again.
-3. Use `audit_log` with `tool` or `in_session` to find the original call. Query its numeric
-   `id` for the outcome and retained output. Use `job_list` and `job_output` for background jobs.
+   active calls and jobs. Use `session_list` to recover a stateful session's ID.
+2. Find the call with `audit_log` using `tool` or `in_session`. Read its result by numeric `id`.
+   For a background job, use `job_list` and `job_output`.
+3. Check the receipt before retrying. gomcp never replays a command. If the execution process
+   died, the unfinished receipt remains. `--audit-db off` disables receipt-based recovery.
 
-The old JSON-RPC connection ends on restart. Reconnecting and reading the receipt never
-resubmits a command. If the execution process also dies, the unfinished receipt remains and
-the call is never replayed, including after a host reboot. Existing audit retention, output
-limits and read-only redaction apply. `--audit-db off` opts out of call recording and recovery.
+The stock systemd units keep the worker in `gomcp-calls.service`. Restarting `gomcp.service`
+preserves accepted work and pipe-job input. Standalone and stdio servers use a private child
+process. A replacement can read its results, but only the original execution process owns pipe
+input. See [systemd installation and upgrades](#systemd-installation-and-upgrades) for custom units.
 
-The installer gives `gomcp-calls.service` a private socket and a separate systemd control
-group. Restarting `gomcp.service` leaves accepted calls and pipe input available to its
-replacement. Automatic selection requires the stock installed units. With custom unit files
-or drop-ins, the transport uses a child in its own control group, preserving its OS restrictions.
-A full restart of that group also ends its children. To use the separate service with custom units,
-apply the same OS policy and credentials to the worker and explicitly set `GOMCP_CALL_SOCKET` to
-`/run/gomcp-calls/worker.sock` in both service units. Both services must use matching tool and audit settings. After a policy
-change or binary upgrade, let active calls finish before restarting the execution service to
-apply it. Stopping the execution service ends its work. A standalone or stdio server uses a
-private child process instead. A replacement can read that child's results and job output;
-pipe input remains with the original execution process. Tmux jobs keep their own terminal.
+## Audit log
 
-### wait_for
-
-`wait_for` waits for exactly one condition, checking about every half second until it holds or the
-timeout runs out (default 60 s, at most 2 h: it is for an agent's next step; follow longer work as a
-background job):
-
-| Argument | Waits until |
-| --- | --- |
-| `service` (+ `state`) | a systemd unit is `active`, or another state |
-| `port` (+ `closed`) | a TCP port accepts connections (or stops). A bare port or `:port` means 127.0.0.1 |
-| `url` (+ `status`, `contains`, `insecure`) | a URL returns 2xx, or that status, and optionally contains text |
-| `file` (+ `pattern`, `existing`) | a file exists, or a new line matching a regex is written to it |
-| `journal` + `pattern` | a new journal line for a unit matches a regex |
-| `job` (+ `pattern`, `existing`) | a background job ends, or a line in its output matches a regex |
-
-With `job` and `pattern`, use `existing: true` to search from the beginning of the job log,
-including output returned at launch. By default the wait watches lines starting after the call
-begins. It searches displayed text and leaves the `job_output` read position alone. An unterminated
-prompt is checked as its line grows, when the log stays quiet for a poll, and when the job ends.
-Lines over 8 MiB are skipped. The wait returns an error if the job ends before a match. Searching job output requires `job_output` to be enabled.
-
-On timeout it fails with the last thing it saw, for example `last seen: status 503 Service Unavailable`.
-A failed connection or request is reported by its kind (`connection refused`, `timed out`,
-`not a valid HTTP response`, ...), never with text the other side sent: a redirect to a
-destination that is not allowed does not name it.
-
-`port` and `url` connect only to this host by default: loopback and the addresses of its
-interfaces that are up. Any other destination fails at once. `wait_for` is read-only, stays on
-with `--read-only` and may be run by clients without asking, so on its own it must not reach
-cloud metadata, other machines' internal services or outside hosts. Services on this host itself
-stay reachable, also with `--read-only`. A virtual IP bound to an interface of this host that is
-up (a load balancer's, or a Kubernetes Service's under a proxy that brings its interface up)
-counts as this host, even when the kernel forwards it elsewhere. kube-proxy's IPVS mode keeps its
-Service addresses on `kube-ipvs0`, which is down, so those do not count. `--wait-hosts` allows
-more destinations: IP addresses, CIDRs, host names (allowed whatever they resolve to) or `*` for
-any. For example:
+gomcp records each tool call's host, client, arguments and start time, then adds the outcome,
+duration and up to 65,536 bytes of output. SQLite is the default at `<data-dir>/audit.db`.
+Use `audit_log` from MCP or run the CLI as the service user with the server's audit settings.
 
 ```sh
-gomcp serve --wait-hosts 192.0.2.0/24,db.example.com
+gomcp audit                              # last 24 hours, newest first
+gomcp audit --tool bash --since 7d
+gomcp audit --failed                     # includes unfinished calls
+gomcp audit --session s1a2b3c4d5e6f
+gomcp audit --id 42                      # one call and its retained output
 ```
 
-A host name allows only a name written the same, apart from the case of ASCII letters:
-`db.example.com` does not allow `db.example.com.`, which DNS looks up as another name (without
-the search domains), and a name with other than ASCII characters never matches (a `url` looks
-such a name up by its ASCII IDNA form, and that form must match). An entry whose last label is
-all digits, such as `192.168.1.300` or `10.1`, is refused at startup as a mistyped IP address.
+The MCP tool searches the last seven days by default. It returns 50 matches per page (maximum
+1,000). If the footer gives a `before_id`, repeat the same filters with that cursor. A record
+without a result shows `RUNNING` while its execution process is alive, `INTERRUPTED` when it
+has exited, or `UNFINISHED` when gomcp cannot determine its state.
 
-The check is made on the address actually connected to, after the DNS lookup and on every
-redirect, so a name that resolves elsewhere or a redirect does not get around it. No proxy from
-the environment is used. A name is still looked up in DNS before its address is checked, and
-that lookup reaches the name's DNS servers even when the connection is then refused, so the
-name itself can carry data out. When `--wait-hosts` allows more than this host, `wait_for` is
-marked `openWorldHint`.
+The server must open its configured audit database to start. Once running, it records calls on
+a best-effort basis by default. Set `--audit-required` to refuse calls whose start cannot be
+recorded. The `audit_log` tool remains available to inspect the database. `--audit-retention 90d`
+prunes completed calls 90 days after completion and keeps unfinished receipts.
 
-An IPv6 address with a zone, such as `[fe80::1%eth0]:22`, is this host only if the interface the
-zone names (`eth0`, or an index such as `2`) is up and has that address: the same link-local
-address can be this host on one interface and another machine on the next. An address or CIDR
-in `--wait-hosts` matches a destination whatever its zone, so `fe80::1` allows `fe80::1` on every
-interface. An entry cannot have a zone itself: `fe80::1%eth0` is refused at startup rather than
-allowed on every interface.
+<details>
+<summary>Audit privacy and storage failures</summary>
 
-### Audit log
+The audit database can contain commands, file contents, tokens and output from every client.
+A server without `bash` withholds all output and errors, hides sensitive tool arguments,
+disables `contains` searches and restricts file-tool access to its own state and audit files.
+`--audit-log-details` grants access to those details and files. Other servers' data directories,
+system logs and process listings can still expose data the service account is allowed to read.
+For a separate trust boundary, use a dedicated OS account with a private state directory. Check
+its journal access and consider `--disable list_processes,service_status` where process command
+lines are sensitive.
 
-Every tool call goes to an audit database as well as to the log. Each record holds the time,
-duration, host, tool, arguments, result (output capped at 64 kB), error, client name and version,
-MCP session, transport and remote address, and in [stateful mode](#stateful-mode-sessions) the
-session the call was made in. Use it to review what an agent did on a machine, or
-let the model review it with the `audit_log` tool. Results are newest first, up to `limit`
-per page (default 50, maximum 1000). If older matches exist, the footer gives a `before_id`:
-repeat the same filters with that value to continue below the last displayed ID. Newer calls
-can arrive between requests without moving the cursor. Each page applies `since` relative to the
-time of that request. A call can age out of the window or finish between pages. If one row exceeds the
-output budget, the page gives its `id` for lookup and the next `before_id` if available.
+Unknown tools and invalid arguments rejected before dispatch produce a failed record with the
+tool name and reason. gomcp omits those arguments and the validation message. For accepted
+calls, stored arguments over 256 kB retain the first and last 128 kB. Audit displays escape
+control characters.
 
-When MCP rejects a decoded `tools/call` request before dispatch because the tool name is
-unknown or the tool arguments are invalid, gomcp logs a warning and records a failed call
-with zero execution time. The record includes the requested tool, client information and,
-in stateful mode, a valid ID in a single top-level `session` argument.
-The reason is either `unknown tool` or `invalid tool arguments`. The arguments and the SDK's
-validation message are omitted because they can contain sensitive values. If the insert fails,
-gomcp logs the storage error and preserves the MCP response. Rejections arriving after shutdown
-has closed the audit writer are logged as warnings.
+If optional auditing cannot record a start, the worker tries again with the completed call.
+If writing a result fails after recording the start, the execution process retries from memory
+(up to 1,000 pending results). A shutdown or sustained outage can leave the receipt unfinished.
 
-A call is recorded when it starts, before the tool runs, and completed when it ends. A call without
-a result shows as `RUNNING` while the gomcp process that runs it is alive, and as `INTERRUPTED` once
-that process is gone (killed, crashed or restarted during the call). Where gomcp cannot tell which, it
-shows `UNFINISHED`: for another host's calls, and when the process id is in use but gomcp cannot tell
-since when, so it may be a later process. That can happen for a process the system does not show in full, for example another user's process on Windows, or one that
-`/proc` hides on Linux (mounted with a `hidepid` option, or `ProtectProc=` in a systemd unit).
-Failed-call searches include all three.
+</details>
 
-The recorded arguments are the ones the tool ran with: the client's JSON decoded and encoded again,
-so the spacing, key order and `\u` escapes the client sent cannot hide a command from the record or a
-search. A call whose arguments give a key twice is refused. Arguments over 256 kB keep only their
-first and last 128 kB, and the log line only 256 bytes of each end: padding inside a value (spaces,
-or control characters, which take 6 bytes each once encoded) can push a command into the part that
-is not kept.
-`audit_log` and `gomcp audit` print control characters (escape sequences, carriage returns, tabs,
-bidi overrides) as escapes such as `\x1b`, so a stored value cannot fake rows or fields, or write to
-your terminal.
+<details>
+<summary>Share a PostgreSQL audit database across hosts</summary>
 
-Recording fails open: if the database cannot be written, the call still runs, and the log gets an
-error with the tool and its arguments (errors show at every `--log-level`). With `--audit-required`,
-every call but `audit_log` whose start cannot be recorded is refused instead; `audit_log`, which only
-reads the log, is recorded when it ends and runs even when that fails. A call cancelled while its
-start is being recorded (gomcp is stopping, or the client went away) does not run either, and is
-recorded as not run. If optional auditing fails at startup, the worker tries to record the whole
-call when it finishes. A database outage lasting through both writes can leave that call without
-an audit receipt. Once the start has been recorded, a result that cannot be stored when the call
-ends is kept in memory, up to 1000 results per execution process. A disconnected worker stays
-alive to retry those writes. When the worker itself shuts down, it makes a final attempt of up to
-3 seconds. Until it is stored, the gomcp process that ran the call
-shows its result, and other gomcp processes show the call without one (`RUNNING`, or `UNFINISHED`
-where that cannot be told). A result that is never stored (too many wait, or the database is still
-down when gomcp stops) gets an error in the log, and its call stays without a result, as if gomcp
-had stopped during it: `RUNNING` or `UNFINISHED` while that gomcp process runs, and `INTERRUPTED`
-once it has stopped.
-
-In a PostgreSQL database shared by several hosts, `audit_log` shows only the calls on its own host;
-`--audit-log-all-hosts` lets it show every host's. A SQLite file holds only its machine's calls, also
-those recorded under an earlier hostname, and `audit_log` shows them all. `gomcp audit` shows every
-host's calls, and `--host` picks one.
-
-`audit_log` shows the arguments and output of every client's calls on the host, not only its own
-client's: gomcp servers that share a data directory (an HTTP service and the SSH sessions of the same
-user) see each other's calls. A server without `bash` (`--read-only`) withholds the output and errors
-of every call, which may hold sudo output, and the arguments of `bash`, `job_input`, `job_kill`,
-`write_file`, `edit_file`, `wait_for` and `audit_log`, which may hold commands, text typed into a job,
-file contents, a password in a `wait_for` URL or the text another client searched the log for. The
-arguments of the other tools (paths, patterns, unit names) show. Its `audit_log` cannot search for
-text either. gomcp's own state holds the same, so its file tools keep out of it: `read_file`,
-`file_info`, `list_directory`, `find_files`, `search_text` and `wait_for` (and `write_file` and
-`edit_file` with `--disable bash`) refuse paths in its data directory, where background jobs keep
-their commands and terminal output, and its SQLite audit database with the `-wal`, `-shm` and
-`-journal` files, also by another name: through a symlink, a Windows junction or a bind mount, or a
-hard link to the database. A symlink can change between the check of a path and the open, so on
-Linux, macOS and Windows they check each file and directory they open as well, before they read or
-write it, and `write_file` makes a missing directory only in one it checked (elsewhere, and on Linux
-without a readable `/proc`, they check only whether it is the data directory, its `jobs` directory or a
-database file itself). They also refuse the paths that open a file by its number, which name no file
-to compare: `/dev/fd/N`, `/proc/<pid>/fd/N` and macOS's `/.vol`. Searches and listings of the directories above leave them
-out: the data directory and its `jobs` directory also under another name (a bind mount), the database
-files under their own names only, though `search_text` does not read a hard link to one either.
-`find_files` and `search_text` open each directory and file from the directory above it, which they
-checked, and follow no link out of the directory they search. On Windows, a directory or file that a
-file system filter shows from elsewhere (the parts of AppData that a packaged app sees in its own
-folder) cannot be opened that way: they and `write_file` open it by its path instead, after the link
-check, so a link that takes its place in between is followed there (and what it leads to is checked
-once open). `wait_for` with `job`
-still reads the job records there: it tells whether a job of the data directory has ended, its exit
-code and whether it hit its time limit. `--audit-log-details` shows all of it, and lets the file tools in.
-
-This keeps the withheld text from the clients only while gomcp's state is private to the servers
-with `bash`. A server without `bash` knows only its own data directory and audit database: those of
-another gomcp run as the same user are open to its file tools. Either let it share them with the
-full-access server, as servers of one user do by default, or, simplest, give each server a separate
-`--data-dir` and run the one without `bash` as a user of its own. Its `audit_log` then holds only its
-own clients' calls, and the other data directory (mode 0700) is closed to it. The log holds some of
-it too: at `--log-level info` each call's line has up to 512 bytes of its arguments, and a failed
-call's up to 1 KiB of its error. Under systemd that goes to the journal, which a server without
-`bash` reads with `journal` and `wait_for` when it may (`--sudo`, or a user in the `adm` or
-`systemd-journal` group). So does the process table: `list_processes` shows every process's command
-line, as `ps` does, that of a running `bash` call or background job (`bash -lc <command>`) too, and
-the tmux server that runs the jobs keeps the command of the job that started it in its own;
-`service_status` shows those of a unit's processes. A server without `bash` run as a user of its own
-sees only that user's processes in `list_processes` when `/proc` hides the others from it
-(`ProtectProc=invisible` in its systemd unit, or `/proc` mounted with `hidepid=invisible`). That
-does not cover `service_status`, which gets a unit's processes from systemd: to keep both out, run
-that server with `--disable list_processes,service_status`.
-
-SQLite is the default and needs no setup: the database is `<data-dir>/audit.db`, mode 0600.
-The data directory defaults to `~/.local/state/gomcp` for the user gomcp runs as. To keep records
-from many hosts in one place, point every host at PostgreSQL:
-
-```sh
-gomcp serve --audit-db postgres --audit-dsn-file /etc/gomcp/audit-dsn
-# the file holds e.g. postgres://gomcp:secret@db.example.net:5432/gomcp?sslmode=verify-full
-```
-
-The schema is created and migrated on start (with [goose](https://github.com/pressly/goose)).
-`--audit-retention 90d` keeps results for 90 days after completion and preserves outstanding calls.
-Unfinished receipts, including interrupted calls, stay available for inspection. Results recorded by
-older binaries use the original estimate of start time plus tool runtime. Each PostgreSQL host prunes
-its own completed records. `--audit-db off` turns the log off.
-Search it from a shell, as the same user and with the same `--audit-*` settings:
-
-```sh
-gomcp audit                              # the last 24 hours, newest first
-gomcp audit --tool bash --since 7d --grep apt
-gomcp audit --failed                     # failed calls, and calls that never finished
-gomcp audit --host web01                 # one host's calls in a shared database
-gomcp audit --session s1a2b3c4d5e6f      # the calls of one session (stateful mode)
-gomcp audit --id 42                      # one call in full, with its output
-```
-
-#### One PostgreSQL database for several hosts
-
-With one PostgreSQL credential shared by every host, any host can rewrite, delete or forge every
-host's records, or drop the table and stop recording everywhere: an agent with `bash` can read the
-credential its gomcp uses. Give each host a role of its own with only the rights gomcp needs, and
-leave schema changes to an owner role. As a superuser:
+Configure each host with its own database role. A shared credential lets any host use the
+permissions of every other host. The owner handles schema migrations. As a PostgreSQL superuser,
+create the owner and database.
 
 ```sql
 CREATE ROLE gomcp_owner LOGIN PASSWORD '...';
 CREATE DATABASE gomcp OWNER gomcp_owner;
 REVOKE CONNECT ON DATABASE gomcp FROM PUBLIC;
--- before PostgreSQL 15, in the gomcp database (where public belongs to the superuser):
---   REVOKE CREATE ON SCHEMA public FROM PUBLIC; ALTER SCHEMA public OWNER TO gomcp_owner;
+-- Before PostgreSQL 15, connect to gomcp and run:
+-- REVOKE CREATE ON SCHEMA public FROM PUBLIC; ALTER SCHEMA public OWNER TO gomcp_owner;
 ```
 
-Create the schema with the owner's DSN, and again after each gomcp upgrade:
+Run the migration using the owner's DSN initially and after each upgrade.
 
 ```sh
 gomcp audit migrate --audit-db postgres --audit-dsn-file owner-dsn
 ```
 
-`gomcp audit migrate` always migrates, and refuses `--audit-migrate=false` (or a false
-`GOMCP_AUDIT_MIGRATE`); `gomcp audit --audit-migrate=false` checks the schema without changing it,
-as the hosts below do.
-
-Then, for each host, again as a superuser in the gomcp database:
+In the `gomcp` database, create a role for each host. These grants let it insert and read calls
+and update result columns. When upgrading an existing role to schema version 4, grant
+`UPDATE (finished_at)` on `tool_calls` as well. Leave deletion and pruning to the owner unless
+the host needs `--audit-retention`.
 
 ```sql
 CREATE ROLE gomcp_web01 LOGIN PASSWORD '...';
 GRANT CONNECT ON DATABASE gomcp TO gomcp_web01;
-GRANT SELECT ON goose_db_version TO gomcp_web01;      -- check the schema version
-GRANT INSERT, SELECT ON tool_calls TO gomcp_web01;    -- record calls, read them
+GRANT SELECT ON goose_db_version TO gomcp_web01;
+GRANT INSERT, SELECT ON tool_calls TO gomcp_web01;
 GRANT UPDATE (duration_ms, ok, error, output, output_bytes, finished, finished_at) ON tool_calls TO gomcp_web01;
 GRANT USAGE ON SEQUENCE tool_calls_id_seq TO gomcp_web01;
 ```
 
-When upgrading an existing host role to schema version 4, grant `UPDATE (finished_at)` on
-`tool_calls` to that role after migration. Run each host with its own DSN and
-`--audit-migrate=false`, so it never needs to change the schema.
-What these rights allow:
-
-- `INSERT` adds records, also ones that name another host, unless row-level security ties each role
-  to its host (below).
-- `SELECT` is needed to record (gomcp reads back the new record's id, and finds it again to complete
-  it); it also lets the role read every host's records, arguments and output.
-- `UPDATE` on the result columns completes a call's record when the call ends. It lets the role change
-  the output, error, success and completion time of a recorded result. The tool, arguments, host and
-  start time stay fixed. Without row-level security that holds for every host's records.
-- `DELETE` is needed only for `--audit-retention` on the host, and lets the role delete records (every
-  host's, without row-level security). The database owner can use the following query to prune
-  completed results across hosts.
-
-  ```sql
-  DELETE FROM tool_calls
-  WHERE finished
-    AND COALESCE(finished_at, started_at + duration_ms * interval '1 millisecond')
-          < now() - interval '90 days';
-  ```
-
-- The role owns nothing, so it cannot alter or drop the tables.
-
-Row-level security can also limit each role to its own host's records, by the host name gomcp
-records (what `hostname` prints). The owner and superusers are not limited: use them for
-`gomcp audit` across hosts, for migrations and for pruning. As a superuser:
+By default these grants apply across hosts. To restrict each role to its own records, map it to
+the hostname gomcp records and enable row-level security.
 
 ```sql
 CREATE TABLE gomcp_hosts (db_role name PRIMARY KEY, host text NOT NULL);
@@ -513,195 +407,108 @@ CREATE POLICY own_host ON tool_calls
     WITH CHECK (host = (SELECT host FROM gomcp_hosts WHERE db_role = current_user));
 ```
 
-## Install
+The owner can prune completed results across hosts, including records from versions that stored
+only a start time and duration.
 
-Download the archive for your platform from the
-[releases](https://github.com/seanmmitchell/gomcp/releases), or build from source with Go 1.25+:
-
-```sh
-go install github.com/seanmmitchell/gomcp/cmd/gomcp@latest
-# or, in a checkout:
-make build            # bin/gomcp
-make dist             # release archives for every platform into dist/
+```sql
+DELETE FROM tool_calls
+WHERE finished
+  AND COALESCE(finished_at, started_at + duration_ms * interval '1 millisecond')
+        < now() - interval '90 days';
 ```
 
-Release binaries are built for Linux (amd64, arm64, armv7, 386), macOS (amd64, arm64),
-FreeBSD (amd64) and Windows (amd64, arm64). The full tool set targets Linux. On other systems
-the shell and file tools work, and the Linux-specific views either fall back to what is
-available or return an error.
-
-## Use it from Claude Code over SSH (stdio)
-
-With stdio, there is no network port and no token. SSH key authentication is the access control.
-Copy the binary to the machine, then register it:
+Start each host with its own DSN file. With automatic migration disabled, gomcp checks that
+the schema is current. The MCP tool defaults to the local host in a shared database.
+`gomcp audit --host web01` selects one host at the CLI.
 
 ```sh
-scp gomcp my-vm:/usr/local/bin/gomcp          # or ~/bin/gomcp
-claude mcp add my-vm -- ssh -T -o BatchMode=yes my-vm /usr/local/bin/gomcp
+gomcp serve --audit-db postgres --audit-dsn-file /etc/gomcp/audit-dsn --audit-migrate=false
 ```
 
-## Serve HTTP for Open WebUI and other network clients
-
-The HTTP mode serves [streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http)
-at `http://<address>/mcp`. Each request to `/mcp` requires a bearer token.
-The HTTP transport is stateless in both gomcp session modes.
-`/healthz` answers `ok` without a token. While the transport is running, closing the HTTP request cancels its tool call. If the transport
-itself restarts, the execution process can still finish and record the result.
-
-On a systemd machine, the installer in each release archive sets everything up. It creates a token,
-writes the settings, installs the unit, and can add an nftables rule that only lets your clients in:
-
-```sh
-tar xzf gomcp_v0.1.0_linux_amd64.tar.gz && cd gomcp_v0.1.0_linux_amd64
-sudo ./deploy/install.sh --user localadmin --listen 192.0.2.10:8765 --allow 192.0.2.20
-sudo cat /etc/gomcp/token
-```
-
-On a shared host, set `GOMCP_MODE=stateful` in `/etc/gomcp/gomcp.env`. If the service account
-has no writable home, set `GOMCP_WORKSPACE_DIR=/var/lib/gomcp/workspaces` for shell sessions.
-The stock units create `/var/lib/gomcp` for the service account. On a fresh installation with
-no writable home or configured data directory, also set `GOMCP_DATA_DIR=/var/lib/gomcp`.
-On an existing installation, keep its data directory so its jobs and audit history stay available.
-Let active calls and jobs finish, then run `sudo systemctl restart gomcp-calls.service gomcp.service`
-with the stock units.
-Reconnect and call `session_start` once per independent task. With `bash` enabled, use the returned
-workspace for that task's files. Jobs and host services are shared across sessions. When job tools are enabled,
-`job_list` shows the session that started each job (`-` for a job started without a session).
-Use `audit_log` with `in_session` to find one session's calls when auditing is enabled.
-
-Running it again upgrades the binary and unit. It keeps the token, `/etc/gomcp/gomcp.env` (unless
-`--force`) and the firewall. It warns when a group or others could read the kept token, or its
-group is not root, as earlier installs on systemd before 247 let the service user's group read it:
-whoever read it can still use it, so remove `/etc/gomcp/token`, run the installer again and give
-the clients the new token. A firewall written by the installer moves to the port `gomcp.env`
-listens on; a hand-written `/etc/gomcp/gomcp.nft` is kept as is. `--allow` replaces the allow-list
-and `--no-firewall` removes the firewall.
-
-To change the service account, let active calls and background jobs finish, then run
-`sudo systemctl stop gomcp.service gomcp-calls.socket gomcp-calls.service` before reinstalling
-with `--user`. The installer checks the live socket and worker owners before writing any files.
-
-When you upgrade, check the kept `gomcp.env`: `GOMCP_READ_ONLY`, `GOMCP_AUDIT_REQUIRED` and
-`GOMCP_AUDIT_MIGRATE` must be `true` or `false` (or `1`/`0`, `yes`/`no`, `on`/`off`) with no
-comment after the value on the same line (systemd keeps it as part of the value). Older versions
-quietly read another value as the variable's default; gomcp now refuses to start, and the installer
-stops with "gomcp did not start" and the error. Fix the line and run `systemctl restart gomcp`.
-The other booleans (`GOMCP_SUDO`, `GOMCP_AUDIT_LOG_*`) still read another value as false, now with
-a warning in the log.
-
-To do it by hand or try it out:
-
-```sh
-gomcp token > ~/.gomcp-token && chmod 600 ~/.gomcp-token
-gomcp serve --http 192.0.2.10:8765 --token-file ~/.gomcp-token --allowed-hosts 192.0.2.10,mcp-host
-```
-
-Clients send `Authorization: Bearer <token>`. In Open WebUI, add an MCP (streamable HTTP)
-tool server with the URL `http://192.0.2.10:8765/mcp` and bearer authentication using the token.
-
-See [deploy/](deploy) for the systemd unit, its environment file and the firewall
-template. The unit has no sandboxing on purpose: the tools exist to administer the
-machine. It passes the root-only token file to the service through `LoadCredential`
-(systemd 247 or later; on older systemd `install.sh` makes the service user the token's
-owner instead, mode 0400, never readable by a group). `/etc/gomcp/gomcp.env` is root-only
-(0600) too, since systemd reads it as root; every run of the installer sets both files'
-owner and mode again. With a firewall, the installer also adds a drop-in to
-`nftables.service`, so reloading the system firewall does not drop gomcp's table.
+</details>
 
 ## Configuration
 
-Every flag has a matching `GOMCP_*` environment variable. A flag beats its variable.
-A boolean variable takes `true` or `false` (or `1`/`0`, `yes`/`no`, `on`/`off`). Another value
-(a comment after it too) is an error at startup for the variables that turn on a protection
-(`GOMCP_READ_ONLY`, `GOMCP_AUDIT_REQUIRED`, `GOMCP_AUDIT_MIGRATE`), like a bad duration; for the
-others, which grant more, gomcp reads it as false and logs a warning. A flag given on the command
-line replaces its variable, and the error or warning with it.
-`gomcp serve -h` prints the full list. For the token and the audit DSN, a value
-(`GOMCP_TOKEN`) beats a file (`GOMCP_TOKEN_FILE`) when both come from the environment;
-with neither, gomcp reads the `token` and `audit-dsn` credentials systemd passes in
-`$CREDENTIALS_DIRECTORY`. Prefer the files: a secret set in `gomcp.env` is only as private
-as that file (keep it 0600 root:root).
+Run `gomcp serve -h` for every flag, its environment variable and its default. Command-line flags
+override the environment. To get the variable name, capitalize the flag, replace hyphens with
+underscores and add `GOMCP_`. For example, `--wait-timeout 30s` is `GOMCP_WAIT_TIMEOUT=30s`.
 
-| Flag | Variable | Default | |
-| --- | --- | --- | --- |
-| `--http` | `GOMCP_HTTP` | (stdio) | serve HTTP on this address |
-| `--token-file` / `--token` | `GOMCP_TOKEN_FILE` / `GOMCP_TOKEN` | | bearer token (required with `--http`) |
-| `--allowed-hosts` | `GOMCP_ALLOWED_HOSTS` | any | Host header names to accept (DNS rebinding guard); a port is ignored |
-| `--tls-cert`, `--tls-key` | `GOMCP_TLS_CERT`, `GOMCP_TLS_KEY` | | serve HTTPS |
-| `--read-only` | `GOMCP_READ_ONLY` | false | turn off `bash` (and the job tools), `write_file`, `edit_file` |
-| `--disable` | `GOMCP_DISABLE` | | comma-separated tools to turn off |
-| `--wait-hosts` | `GOMCP_WAIT_HOSTS` | this host | comma-separated destinations [`wait_for`](#wait_for) `port` and `url` may reach besides this host: IPs, CIDRs, host names or `*` |
-| `--sudo` | `GOMCP_SUDO` | false | run `journalctl`, `systemctl` and `ss` through `sudo -n` for a full view (under `timeout` when sudo also runs that without a password, so a stopped helper ends with what it started; with a NOPASSWD rule for just the helpers, add `/usr/bin/timeout` to it. Before sudo 1.9.15 gomcp finds out by trying it once per process, and sudo logs a try that needs a password as a failed sudo) |
-| `--shell` | `GOMCP_SHELL` | `bash -lc` | the command `bash` runs commands with |
-| `--timeout`, `--max-timeout` | `GOMCP_TIMEOUT`, `GOMCP_MAX_TIMEOUT` | 15m, 24h | default and longest timeout of a `bash` call |
-| `--background-on-timeout` | `GOMCP_BACKGROUND_ON_TIMEOUT` | false | continue eligible foreground Bash and native tool calls as jobs when the foreground timeout expires |
-| `--wait-timeout`, `--wait-max-timeout` | `GOMCP_WAIT_TIMEOUT`, `GOMCP_WAIT_MAX_TIMEOUT` | 1m, 2h | default and longest `wait_for` timeout |
-| `--job-timeout` | `GOMCP_JOB_TIMEOUT` | 7d | time limit of a background job that sets none; `none` for no limit |
-| `--job-max-timeout` | `GOMCP_JOB_MAX_TIMEOUT` | none | longest limit a job may ask for; `none` lets a job run with no limit (`timeout: -1`) |
-| `--mode` | `GOMCP_MODE` | stateless | `stateful`: agents open [sessions](#stateful-mode-sessions), which keep a workspace, the working directory and exported variables |
-| `--workspace-dir` | `GOMCP_WORKSPACE_DIR` | `~/gomcp-workspaces` | stateful mode: where each session's workspace is created, `<dir>/<id>`; required without a home directory |
-| `--session-idle` | `GOMCP_SESSION_IDLE` | 7d | stateful mode: close a session unused this long (deleting the variables it kept), and forget one closed this long ago; `none` for never. A session keeps the limit of the server that started it |
-| `--max-output` | `GOMCP_MAX_OUTPUT` | 100000 | bytes of text per tool result |
-| `--name` | `GOMCP_NAME` | gomcp | server name reported to clients |
-| `--instructions-extra` | `GOMCP_INSTRUCTIONS_EXTRA` | | site notes added to the host description, e.g. neighbouring services |
-| `--instructions`, `--instructions-file` | `GOMCP_INSTRUCTIONS`, `GOMCP_INSTRUCTIONS_FILE` | generated | replace the host description entirely |
-| `--log-level` | `GOMCP_LOG_LEVEL` | info | logs go to stderr, one line per tool call |
-| `--data-dir` | `GOMCP_DATA_DIR` | `~/.local/state/gomcp` | background jobs and the SQLite audit database |
-| `--job-backend` | `GOMCP_JOB_BACKEND` | auto | `tmux`, `pipe`, or `auto` (tmux when installed) |
-| `--tmux-socket` | `GOMCP_TMUX_SOCKET` | gomcp | the tmux server (`tmux -L`) jobs run on |
-| `--audit-db` | `GOMCP_AUDIT_DB` | sqlite | `sqlite`, `postgres` or `off` |
-| `--audit-dsn-file` / `--audit-dsn` | `GOMCP_AUDIT_DSN_FILE` / `GOMCP_AUDIT_DSN` | `<data-dir>/audit.db` | SQLite file or PostgreSQL URL |
-| `--audit-retention` | `GOMCP_AUDIT_RETENTION` | keep all | delete completed results older than this, e.g. `90d` (in a shared PostgreSQL database, only this host's) |
-| `--audit-output` | `GOMCP_AUDIT_OUTPUT` | 65536 | bytes of each call's output to store; 0 stores none |
-| `--audit-required` | `GOMCP_AUDIT_REQUIRED` | false | refuse every tool call but `audit_log` whose start cannot be recorded, instead of running it unrecorded |
-| `--audit-log-all-hosts` | `GOMCP_AUDIT_LOG_ALL_HOSTS` | false | let `audit_log` show every host's calls in a shared database, not only this host's |
-| `--audit-log-details` | `GOMCP_AUDIT_LOG_DETAILS` | false | let `audit_log` show output, errors and arguments on a server without `bash` (`--read-only`), which withholds them, and its file tools open the data directory (with the variables sessions exported) and audit database; in stateful mode `session_list` then shows sessions' directories and variable names |
-| `--audit-migrate` | `GOMCP_AUDIT_MIGRATE` | true | create and upgrade the audit schema on start; `false` only checks it, and creates no table (a role without DDL rights) |
+| To configure | Flags | Default behavior |
+| --- | --- | --- |
+| Transport and authentication | `--http`, `--token-file`, `--token`, `--allowed-hosts`, `--tls-cert`, `--tls-key` | Stdio. HTTP requires a token and accepts any Host header unless restricted. |
+| Available tools | `--read-only`, `--disable`, `--sudo`, `--wait-hosts` | Shell enabled. Inspection helpers run as the service user. Network waits target this host. |
+| Foreground commands | `--shell`, `--timeout`, `--max-timeout`, `--background-on-timeout` | Uses `bash -lc` when available. Foreground timeout is 15 minutes, capped at 24 hours. Handoff is opt-in. |
+| Waits | `--wait-timeout`, `--wait-max-timeout` | Wait up to 1 minute, capped at 2 hours. |
+| Jobs | `--job-backend`, `--tmux-socket`, `--job-timeout`, `--job-max-timeout` | Prefer tmux on socket `gomcp`. Jobs default to 7 days and can request an unlimited runtime. |
+| Sessions | `--mode`, `--workspace-dir`, `--session-idle` | Stateless. Stateful sessions use `~/gomcp-workspaces` and expire after 7 idle days. |
+| State and audit storage | `--data-dir`, `--audit-db`, `--audit-dsn-file`, `--audit-dsn`, `--audit-migrate` | Local SQLite with automatic migrations. Also supports PostgreSQL or `off`. |
+| Audit policy | `--audit-required`, `--audit-retention`, `--audit-output`, `--audit-log-all-hosts`, `--audit-log-details` | Best-effort recording, unlimited retention, up to 65,536 output bytes per call. |
+| Client instructions | `--name`, `--instructions`, `--instructions-file`, `--instructions-extra` | Report the name `gomcp` and describe the host, resources and service account on connection. |
+| Results and logs | `--max-output`, `--log-level` | Use a 100,000-byte content budget per result and log at `info` on stderr. Truncation markers can add bytes. |
 
-`--read-only`, or disabling `bash`, also turns off the job tools.
+An absolute `XDG_STATE_HOME` puts state in `$XDG_STATE_HOME/gomcp`. Otherwise gomcp uses
+`~/.local/state/gomcp` on Unix or `%LocalAppData%/gomcp` on Windows. Give the
+service user a private directory. On Unix, gomcp checks ownership, permissions and links before
+using its state, audit database and session workspaces. A service account without a home or
+state directory needs an explicit `--data-dir`.
 
-The data directory must be private. gomcp creates it and its `jobs` directory mode 0700 when
-the SQLite audit database or the job tools use them, and refuses to start if either is a
-symlink, belongs to another user or can be written by group or others, or if `audit.db` is a
-symlink, another user's or open to group or others. The directories above it, up to your home
-directory, must belong to you or root and not be writable by others, unless they have the
-sticky bit like `/tmp` (group-writable is fine only when the group is your own private group,
-which gomcp cannot check, and on Linux only without an ACL). Symlinks on the way, in the path or
-in what they point to, must belong to you or root, and the directories that hold them, or that a
-`..` in what they point to goes back up from, must pass the same checks, as must the directories
-above them. These owner and mode
-checks are Unix-only; the error says what to fix. `serve` needs a data directory even with
-both off, since `wait_for` reads job records there: with no home directory (no
-`$XDG_STATE_HOME`, `$HOME` or entry in the user database), or with an empty `--data-dir`,
-gomcp asks for `--data-dir` instead of falling back to a shared directory such as `/tmp`.
-In stateful mode the same checks apply to `<data-dir>/sessions` and, on a server with `bash`, to
-the workspace directory: another user who could write to it could swap a session's workspace for one
-of their own.
+With `--sudo`, gomcp uses `sudo -n` for `journalctl`, `systemctl` and `ss`. Limit passwordless
+sudo rules to the inspection commands and arguments the service needs. If sudo permits the
+`timeout` wrapper, gomcp uses it to stop the helper and its descendants. If the wrapper is
+unavailable or sudo refuses it, gomcp runs the authorized helper directly.
 
-Other commands:
+Prefer credential files for the bearer token and PostgreSQL DSN. For values from the environment,
+a direct value takes precedence over a file. With neither set, gomcp reads the corresponding
+`token` or `audit-dsn` credential from systemd.
 
-```sh
-gomcp audit [--tool t] [--host h] [--session s] [--since 24h] [--grep x] [--failed] [--id n]   # search the audit log
-gomcp audit migrate                         # create or upgrade the audit schema (as its owner)
-gomcp tools [--read-only] [--disable x,y]   # which tools a configuration serves
-gomcp token                                 # a random 256-bit token
-gomcp version
-```
+### Systemd installation and upgrades
+
+Edit `/etc/gomcp/gomcp.env` to configure an installed service. Unix release archives include
+the [example environment file](https://github.com/seanmmitchell/gomcp/blob/dev/deploy/systemd/gomcp.env.example)
+and [systemd units](https://github.com/seanmmitchell/gomcp/tree/dev/deploy/systemd) under `deploy/systemd/`.
+Let active calls and jobs finish before restarting the worker to apply changes.
+
+<details>
+<summary>Shared hosts, upgrades and custom units</summary>
+
+- **Shared host.** Set `GOMCP_MODE=stateful` for per-task workspaces. If the account has no
+  writable home, set `GOMCP_WORKSPACE_DIR=/var/lib/gomcp/workspaces`. On a fresh install with
+  no configured data directory, set `GOMCP_DATA_DIR=/var/lib/gomcp` as well. The stock units
+  create `/var/lib/gomcp`. On an existing install, keep the data directory that contains the
+  jobs and audit history.
+- **Upgrade.** Rerun `deploy/install.sh` from the new release. It retains the token, environment
+  file and firewall. `--force` replaces the environment file, `--allow` replaces the allow-list
+  and `--no-firewall` removes the firewall. An installer-managed firewall follows the configured
+  port. If the installer warns that an older token may have been readable by others, remove
+  `/etc/gomcp/token`, rerun the installer and update clients with the replacement token.
+- **Configuration changes.** Use `true` or `false` for boolean environment values, with comments
+  on separate lines. Invalid `GOMCP_READ_ONLY`, `GOMCP_AUDIT_REQUIRED` or `GOMCP_AUDIT_MIGRATE`
+  values prevent startup. After work finishes, run
+  `sudo systemctl restart gomcp-calls.service gomcp.service` with the stock units.
+- **New service account.** After work finishes, run
+  `sudo systemctl stop gomcp.service gomcp-calls.socket gomcp-calls.service` before reinstalling
+  with `--user`.
+- **Credentials.** On systemd 247 and later, `LoadCredential` supplies the token from a root-only
+  file. On older systemd the installer gives the service user ownership and mode 0400.
+  The environment file is root-only (0600).
+- **Custom units.** By default a modified unit keeps its worker in the transport's control group.
+  To use the separate worker, give both units matching OS restrictions, credentials, tool and audit
+  settings, then explicitly set `GOMCP_CALL_SOCKET=/run/gomcp-calls/worker.sock` in both services.
+
+</details>
 
 ## Development
 
 ```sh
 make test     # go test -race ./...
-make lint     # gofmt, go mod tidy, go vet
+make lint     # formatting, module tidiness and go vet
+make dist     # build release archives and SHA256SUMS
 make help
 ```
 
-Pull requests target `dev`, the default branch, and are squash-merged; `main` only
-receives release merges from `dev`, and every release is a `v*` tag on `main`.
-CI runs the tests on Linux, macOS and Windows, plus govulncheck, shellcheck and
-a cross-build of every release platform, and must pass before a merge.
-[docs/releasing.md](docs/releasing.md) covers the branch rules and how to cut a release;
-the [release workflow](.github/workflows/release.yml) publishes the archives and `SHA256SUMS`.
+Open pull requests against `dev`. CI tests Linux, macOS and Windows and cross-builds the release
+platforms. Releases come from version tags on `main`. See the [release guide](docs/releasing.md)
+for branch rules and the release process.
 
 ## License
 
