@@ -27,9 +27,11 @@ or report an unsupported operation. [Installation and configuration](../README.m
 2. Send `tools/list` to obtain the tool names, descriptions, input schemas and annotations for
    this instance. The catalog contains up to 20 tools in stateless mode and 23 in stateful mode.
    Shell choice, platform, timeouts, enabled tools and audit settings can affect the descriptions.
+   The network policy also affects the advertised reach and `openWorldHint` of `wait_for`.
 3. Send `tools/call` with the advertised `name` and an `arguments` object. An ordinary successful
    call returns a text content item. Tool execution errors use the MCP tool-error result.
-   An unknown tool or malformed call can be rejected by the protocol before execution.
+   With auditing enabled, a call rejected before dispatch for an unknown tool or invalid
+   arguments produces a failed audit record. [Rejected calls](tools/audit_log.md#result-and-behavior)
 
 For example, after initialization a client can check host health in either mode.
 
@@ -88,6 +90,10 @@ idle limit is seven days and is enforced while a stateful server uses that direc
 | Immediate background job | A job ID. Windows runs shell jobs with pipes. Unix can also use tmux. Native background tools publish their result at completion. |
 | Foreground call with timeout handoff | A completed inline result if it finishes in time, otherwise a job ID when an extension is allowed. A handed-off shell command keeps its original closed stdin and uses pipes. |
 | Condition wait | Elapsed time and the observation that satisfied the condition, or a tool error at timeout. Monitoring a job with `wait_for` leaves that job running if the wait expires. |
+
+Shell and native tool calls can supply a short `title` when starting a job or handing one
+off. The launch reply, [job list](tools/job_list.md) and output header show the saved title.
+Clients can repeat it alongside the job ID so a pending read identifies the work.
 
 Use [job_output](tools/job_output.md) to collect results, [job_input](tools/job_input.md) for
 interactive input and [job_kill](tools/job_kill.md) to signal a job. Immediate background jobs

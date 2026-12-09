@@ -191,8 +191,9 @@ occurrences with or without the literal whitespace around the query. Pass `true`
 require the supplied padding or `false` to search with the query padding removed. With
 `false`, searching for `DONE` still finds a line containing ` DONE `. Spaces inside a
 pattern, regex escapes such as `\s`, and whitespace-only searches keep their meaning.
-On a completed job line, both `beat 40$` and `beat 40\s` match before or at the line ending.
-An explicit `\r\n` matches a CRLF ending. Unterminated prompts have no line ending.
+When `wait_for` watches a job, both `beat 40$` and `beat 40\s` can match the same
+completed line. An explicit `\r\n` matches a CRLF ending. For `job_output` and
+`job_input`, the regex runs on a terminal-cleaned window where CRLF becomes LF.
 
 `--wait-mode` (`GOMCP_WAIT_MODE`) controls where port and URL waits can connect. Set the
 comma-separated list for `allow` or `block` with `--wait-targets` (`GOMCP_WAIT_TARGETS`).
@@ -210,7 +211,8 @@ gomcp serve --wait-mode block --wait-targets 169.254.169.254,fd00:ec2::254
 ```
 
 The deprecated `--wait-hosts` and `GOMCP_WAIT_HOSTS` still work. A legacy list alone selects
-`allow`. An explicit mode takes precedence, and `--wait-targets=` clears inherited targets.
+`allow`. When migrating that list to `--wait-targets`, also set `--wait-mode allow` to keep
+the same reach. An explicit mode takes precedence, and `--wait-targets=` clears inherited targets.
 The policy applies to the connection and each redirect. DNS lookups can leave the host even
 when the connection is refused. [Network policy details](docs/tools/wait_for.md#network-policy)
 

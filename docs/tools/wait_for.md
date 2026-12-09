@@ -34,12 +34,22 @@ normally watch newly written lines. A job pattern requires `job_output` and leav
 cursor alone. A job wait without a pattern succeeds on completion even if the job exited nonzero.
 
 For a file pattern, each poll reads the newest 8 MiB of unread data and skips a line cut by
-that boundary. This limit also applies to the first poll with `existing: true`. Job patterns
-scan the entire selected range but skip individual lines longer than 8 MiB.
+that boundary. This limit also applies to the first poll with `existing: true`. A missing
+file can appear during the wait. If the service account lacks permission to inspect the path
+or read a file for a pattern, the wait returns the permission error.
+
+Job patterns scan the selected range, skipping individual lines longer than 8 MiB.
+They match terminal-cleaned lines both with and without their LF or CRLF ending, so
+`ready$` and `ready\s` can match the same completed line. A growing prompt can match
+before a newline arrives. With `existing: true`, the scan includes output returned at
+launch, even after the job has exited.
 
 Success reports the elapsed time, check count and last observation. A timeout is a tool error
-and leaves the watched job running. A job ending before a requested match, a malformed regex
-or a blocked destination can fail earlier.
+and leaves the watched job running. When a new-output wait skipped earlier job output,
+a miss reports that and suggests `existing: true`. If the job ends before a match, the
+error includes the job state, the pattern and a terminal-cleaned excerpt from the final
+512 bytes of the log, when available. A malformed regex or a blocked destination can
+also fail before the deadline.
 
 With `background: true`, the returned ID identifies the wait itself. If the job has a deadline,
 the launch reply gives its expiry. The condition uses `timeout` or, if omitted, `--wait-timeout`.
@@ -51,14 +61,15 @@ its extended deadline, subject to `--wait-max-timeout` and the job maximum.
 
 `--wait-mode` (`GOMCP_WAIT_MODE`) accepts four case-insensitive values.
 
-- `local` (default) permits loopback and addresses on active interfaces, including virtual
-  IPs bound to those interfaces. With a scoped IPv6 destination such as `[fe80::1%eth0]:22`,
-  the named interface must be up and have that address. The server validates any configured
-  targets at startup and warns that they are unused.
+- `local` (default) permits loopback, unscoped unspecified addresses (`0.0.0.0` and `::`)
+  and addresses on active interfaces, including virtual IPs. With a scoped IPv6 destination
+  such as `[fe80::1%eth0]:22`, the named interface must be up and have that address.
+  The server validates any configured targets at startup and warns that they are unused.
 - `allow` adds the IPs, CIDRs and hostnames in `--wait-targets` (`GOMCP_WAIT_TARGETS`).
   A listed hostname permits every address it resolves to. Matching ignores ASCII letter case
   and preserves a trailing dot. Use the ASCII IDNA form for internationalized URL hostnames.
-  A wildcard (`*`) permits any destination.
+  A wildcard (`*`) permits any destination. For an unlisted name, the server tries only
+  the resolved addresses permitted by the policy.
 - `block` permits every address except the listed IPs and CIDRs, including when a listed
   address belongs to this host. If any address in a DNS answer is blocked, the entire name
   is refused before dialing. A hostname or `*` in the block list fails startup.
@@ -78,6 +89,12 @@ off-host connections.
 
 ```json
 {"file":"notes/status.txt","pattern":"^ready$","existing":true,"timeout":15}
+```
+
+To find a marker the job may already have printed, use the job ID returned at launch.
+
+```json
+{"job":7,"pattern":"^ready$","existing":true,"timeout":15}
 ```
 
 [Application specification](../application.md) · [Tool index](../../README.md#tools)

@@ -19,13 +19,16 @@ Read a job's output stream or capture its visible terminal. Available when `bash
 ## Result and behavior
 
 Both stream and screen headers show the saved launch title when available, even if a caller
-omits the title or supplies a different one.
+omits the title or supplies a different one. gomcp collapses whitespace in a title to
+single spaces and clips long titles after 100 bytes with an omission marker. An ID alone
+also works for jobs created before titles were supported.
 
 Stream results include job state, the requested byte range, the next offset and terminal-cleaned
 output. Each poll reads at most the newest `4 × max_bytes` raw bytes in the range. The regex
-runs on that window before display clipping. A successful read advances the shared cursor to
-the observed end, even if bytes were skipped. An explicit offset can reread output, but an
-older offset alone cannot recover a prefix outside the window. To look for a historical line,
+runs on that window before display clipping. CRLF becomes LF during terminal cleanup.
+Use `(?m)^ready$` to match a whole line anywhere in the window. A successful read advances
+the shared cursor to the observed end, even if bytes were skipped. An explicit offset can
+reread output within the window. To look for a historical line,
 use [wait_for](wait_for.md) with `job`, `pattern` and `existing: true`.
 
 A regex wait can reach its deadline without a match. Screen mode returns the current tmux pane
@@ -37,7 +40,7 @@ pane produces a tool error.
 Use the ID of your own job in place of the sample ID.
 
 ```json
-{"id":3,"offset":0,"max_bytes":4096}
+{"id":3,"title":"Build the project","offset":0,"max_bytes":4096}
 ```
 
 [Application specification](../application.md) · [Tool index](../../README.md#tools)

@@ -26,7 +26,11 @@ its ID and the next cursor.
 
 An `id` lookup ignores `since` and `limit`. The host, tool, session, failure and text filters
 still apply. A filtered-out record produces the same error as a missing one. Failed-call
-searches include unfinished receipts.
+searches include unfinished receipts and calls rejected before dispatch. A rejected call
+records the requested tool name and a reason (`unknown tool` or `invalid tool arguments`).
+Its arguments and the SDK validation message are omitted. In stateful mode, the record
+includes the session ID only if the arguments contain one unambiguous, well-formed
+top-level `session` field.
 
 An unknown record ID, disallowed host, invalid cursor or unavailable text search produces an
 error. Servers without `bash` redact sensitive arguments, output and errors unless
