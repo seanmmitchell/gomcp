@@ -38,8 +38,8 @@ lint: ## check formatting, go.mod tidiness and run go vet
 fmt: ## format the Go code
 	gofmt -w cmd internal
 
-# Each archive holds the binary, the README, the license and deploy/, so
-# `sudo ./deploy/install.sh` works straight from the extracted directory.
+# Ship the specifications linked by the README on every platform. Unix
+# archives also include deploy/ for installation from the extracted directory.
 dist: ## build release archives and SHA256SUMS for every platform into dist/
 	rm -rf dist && mkdir -p dist
 	@set -e; for p in $(PLATFORMS); do \
@@ -49,7 +49,7 @@ dist: ## build release archives and SHA256SUMS for every platform into dist/
 		echo "  $$name"; \
 		mkdir -p "dist/$$name"; \
 		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch GOARM=$$arm $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o "dist/$$name/gomcp$$ext" ./cmd/gomcp; \
-		cp README.md LICENSE "dist/$$name/"; \
+		cp -R README.md LICENSE docs "dist/$$name/"; \
 		if [ "$$os" = windows ]; then \
 			(cd dist && zip -qr "$$name.zip" "$$name"); \
 		else \
