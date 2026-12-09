@@ -110,11 +110,17 @@ type Config struct {
 	Calls *Calls `json:"-"`
 	// Forward hands accepted tools to their execution process. Nil runs them here.
 	Forward func(context.Context, Invocation) (string, error) `json:"-"`
-	// WaitHosts are the destinations wait_for port and url may connect to
-	// besides this host (loopback and its own addresses): IP addresses,
-	// CIDRs, host names (allowed whatever they resolve to) or "*" for any.
-	// CheckWaitHosts validates them.
-	WaitHosts []string
+	// WaitMode says where wait_for port and url may connect: WaitModeLocal
+	// (the default, and what "" means) is this host only (loopback and its
+	// own addresses), WaitModeAllow adds WaitTargets, WaitModeBlock allows
+	// all but WaitTargets and WaitModeOpen allows any. CheckWaitRules
+	// validates the two together; WaitMode is set by --wait-mode.
+	WaitMode WaitMode
+	// WaitTargets are the destinations WaitModeAllow lets wait_for port and
+	// url reach, or WaitModeBlock keeps them from: IP addresses, CIDRs, host
+	// names (in allow, allowed whatever they resolve to) or "*".
+	// CheckWaitRules validates them for a mode; CheckWaitTargets alone.
+	WaitTargets []string
 	// Mode is ModeStateless (the default: every call stands alone) or
 	// ModeStateful: agents open a session with session_start and pass its
 	// id to every other tool; the session has a workspace directory and

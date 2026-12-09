@@ -37,10 +37,10 @@ type waitIn struct {
 }
 
 func (r *registry) addWait() {
-	// An invalid WaitHosts makes every port and url wait fail (gomcp
-	// serve and tools reject it at startup with CheckWaitHosts).
+	// An invalid mode or targets make every port and url wait fail
+	// (gomcp serve and tools reject it at startup with CheckWaitRules).
 	reach, open := "", false
-	if pol, err := newNetPolicy(r.cfg.WaitHosts); err == nil {
+	if pol, err := newNetPolicy(r.cfg.WaitMode, r.cfg.WaitTargets); err == nil {
 		reach, open = " "+pol.reach(), pol.openWorld()
 	}
 	const title = "Wait for a condition"
@@ -88,7 +88,7 @@ func (r *registry) waitFor(ctx context.Context, in waitIn) (string, error) {
 	)
 	var pol *netPolicy
 	if in.Port != "" || in.URL != "" {
-		if pol, err = newNetPolicy(r.cfg.WaitHosts); err != nil {
+		if pol, err = newNetPolicy(r.cfg.WaitMode, r.cfg.WaitTargets); err != nil {
 			return "", err
 		}
 	}
@@ -308,7 +308,7 @@ func waitURL(in waitIn, pol *netPolicy) (waitCheck, string, error) {
 			if b := asBlocked(err); b != nil {
 				if redirected {
 					// The server chose the destination: not named.
-					return false, "", &blockedError{redirect: true}
+					return false, "", &blockedError{redirect: true, mode: pol.mode}
 				}
 				return false, "", b
 			}

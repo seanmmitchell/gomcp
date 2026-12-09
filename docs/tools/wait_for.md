@@ -39,14 +39,40 @@ scan the entire selected range but skip individual lines longer than 8 MiB.
 
 Success reports the elapsed time, check count and last observation. A timeout is a tool error
 and leaves the watched job running. A job ending before a requested match, a malformed regex
-or a blocked destination can fail earlier. Port and URL waits default to local addresses.
-`--wait-hosts` extends the allowed destinations, including on redirects.
+or a blocked destination can fail earlier.
 
 With `background: true`, the returned ID identifies the wait itself. If the job has a deadline,
 the launch reply gives its expiry. The condition uses `timeout` or, if omitted, `--wait-timeout`.
 With default settings, a condition that remains unmet times out after 60 seconds even though
 the job has a seven-day runtime limit. A foreground wait that hands off can continue until
 its extended deadline, subject to `--wait-max-timeout` and the job maximum.
+
+## Network policy
+
+`--wait-mode` (`GOMCP_WAIT_MODE`) accepts four case-insensitive values.
+
+- `local` (default) permits loopback and addresses on active interfaces, including virtual
+  IPs bound to those interfaces. With a scoped IPv6 destination such as `[fe80::1%eth0]:22`,
+  the named interface must be up and have that address. The server validates any configured
+  targets at startup and warns that they are unused.
+- `allow` adds the IPs, CIDRs and hostnames in `--wait-targets` (`GOMCP_WAIT_TARGETS`).
+  A listed hostname permits every address it resolves to. Matching ignores ASCII letter case
+  and preserves a trailing dot. Use the ASCII IDNA form for internationalized URL hostnames.
+  A wildcard (`*`) permits any destination.
+- `block` permits every address except the listed IPs and CIDRs, including when a listed
+  address belongs to this host. If any address in a DNS answer is blocked, the entire name
+  is refused before dialing. A hostname or `*` in the block list fails startup.
+- `open` permits any destination and skips target validation.
+
+Separate targets with commas. Address rules apply across interfaces, so a rule with an IPv6
+zone is invalid. A hostname ending in an all-numeric label also fails validation. The deprecated
+`--wait-hosts` (`GOMCP_WAIT_HOSTS`) supplies the list when the new setting is absent and
+selects `allow` if the mode was omitted. An explicit `--wait-targets=` clears an inherited list.
+
+The policy applies after name resolution, at connection time and on each HTTP redirect.
+DNS queries can leave the host even when the connection is refused. URL waits ignore
+environment proxy settings. The tool advertises `openWorldHint` when the policy permits
+off-host connections.
 
 ## Example arguments
 

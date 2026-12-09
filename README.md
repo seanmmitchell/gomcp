@@ -194,10 +194,25 @@ pattern, regex escapes such as `\s`, and whitespace-only searches keep their mea
 On a completed job line, both `beat 40$` and `beat 40\s` match before or at the line ending.
 An explicit `\r\n` matches a CRLF ending. Unterminated prompts have no line ending.
 
-Port and URL waits can connect to loopback and this host's active interface addresses by default.
-`--wait-hosts` allows additional IPs, CIDRs or hostnames. Hostnames permit the addresses they
-resolve to, and `*` permits any destination. DNS lookups can leave the host even when a connection
-is refused. The destination check applies on connection and on each redirect.
+`--wait-mode` (`GOMCP_WAIT_MODE`) controls where port and URL waits can connect. Set the
+comma-separated list for `allow` or `block` with `--wait-targets` (`GOMCP_WAIT_TARGETS`).
+
+| Mode | Reachable destinations |
+| --- | --- |
+| `local` (default) | Loopback and this host's active interface addresses. |
+| `allow` | Local addresses plus listed IPs, CIDRs or hostnames. A listed hostname permits all its addresses. `*` permits any destination. |
+| `block` | Any address outside the listed IPs and CIDRs. A blocked address takes precedence even on this host. A hostname is refused if any of its addresses is blocked. |
+| `open` | Any destination. |
+
+```sh
+gomcp serve --wait-mode allow --wait-targets 192.0.2.0/24,db.example.com
+gomcp serve --wait-mode block --wait-targets 169.254.169.254,fd00:ec2::254
+```
+
+The deprecated `--wait-hosts` and `GOMCP_WAIT_HOSTS` still work. A legacy list alone selects
+`allow`. An explicit mode takes precedence, and `--wait-targets=` clears inherited targets.
+The policy applies to the connection and each redirect. DNS lookups can leave the host even
+when the connection is refused. [Network policy details](docs/tools/wait_for.md#network-policy)
 
 ### Sessions and audit history
 
@@ -457,7 +472,7 @@ underscores and add `GOMCP_`. For example, `--wait-timeout 30s` is `GOMCP_WAIT_T
 | To configure | Flags | Default behavior |
 | --- | --- | --- |
 | Transport and authentication | `--http`, `--token-file`, `--token`, `--allowed-hosts`, `--tls-cert`, `--tls-key` | Stdio. HTTP requires a token and accepts any Host header unless restricted. |
-| Available tools | `--read-only`, `--disable`, `--sudo`, `--wait-hosts` | Shell enabled. Inspection helpers run as the service user. Network waits target this host. |
+| Available tools | `--read-only`, `--disable`, `--sudo`, `--wait-mode`, `--wait-targets` | Shell enabled. Inspection helpers run as the service user. Network waits target this host. |
 | Foreground commands | `--shell`, `--timeout`, `--max-timeout`, `--background-on-timeout` | Uses `bash -lc` when available. Foreground timeout is 15 minutes, capped at 24 hours. Handoff is opt-in. |
 | Waits | `--wait-timeout`, `--wait-max-timeout` | Wait up to 1 minute, capped at 2 hours. |
 | Jobs | `--job-backend`, `--tmux-socket`, `--job-timeout`, `--job-max-timeout` | Prefer tmux on socket `gomcp`. Jobs default to 7 days and can request an unlimited runtime. |

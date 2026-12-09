@@ -54,7 +54,7 @@ sudo. A client that can reach a shell-enabled server can act as that OS user.
 | `--read-only` | Removes `bash`, `job_*`, `write_file`, `edit_file` and `session_close`. Read-only tools advertise `readOnlyHint`. |
 | `--disable <names>` | Omits named tools. Disabling `bash` also removes all four job tools. Stateful mode requires its session-management tools and rejects attempts to disable them individually with this flag. |
 | `--audit-db off` | Removes `audit_log` and turns off audit receipts and receipt-based call recovery. |
-| `--wait-hosts` | Extends the default loopback and active local-interface destination policy for `wait_for` port and URL checks. Redirected connections are subject to the same policy. |
+| `--wait-mode`, `--wait-targets` | Port and URL waits default to this host (`local`). Use `allow` to add destinations, `block` to exclude addresses or ranges, or `open` to permit any destination. The policy also applies on redirects. [Network policy](tools/wait_for.md#network-policy) |
 
 The HTTP token grants access to all tools exposed by that instance. Sessions and job IDs are
 shared within a server's state, so clients that need different privileges require separate OS
