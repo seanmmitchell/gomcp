@@ -1,9 +1,11 @@
 package tools
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -45,8 +47,53 @@ func TestReadmeToolDescriptions(t *testing.T) {
 		if !strings.Contains(doc, row) {
 			t.Errorf("README needs the tools/list description for %s:\n%s", tool.Name, tool.Description)
 		}
-		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(path))); err != nil {
+		spec, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(path)))
+		if err != nil {
 			t.Errorf("specification for %s: %v", tool.Name, err)
+			continue
 		}
+		t.Run(tool.Name, func(t *testing.T) {
+			checkSpecParameters(t, string(spec), tool.InputSchema)
+		})
+	}
+}
+
+func checkSpecParameters(t *testing.T, spec string, inputSchema any) {
+	t.Helper()
+	var schema struct {
+		Properties map[string]json.RawMessage
+		Required   []string
+	}
+	if err := json.Unmarshal(mustJSON(t, inputSchema), &schema); err != nil {
+		t.Fatal(err)
+	}
+
+	_, arguments, ok := strings.Cut(spec, "## Arguments\n")
+	if !ok {
+		t.Fatal("missing Arguments section")
+	}
+	arguments, _, _ = strings.Cut(arguments, "\n## ")
+	// Argument rows have four columns: name, JSON type, required and meaning.
+	for line := range strings.SplitSeq(arguments, "\n") {
+		if !strings.HasPrefix(line, "| `") {
+			continue
+		}
+		columns := strings.SplitN(line, " | ", 4)
+		if len(columns) != 4 {
+			t.Fatalf("malformed argument row: %s", line)
+		}
+		name := strings.Trim(strings.TrimPrefix(columns[0], "| "), "`")
+		if _, ok := schema.Properties[name]; !ok {
+			t.Errorf("unexpected or duplicate argument %q", name)
+			continue
+		}
+		delete(schema.Properties, name)
+		required := columns[2] == "Yes" || columns[2] == "Stateful only"
+		if required != slices.Contains(schema.Required, name) {
+			t.Errorf("incorrect required field for %q: %s", name, columns[2])
+		}
+	}
+	for name := range schema.Properties {
+		t.Errorf("missing argument %q", name)
 	}
 }

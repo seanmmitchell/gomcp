@@ -16,7 +16,9 @@ Inspect local interfaces, routes, DNS configuration and sockets. Available in st
 
 The report starts with the hostname and interface addresses, link state, MTU and MAC address
 where available. Route, DNS and socket sections depend on the OS and installed helpers.
-Listening sockets can include process owners when the service account can see them.
+When `ss` or a compatible `netstat` is available, listening sockets can include process owners.
+The generic `netstat -an` fallback can also include established connections in `listening` mode
+and omit owners.
 
 An unknown `sockets` value is an error. A missing helper can leave a section absent or marked
 unavailable while the rest of the report succeeds.

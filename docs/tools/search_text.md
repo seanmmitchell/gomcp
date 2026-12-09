@@ -8,7 +8,7 @@ Find matching lines in a file or across a directory tree. Available in stateless
 | --- | --- | --- | --- |
 | `pattern` | string | Yes | Nonempty RE2 regular expression, or text when `literal` is true. |
 | `path` | string | No | File or directory to search. Defaults to the session working directory or service user's home. |
-| `glob` | string | No | Restrict files by base name, such as `*.go`. |
+| `glob` | string | No | During a directory search, restrict files by base name, such as `*.go`. An explicitly named regular file is searched regardless of its name. |
 | `ignore_case` | boolean | No | Match without regard to case. Defaults to false. |
 | `literal` | boolean | No | Treat `pattern` as literal text. Defaults to false. |
 | `max_results` | integer | No | Maximum matching lines. Defaults to 200, capped at 100,000. |
@@ -23,8 +23,11 @@ Returns `path:line: text` matches with 1-based line numbers and a summary. By de
 search is case-sensitive. Recursive searches skip binary files, files over 32 MiB, special
 files and protected paths. A single explicitly requested file over 32 MiB produces an error.
 
-An empty pattern, invalid regular expression or malformed glob fails the call. The summary
-indicates when the output budget or match limit stopped the search.
+Matching uses the whole scanned line. The display keeps its first 300 bytes on a UTF-8 boundary
+and adds a marker when clipped, so the matching text can fall outside the displayed excerpt.
+If a line exceeds the 1 MiB scanner limit, the rest of that file goes unsearched and the file
+counts as skipped. An empty pattern, invalid regular expression or malformed glob fails the call.
+The summary reports when the output budget or match limit stops the search.
 
 With `background: true`, the initial result is a job ID. Read the completed report or diagnostic
 with [job_output](job_output.md).

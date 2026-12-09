@@ -38,7 +38,8 @@ claude mcp add my-vm -- ssh -T -o BatchMode=yes my-vm ./gomcp
 
 On a Linux host with systemd, run the installer from the extracted release directory. Replace
 `localadmin` with the service account, `192.0.2.10` with the server's address and `192.0.2.20`
-with the client's address. The installer generates a token and `--allow` restricts the port to that client.
+with the client's address. The installer generates a token. Its `--allow` rule permits loopback
+and the specified client addresses on that port.
 
 ```sh
 sudo ./deploy/install.sh --user localadmin --listen 192.0.2.10:8765 --allow 192.0.2.20
@@ -68,8 +69,8 @@ Connect the client to `http://127.0.0.1:8765/mcp`. To serve HTTPS directly, set 
 ## Tools
 
 When a client connects, gomcp reports the host OS, CPU count, RAM, disk space, user and sudo access.
-Each tool returns plain text. Results default to 100,000 bytes, with the middle omitted when
-necessary. Run `gomcp tools` to see which tools your configuration enables.
+Each tool returns plain text with a default content budget of 100,000 bytes. Clipped results
+can include an omission marker. Run `gomcp tools` to see which tools your configuration enables.
 
 The linked tool names open their specifications. The descriptions below reproduce the MCP
 `tools/list` text for a stateful server with `bash -lc`, SQLite auditing, all tools enabled
@@ -113,7 +114,8 @@ directory of a shell-enabled session. On Windows the file tools accept local pat
 In-place writes preserve the file's identity, ownership and links. Existing readers may see
 partial updates, and a crash can leave mixed content. After a failed replacement, gomcp tries to
 restore the old content and reports if restoration failed. A failed append reports how much it
-added. `edit_file` checks for concurrent changes before writing.
+added. Permission or close errors can occur after the bytes were written. Inspect the file
+before repeating a write or append. `edit_file` checks for concurrent changes before writing.
 
 Kernel files and FUSE mounts that refuse in-place writes can require truncation, so a failed
 write can leave a short file. On macOS and FreeBSD the FUSE fallback requires `bash` to be enabled.
@@ -161,10 +163,10 @@ Choose exactly one condition. Each also accepts `timeout` (seconds), `background
 | Choose one parameter | Condition | Additional parameters |
 | --- | --- | --- |
 | `service` | A systemd unit reaches the requested state. | `state` defaults to `active`. |
-| `port` | A TCP port accepts connections. A bare port uses loopback. | `closed` waits for the port to stop accepting connections. |
+| `port` | A TCP port accepts connections. A bare port uses loopback. | `closed` waits for a refused connection. |
 | `url` | An HTTP GET returns a matching response (any 2xx by default). | `status` selects a status code, `contains` matches body text, and `insecure` accepts an unverified TLS certificate. |
 | `file` | A file exists, or a line in the file matches a regular expression. | `pattern` watches new lines. `existing` includes earlier lines. |
-| `journal` | A new journal entry for a systemd unit matches a regular expression. | `pattern` is required. |
+| `journal` | A unit's journal message matches a regular expression. The first poll includes a brief lookback. | `pattern` is required. |
 | `job` | A job ends, or its output matches a regular expression. | `pattern` watches new output and requires `job_output`. `existing` includes earlier output. |
 
 For example, `{"job":3,"pattern":"ready","existing":true,"timeout":30}` checks the job's
@@ -232,17 +234,21 @@ the service user's home. A server with `--read-only` closes sessions by idle exp
 ## Background jobs
 
 For a long or interactive command, call `bash` with `{"command":"make build","background":true}`.
-Read the returned ID with `job_output`. To wait for a prompt, pass a regular expression as
-`wait_for` to `job_output`. Use `job_input` to answer and `job_kill` to stop the process group.
+Check the launch reply for a prompt. It includes initial output and advances the job's read
+position. To wait for a later prompt, pass the job ID and a `wait_for` expression to
+`job_output`. Use `job_input` to answer and `job_kill` to stop the job.
 
-Shell jobs use tmux when available. Run the attach command shown by `job_list` as the service
+On Unix, shell jobs use tmux when available unless the pipe backend is selected. Windows uses
+the pipe backend. For tmux jobs, run the attach command shown by `job_list` as the service
 user. For example, `tmux -L gomcp attach -t '=gomcp-3'` attaches to job 3 on the default socket.
 Detach with `Ctrl-b d`. The pipe backend captures output and accepts lines of input without a terminal.
-Job records and logs live under `<data-dir>/jobs`. gomcp retains the 50 most recent finished jobs.
+Job records and logs live under `<data-dir>/jobs`. When a job starts, gomcp prunes older jobs
+that it can confirm have finished, keeping the 50 most recent finished jobs at that check.
 
 Commands started with `background: true` default to seven days. Set `timeout` in seconds or use
-`-1` to request no limit. `--job-max-timeout` caps the total runtime. A running `gomcp serve`
-checks for overdue jobs every minute and sends TERM, then KILL after ten seconds.
+`-1` to request no limit. `--job-max-timeout` caps the total runtime. A shell-enabled `gomcp serve` checks for overdue jobs every minute.
+On Unix it sends TERM and escalates to KILL after ten seconds if needed. On Windows it tries
+to stop the process tree and falls back to stopping the parent if that fails.
 
 ### Continue a foreground command at its timeout
 
@@ -271,9 +277,10 @@ on completion. Background execution needs the job tools. A `wait_for` handoff al
 
 ### Recovering after an MCP server restart
 
-With auditing enabled, an accepted call can finish in its execution process after the transport
-restarts. Closing a stdio connection also leaves accepted work running. Explicit MCP cancellation
-or closing an HTTP request on a live transport cancels its call.
+With auditing enabled, a call accepted by the execution worker can finish after a transport
+restart or stdio disconnect. `guest_health`, `audit_log` and `session_list` run in the transport
+itself. To cancel active work, send an MCP cancellation on its stdio connection or close the
+original HTTP request while the transport is running.
 
 1. Reconnect to the same host, data directory and audit database. Call `guest_health` to see
    active calls and jobs. Use `session_list` to recover a stateful session's ID.
@@ -306,7 +313,8 @@ The MCP tool searches the last seven days by default. It returns 50 matches per 
 without a result shows `RUNNING` while its execution process is alive, `INTERRUPTED` when it
 has exited, or `UNFINISHED` when gomcp cannot determine its state.
 
-Auditing is best effort by default. Set `--audit-required` to refuse calls whose start cannot be
+The server must open its configured audit database to start. Once running, it records calls on
+a best-effort basis by default. Set `--audit-required` to refuse calls whose start cannot be
 recorded. The `audit_log` tool remains available to inspect the database. `--audit-retention 90d`
 prunes completed calls 90 days after completion and keeps unfinished receipts.
 
@@ -418,7 +426,7 @@ underscores and add `GOMCP_`. For example, `--wait-timeout 30s` is `GOMCP_WAIT_T
 | State and audit storage | `--data-dir`, `--audit-db`, `--audit-dsn-file`, `--audit-dsn`, `--audit-migrate` | Local SQLite with automatic migrations. Also supports PostgreSQL or `off`. |
 | Audit policy | `--audit-required`, `--audit-retention`, `--audit-output`, `--audit-log-all-hosts`, `--audit-log-details` | Best-effort recording, unlimited retention, up to 65,536 output bytes per call. |
 | Client instructions | `--name`, `--instructions`, `--instructions-file`, `--instructions-extra` | Report the name `gomcp` and describe the host, resources and service account on connection. |
-| Results and logs | `--max-output`, `--log-level` | Return up to 100,000 bytes per tool result and log at `info` on stderr. |
+| Results and logs | `--max-output`, `--log-level` | Use a 100,000-byte content budget per result and log at `info` on stderr. Truncation markers can add bytes. |
 
 An absolute `XDG_STATE_HOME` puts state in `$XDG_STATE_HOME/gomcp`. Otherwise gomcp uses
 `~/.local/state/gomcp` on Unix or `%LocalAppData%/gomcp` on Windows. Give the

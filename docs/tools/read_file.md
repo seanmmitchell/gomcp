@@ -17,8 +17,9 @@ Read a range of lines from a regular text file. Available in stateless and state
 ## Result and behavior
 
 Returns the lines as text. A partial result identifies the range and gives the next offset
-when more lines remain. A very long line may be truncated to fit the output budget. An empty
-file returns `(empty file)`.
+when more lines remain. A very long line may be truncated to fit the output budget. The tool
+emits LF after each returned line, including a final unterminated line, and replaces invalid
+UTF-8. An empty file returns `(empty file)`.
 
 A missing or unreadable path, a directory, a special file, a binary-looking file, or an offset
 past the end of a nonempty file produces an error. Offsets count lines, unlike the byte offsets

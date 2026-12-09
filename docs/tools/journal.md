@@ -10,7 +10,7 @@ Read recent system logs under the service account's access policy. Available in 
 | `lines` | integer | No | Most recent entries. Defaults to 100, capped at 10,000. |
 | `since` | string | No | Start of the journal time window, such as `1 hour ago`. |
 | `until` | string | No | End of the time window in the same format as `since`. |
-| `priority` | string | No | Minimum severity to include, from `emerg` (0) through `debug` (7). |
+| `priority` | string | No | Severity threshold from `emerg` (0) through `debug` (7), or a range such as `err..warning`. |
 | `grep` | string | No | Regular expression to match against messages. |
 | `boot` | boolean | No | Limit the query to the current boot. Defaults to false. |
 | `kernel` | boolean | No | Return kernel messages. Defaults to false. |
@@ -25,9 +25,10 @@ With `journalctl`, the result contains the most recent matching entries in short
 An empty match is a successful result. An invalid unit, priority or regular expression is an
 error. A helper timeout asks the caller to narrow the query.
 
-Without `journalctl`, gomcp reads the tail of `/var/log/syslog` or `/var/log/messages`. The
-fallback can filter by unit text and regular expression and limit the lines. Time windows,
-priority, boot and kernel filters require journald. Inaccessible or missing logs produce an error.
+Without `journalctl`, gomcp searches the last 16 MiB of `/var/log/syslog` or `/var/log/messages`.
+It applies `unit` as a substring, `grep` as a regex, and `lines` as a count. The call succeeds
+with a note even when it ignores `since`, `until`, `priority`, `boot` or `kernel`. Inaccessible
+or missing logs produce an error.
 
 With `background: true`, the initial result is a job ID. Read the completed report or diagnostic
 with [job_output](job_output.md).

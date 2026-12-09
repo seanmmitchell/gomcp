@@ -14,8 +14,9 @@ Signal a job's process group and optionally discard the job record. Available wh
 ## Result and behavior
 
 Returns the signal action and observed state. A process can handle a signal and keep running.
-On Windows the backend ends the process tree. A finished job can have its record and output
-removed without sending a signal.
+On Windows every supported signal requests forceful termination of the process tree. If that
+fails, gomcp attempts to stop the parent alone, so descendants can survive. A finished job
+can have its record and output removed without sending a signal.
 
 An invalid signal or unknown ID is an error. gomcp refuses to signal a process whose ownership
 it cannot verify. With `remove`, it can discard an unverifiable pipe job's record without touching

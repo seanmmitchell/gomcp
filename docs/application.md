@@ -39,8 +39,9 @@ For example, after initialization a client can check host health in either mode.
 
 The example in each [tool specification](../README.md#tools) supplies just the `arguments` object.
 For tools available in both modes, examples use stateless arguments. Add the open `session` ID
-when required by the stateful schema. Results default to 100,000 bytes. Long output can omit
-its middle. A tool with its own limit or cursor documents how to retrieve additional results.
+when required by the stateful schema. The default output budget is 100,000 bytes. Clipping can
+retain the beginning and end with an omission marker between them, so the returned text can
+exceed the budget. Individual tools document their limits and cursors.
 
 ## Access and tool availability
 
@@ -82,33 +83,39 @@ idle limit is seven days and is enforced while a stateful server uses that direc
 | Call type | What the client receives |
 | --- | --- |
 | Foreground shell | Combined output and exit code, or a timeout notice. Default deadline is 15 minutes, capped at 24 hours. |
-| Immediate background job | A job ID. Shell jobs use tmux when available or a pipe backend. Native background tools publish their result at completion. |
-| Foreground call with timeout handoff | A completed inline result if it finishes in time, otherwise a job ID when an extension is allowed. The command continues from its original execution. |
+| Immediate background job | A job ID. Windows runs shell jobs with pipes. Unix can also use tmux. Native background tools publish their result at completion. |
+| Foreground call with timeout handoff | A completed inline result if it finishes in time, otherwise a job ID when an extension is allowed. A handed-off shell command keeps its original closed stdin and uses pipes. |
 | Condition wait | Elapsed time and the observation that satisfied the condition, or a tool error at timeout. Monitoring a job with `wait_for` leaves that job running if the wait expires. |
 
 Use [job_output](tools/job_output.md) to collect results, [job_input](tools/job_input.md) for
 interactive input and [job_kill](tools/job_kill.md) to signal a job. Immediate jobs default to
 seven days. The configured job maximum bounds requests for extra time. [Handoff limits](../README.md#continue-a-foreground-command-at-its-timeout)
 
-On a live HTTP transport, closing the request cancels its call. A separate cancellation request
-on a stateless HTTP connection cannot target it. With auditing enabled, an accepted call can
-finish in its execution process after a transport restart or stdio disconnect. Reconnect to
-the same state and audit store to find its result. gomcp never replays an interrupted command.
+On HTTP, cancel an active call by closing its original request. A cancellation notification on
+a separate HTTP request cannot target it. On stdio, an explicit MCP cancellation can stop an
+active call. With auditing enabled, a call accepted by the worker can finish after the transport
+restarts or the stdio client disconnects. `guest_health`, `audit_log` and `session_list` run in
+the transport itself. Reconnect to the same state and audit store to inspect the receipt before
+retrying. gomcp never replays an interrupted command.
 
 ## Storage and audit
 
 | State | Location and lifetime |
 | --- | --- |
-| Jobs and output | `<data-dir>/jobs`. The most recent 50 finished jobs are retained. |
+| Jobs and output | `<data-dir>/jobs`. At job launch, gomcp prunes older records beyond the most recent 50 confirmed finished jobs. Jobs of unknown state are retained. |
 | Sessions | `<data-dir>/sessions`. Exported values can include credentials. Shell workspaces default to `~/gomcp-workspaces/<id>`. |
 | Audit database | SQLite at `<data-dir>/audit.db` by default. PostgreSQL can collect records from multiple hosts. Completed records are retained unless a retention period is configured. |
 
 An audit receipt records a call's start, identity and arguments, then its outcome, duration and
 retained output. A record without a result can appear as `RUNNING`, `INTERRUPTED` or `UNFINISHED`.
-Recording is best effort by default. With `--audit-required`, a call whose start cannot be
-recorded is refused. `audit_log` remains available and is itself recorded at completion.
+Startup requires the configured audit database to open successfully. After startup, call recording
+is best effort by default. With `--audit-required`, gomcp refuses a call whose start cannot be
+recorded. `audit_log` remains available and is itself recorded at completion. Combining
+`--audit-required` with `--audit-db off` is a startup error.
 
 Servers without shell access restrict reads of their own private state, withhold output and
 sensitive arguments in audit results and disable audit text searches. `--audit-log-details`
-enables those details. A shared PostgreSQL store defaults to the current host for the MCP tool.
+enables full audit queries and lets the file tools access this server's data directory, SQLite
+database and its sidecar files with the service account's permissions. On a shared PostgreSQL
+store, the MCP tool defaults to the current host.
 [Audit queries and deployment options](../README.md#audit-log)

@@ -17,7 +17,8 @@ Look up installed package names and versions. Available in stateless and statefu
 
 Returns package names and versions sorted by name, with a summary of matches. gomcp prefers
 the native package manager and can try dpkg-query, rpm, pacman, apk or Homebrew.
-An empty filter selects all installed packages. No matches produce an empty result set with a summary.
+The report uses one manager's inventory. An empty filter selects all packages in that inventory.
+Packages installed through a different manager may be absent. An empty match still returns a summary.
 
 A malformed glob or the absence of a working supported package manager is an error.
 

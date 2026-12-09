@@ -17,7 +17,9 @@ client and topic. Detail lookup adds workspace, directory, names of exported or 
 and associated jobs where permitted. Variable values are never displayed.
 
 Without shell access, directory and environment details are withheld unless audit details are
-enabled. An empty listing succeeds. A malformed or unknown detail ID returns an error.
+enabled. Once cleanup finishes, a closed record can expire when the session's idle limit has
+elapsed since closure. A session created with `--session-idle none` keeps its closed record.
+An empty listing succeeds. A malformed or unknown detail ID returns an error.
 
 ## Example arguments
 

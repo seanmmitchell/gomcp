@@ -9,13 +9,13 @@ Wait until a host condition is true, a matching line appears, or a job finishes.
 | `service` | string | One of six | Systemd unit to watch. |
 | `state` | string | No | Desired active state for `service`. Defaults to `active`. |
 | `port` | string | One of six | TCP port string from `1` to `65535`, or `host:port`. A bare port uses `127.0.0.1`. |
-| `closed` | boolean | No | With `port`, wait for it to stop accepting connections. Defaults to false. |
+| `closed` | boolean | No | With `port`, succeed on a refused connection. A DNS failure, timeout or unreachable host does not establish closure. Defaults to false. |
 | `url` | string | One of six | HTTP or HTTPS URL to request with GET. |
-| `status` | integer | No | Required HTTP status for `url`. Defaults to any 2xx response. |
+| `status` | integer | No | Required HTTP status for `url`. Defaults to any 2xx response. An explicit 3xx status checks the redirect response itself. |
 | `contains` | string | No | Literal substring required in the first 1 MiB of the URL response body. |
 | `insecure` | boolean | No | Skip TLS certificate verification for this URL wait. Defaults to false. |
-| `file` | string | One of six | Path to watch for existence or a matching line. |
-| `journal` | string | One of six | Systemd unit whose new journal entries must match `pattern`. |
+| `file` | string | One of six | Path to watch. An existence check can match a directory. A line pattern requires a regular file. |
+| `journal` | string | One of six | Systemd unit whose messages must match `pattern`. The initial lookback starts about one second before the wait, rounded down to a whole second. Later queries follow the journal cursor. |
 | `pattern` | string | With `journal` | Regular expression matched against a line in `file`, `journal` or job output. Required with `journal`. |
 | `existing` | boolean | No | With `file` or `job` and `pattern`, also consider earlier lines. Defaults to false. |
 | `job` | integer | One of six | Positive job ID. Wait for completion, or for output when `pattern` is supplied. |
@@ -30,6 +30,10 @@ Supply exactly one of `service`, `port`, `url`, `file`, `journal` or `job`. For 
 and a status code form one condition. A journal wait requires a pattern. File and job patterns
 normally watch newly written lines. A job pattern requires `job_output` and leaves its read
 cursor alone. A job wait without a pattern succeeds on completion even if the job exited nonzero.
+
+For a file pattern, each poll reads the newest 8 MiB of unread data and skips a line cut by
+that boundary. This limit also applies to the first poll with `existing: true`. Job patterns
+scan the entire selected range but skip individual lines longer than 8 MiB.
 
 Success reports the elapsed time, check count and last observation. A timeout is a tool error
 and leaves the watched job running. A job ending before a requested match, a malformed regex

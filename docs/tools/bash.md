@@ -19,8 +19,12 @@ Foreground calls combine stdout and stderr and end with the numeric exit code or
 notice. A command that exits nonzero still returns a normal shell result. An empty command or
 a shell that cannot be started produces a tool error. Foreground stdin is closed.
 
-Immediate background execution returns a job ID and initial output. An eligible timeout handoff
-returns the ID of the same running command. A handed-off command retains closed stdin.
+Immediate background execution returns a job ID and reads the initial output, advancing the
+job's shared cursor. Check this reply for any prompt before waiting for more output. An
+eligible timeout handoff returns the ID of the same command. It uses pipes and retains closed
+stdin. An immediate shell job can start even when `job_output` is disabled. Reading more
+output through MCP requires that tool.
+
 Stateful foreground POSIX shells can keep directory and exported environment changes. Job-local
 changes stay with the job. See [background jobs](../../README.md#background-jobs) for handoff
 tiers, process-group handling and job limits.

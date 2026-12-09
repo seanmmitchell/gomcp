@@ -23,7 +23,8 @@ previous end of the log and advances the job's output cursor.
 The pipe backend needs its owning execution process and open stdin. It supports text, Enter,
 `C-c` and `C-d`. Other special keys require tmux. Finished jobs, invalid keys, closed stdin or
 an unverifiable job state can produce errors. Input may already have reached the program if a
-later key fails.
+later key fails. If a pipe write times out while stdin is full, the pending write can still
+finish when the program reads. Check the job's output before resending the same input.
 
 ## Example arguments
 

@@ -16,12 +16,14 @@ Inspect a service or list services matching a state. Available in stateless and 
 
 ## Result and behavior
 
-With a name, the report includes available unit properties and recent status output. An inactive
-unit is a valid result. A missing unit or invalid unit name returns an error. Without a name,
-systemd returns a table of matching loaded services and a count.
+With systemd and a unit name, the report includes available unit properties and recent status
+output. An inactive unit is a valid result. A missing unit is an error. Without a name,
+systemd returns a table of matching loaded services and a count. Invalid unit names fail
+validation before either backend runs.
 
 On hosts without systemd, gomcp tries `service --status-all` or `service <name> status` and
-reports its output and exit code. The state and journal-line options apply to the systemd path.
+reports its output and exit code, including a nonzero exit from the helper. The state and
+journal-line options apply to the systemd path.
 
 With `background: true`, the initial result is a job ID. Read the completed report or diagnostic
 with [job_output](job_output.md).

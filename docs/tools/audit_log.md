@@ -7,7 +7,7 @@ Query recorded calls and retrieve the retained result of a particular call. Avai
 | Name | JSON type | Required | Meaning |
 | --- | --- | --- | --- |
 | `id` | integer | No | Look up one audit record by numeric ID. Omit to list matches. |
-| `tool` | string | No | Restrict the list to calls of this tool. |
+| `tool` | string | No | Match calls of this tool, including on ID lookups. |
 | `since` | string | No | Look back this far from the current query, such as `30m`, `24h` or `7d` (default). |
 | `failed` | boolean | No | Include only failed or unfinished calls. Defaults to false. |
 | `contains` | string | No | Substring in arguments, errors or output. Maximum 512 bytes. Requires access to audit details. |
@@ -19,9 +19,13 @@ Query recorded calls and retrieve the retained result of a particular call. Avai
 
 ## Result and behavior
 
-List results are newest first. A footer gives an exclusive cursor when older matches remain.
-If a whole row exceeds the output budget, the result can consist of record IDs alone. Use
-`id` to read a single record, including retained output and errors where permitted. Failed-call
+List results are ordered by descending record ID. Repeat the same filters with the footer's
+`before_id` to continue. Each page evaluates `since` relative to its request time. A record can
+age out or finish between pages. If a row exceeds the output budget, the tool can return just
+its ID and the next cursor.
+
+An `id` lookup ignores `since` and `limit`. The host, tool, session, failure and text filters
+still apply. A filtered-out record produces the same error as a missing one. Failed-call
 searches include unfinished receipts.
 
 An unknown record ID, disallowed host, invalid cursor or unavailable text search produces an

@@ -6,7 +6,7 @@ Check the host and the amount of work gomcp is handling in one call. Available i
 
 | Name | JSON type | Required | Meaning |
 | --- | --- | --- | --- |
-| `session` | string | No (stateful only) | Open session ID for attributing this check. Omit for a host-wide check without a session. |
+| `session` | string | No (stateful only) | Attribute the call to this open session. Health metrics remain host-wide. |
 
 ## Result and behavior
 

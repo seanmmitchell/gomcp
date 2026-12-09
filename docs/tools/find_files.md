@@ -8,7 +8,7 @@ Find entries below a directory by name, type or depth. Available in stateless an
 | --- | --- | --- | --- |
 | `path` | string | No | Directory to search. Defaults to the session working directory or service user's home. |
 | `name` | string | No | Glob matched against the base name of each entry, such as `*.conf`. |
-| `type` | string | No | Restrict matches to `file`, `dir` or `symlink`. Omit for all types. |
+| `type` | string | No | Restrict matches to `file`, `dir` or `symlink` (aliases `f`, `d`, `l`). Omit for all types. |
 | `max_depth` | integer | No | Maximum levels below the starting directory. Omission or zero permits unlimited depth. |
 | `ignore_case` | boolean | No | Compare base names case-insensitively. Defaults to false. |
 | `limit` | integer | No | Maximum results. Defaults to 500, capped at 100,000. |
@@ -20,7 +20,8 @@ Find entries below a directory by name, type or depth. Available in stateless an
 ## Result and behavior
 
 Returns matching paths in traversal order and a summary. The starting directory itself is
-excluded. Symlink entries can match but the recursive walk does not follow them. The walk skips
+excluded. A symlink supplied as the starting directory is followed. Below it, symlinks can
+match as entries and the walk skips their targets. The walk also skips
 pseudo-filesystems such as `/proc`, `/sys` and `/dev` when encountered below the start.
 
 The summary identifies skipped unreadable entries and whether the result count or output budget

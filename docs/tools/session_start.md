@@ -6,7 +6,7 @@ Open a session for a named task and obtain its ID. Available in stateful mode, i
 
 | Name | JSON type | Required | Meaning |
 | --- | --- | --- | --- |
-| `topic` | string | Yes | Short, nonempty description of the task. Whitespace is normalized and the stored label is clipped to 200 bytes. |
+| `topic` | string | Yes | Short, nonempty description of the task. Whitespace is normalized. Long labels keep a UTF-8 prefix of up to 200 bytes followed by a truncation marker. |
 | `session` | string | No | Accepted for clients that pass a session on every call. A new ID is always allocated. |
 
 ## Result and behavior
