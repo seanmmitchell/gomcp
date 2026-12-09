@@ -25,9 +25,12 @@ eligible timeout handoff returns the ID of the same command. It uses pipes and r
 stdin. An immediate shell job can start even when `job_output` is disabled. Reading more
 output through MCP requires that tool.
 
-Stateful foreground POSIX shells can keep directory and exported environment changes. Job-local
-changes stay with the job. See [background jobs](../../README.md#background-jobs) for handoff
-tiers, process-group handling and job limits.
+In stateful mode, a completed foreground call can save its directory and exported variables
+when `bash`, `sh`, `dash` or `ash` takes the command through `-c` (for example, `bash -lc`).
+With other shells, including `ksh`, directory and environment changes last for one call.
+Background jobs inherit the session's shell state and keep later changes to themselves.
+See [background jobs](../../README.md#background-jobs) for handoff tiers, process-group handling
+and job limits.
 
 ## Example arguments
 

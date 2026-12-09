@@ -70,8 +70,10 @@ network shares, mapped network drives and device paths.
 In `--mode stateful`, [session_start](tools/session_start.md) allocates an ID. It is required
 on subsequent calls except for `guest_health`, `session_start` and `session_list`. With shell
 access, each session owns a workspace and resolves relative paths against its working directory.
-Completed foreground POSIX shell calls can carry forward a directory and exported scalar values.
-A one-off `cwd` override leaves the session directory in place. A background job inherits a snapshot.
+Completed foreground calls can save the working directory and exported scalar variables when
+`bash`, `sh`, `dash` or `ash` takes the command through `-c`. Other shells start each call
+in the session directory. A one-off `cwd` override leaves the session directory in place.
+A background job inherits a snapshot.
 
 Session records survive transport restarts under `<data-dir>/sessions`. Closing or expiring a
 session discards saved environment values. Cleanup removes an empty, owned workspace when it
@@ -88,8 +90,9 @@ idle limit is seven days and is enforced while a stateful server uses that direc
 | Condition wait | Elapsed time and the observation that satisfied the condition, or a tool error at timeout. Monitoring a job with `wait_for` leaves that job running if the wait expires. |
 
 Use [job_output](tools/job_output.md) to collect results, [job_input](tools/job_input.md) for
-interactive input and [job_kill](tools/job_kill.md) to signal a job. Immediate jobs default to
-seven days. The configured job maximum bounds requests for extra time. [Handoff limits](../README.md#continue-a-foreground-command-at-its-timeout)
+interactive input and [job_kill](tools/job_kill.md) to signal a job. Immediate background jobs
+have a seven-day runtime limit by default. A `wait_for` started this way still times out after one minute
+by default if the condition remains unmet. The configured job maximum bounds requests for extra time. [Handoff limits](../README.md#continue-a-foreground-command-at-its-timeout)
 
 On HTTP, cancel an active call by closing its original request. A cancellation notification on
 a separate HTTP request cannot target it. On stdio, an explicit MCP cancellation can stop an

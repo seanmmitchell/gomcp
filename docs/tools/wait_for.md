@@ -38,8 +38,13 @@ scan the entire selected range but skip individual lines longer than 8 MiB.
 Success reports the elapsed time, check count and last observation. A timeout is a tool error
 and leaves the watched job running. A job ending before a requested match, a malformed regex
 or a blocked destination can fail earlier. Port and URL waits default to local addresses.
-`--wait-hosts` extends the allowed destinations, including on redirects. In background mode,
-the returned ID identifies the wait itself.
+`--wait-hosts` extends the allowed destinations, including on redirects.
+
+With `background: true`, the returned ID identifies the wait itself. If the job has a deadline,
+the launch reply gives its expiry. The condition uses `timeout` or, if omitted, `--wait-timeout`.
+With default settings, a condition that remains unmet times out after 60 seconds even though
+the job has a seven-day runtime limit. A foreground wait that hands off can continue until
+its extended deadline, subject to `--wait-max-timeout` and the job maximum.
 
 ## Example arguments
 

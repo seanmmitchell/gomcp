@@ -196,14 +196,15 @@ Disabling `bash` individually also disables the job tools. Read-only tools adver
 
 ## Stateful mode: sessions
 
-By default each shell call starts fresh. Start gomcp with `--mode stateful` to keep a working
-directory and exported environment variables across calls.
+By default each shell call starts fresh. With `--mode stateful`, gomcp can save the working
+directory and exported variables between calls when `bash`, `sh`, `dash` or `ash` takes the
+command through `-c`, as in `bash -lc`.
 
 1. Call `session_start` with a topic, such as `{"topic":"build the API"}`. With `bash` enabled,
    the session starts in a private workspace under `~/gomcp-workspaces/<id>`.
-2. Pass the returned ID as `session` on subsequent calls. A completed foreground POSIX shell can
-   carry `cd`, `export` and `unset` into the next call. Use `cwd` for a one-off working directory.
-   A background job inherits a snapshot and keeps its later changes to itself.
+2. Pass the returned ID as `session` on subsequent calls. A completed foreground call in a
+   supported shell can carry `cd`, `export` and `unset` into the next call. Use `cwd` for a
+   one-off working directory. A background job inherits a snapshot of the session's shell state.
 3. Call `session_close` when finished. It deletes saved variables, including their values.
    Files you created and running jobs survive. Idle sessions expire after seven days by default.
 
@@ -217,8 +218,9 @@ and private data directories when clients need separate permissions.
 Each call still starts a new shell. Only the working directory and exported scalar variables with
 values persist. Functions, aliases, shell options, traps and umask last for one call. An `exec`,
 a killed shell or a command's own `EXIT` trap followed by `exit` can prevent state from being
-saved. With a non-POSIX shell, calls start in the session directory each time. On Windows,
-persistent shell state requires an MSYS2 or Cygwin shell such as Git Bash.
+saved. Other shells, including `ksh` and PowerShell, start each call in the session directory
+and discard shell changes afterward. On Windows, use a supported MSYS2 or Cygwin shell such
+as Git Bash for persistence.
 
 Sessions live under `<data-dir>/sessions` and survive restarts. Exported values, which may include
 tokens, are stored in private files (0600 on Unix). Concurrent updates from separate server
@@ -272,8 +274,10 @@ descendants directly. To bound a privileged command, run it under `sudo timeout 
 File reads, searches, waits and host queries with the background parameters in the tool tables
 also support handoff. For example, send `{"path":".","pattern":"build failed","background":true}`
 to `search_text`, then use `job_output` for the results. These tools make their results available
-on completion. Background execution needs the job tools. A `wait_for` handoff also respects
-`--wait-max-timeout`, and external helpers retain their own time limits.
+on completion. Background execution needs the job tools. With `background: true`, `wait_for`
+keeps its condition timeout (one minute by default), even if the job has a later expiry.
+A foreground wait that hands off can extend up to `--wait-max-timeout`. External helpers
+retain their own time limits.
 
 ### Recovering after an MCP server restart
 
@@ -434,8 +438,10 @@ service user a private directory. On Unix, gomcp checks ownership, permissions a
 using its state, audit database and session workspaces. A service account without a home or
 state directory needs an explicit `--data-dir`.
 
-`--sudo` runs `journalctl`, `systemctl` and `ss` through passwordless `sudo -n`. If the sudoers
-rule permits only these helpers, also allow `/usr/bin/timeout` to bound their runtime.
+With `--sudo`, gomcp uses `sudo -n` for `journalctl`, `systemctl` and `ss`. Limit passwordless
+sudo rules to the inspection commands and arguments the service needs. If sudo permits the
+`timeout` wrapper, gomcp uses it to stop the helper and its descendants. If the wrapper is
+unavailable or sudo refuses it, gomcp runs the authorized helper directly.
 
 Prefer credential files for the bearer token and PostgreSQL DSN. For values from the environment,
 a direct value takes precedence over a file. With neither set, gomcp reads the corresponding
@@ -443,8 +449,9 @@ a direct value takes precedence over a file. With neither set, gomcp reads the c
 
 ### Systemd installation and upgrades
 
-Edit `/etc/gomcp/gomcp.env` to configure an installed service. See the
-[example environment file](deploy/systemd/gomcp.env.example) and [systemd units](deploy/systemd).
+Edit `/etc/gomcp/gomcp.env` to configure an installed service. Unix release archives include
+the [example environment file](https://github.com/seanmmitchell/gomcp/blob/dev/deploy/systemd/gomcp.env.example)
+and [systemd units](https://github.com/seanmmitchell/gomcp/tree/dev/deploy/systemd) under `deploy/systemd/`.
 Let active calls and jobs finish before restarting the worker to apply changes.
 
 <details>
