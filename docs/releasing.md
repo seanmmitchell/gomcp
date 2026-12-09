@@ -34,8 +34,10 @@ Required checks on both branches: `Lint, vulnerabilities, release build`,
 `Test (ubuntu-latest)`, `Test (macos-latest)`, `Test (windows-latest)` (all
 from [`ci.yml`](https://github.com/seanmmitchell/gomcp/blob/dev/.github/workflows/ci.yml)), `No DO NOT MERGE label` (from
 [`do-not-merge.yml`](https://github.com/seanmmitchell/gomcp/blob/dev/.github/workflows/do-not-merge.yml)),
-`Socket Security: Pull Request Alerts` and `GitGuardian Security Checks`.
-`No DO NOT MERGE label` fails while the pull request has the `DO NOT MERGE`
+`Socket Security: Pull Request Alerts`, `GitGuardian Security Checks` and
+`Agent docs` (from [`agent-checks.yml`](https://github.com/seanmmitchell/gomcp/blob/dev/.github/workflows/agent-checks.yml)).
+`dev` also requires `PR evidence` from the same workflow; it is skipped on the
+`dev` to `main` release pull request. `No DO NOT MERGE label` fails while the pull request has the `DO NOT MERGE`
 label and passes again when the label is removed, so the label blocks a
 merge into either branch. A required check is matched by name: after
 renaming a CI job or changing the test matrix, update both JSON files and

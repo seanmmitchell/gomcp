@@ -558,9 +558,10 @@ make dist     # build release archives and SHA256SUMS
 make help
 ```
 
-Open pull requests against `dev`. CI tests Linux, macOS and Windows and cross-builds the release
-platforms. Releases come from version tags on `main`. See the [release guide](docs/releasing.md)
-for branch rules and the release process.
+Open pull requests against `dev`. [CONTRIBUTING.md](CONTRIBUTING.md) covers review before
+pushing and screenshots, and [LLM.md](LLM.md) is the guide for coding agents. CI tests Linux,
+macOS and Windows and cross-builds the release platforms. Releases come from version tags on
+`main`. See the [release guide](docs/releasing.md) for branch rules and the release process.
 
 ## License
 

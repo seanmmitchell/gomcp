@@ -12,3 +12,10 @@ coverage.*
 *.token
 .DS_Store
 *.log
+
+# agent local state (shared skills and agents under .claude/ are tracked)
+.claude/worktrees/
+.claude/settings.local.json
+
+# screenshots and recordings for PR review: attach them to the PR, never commit them
+/.evidence/
