@@ -260,7 +260,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.workspaceDir, "workspace-dir", "GOMCP_WORKSPACE_DIR", "", "stateful mode: directory each session's workspace is created in, <dir>/<session id> (default ~/gomcp-workspaces)")
 	str(&o.waitMode, "wait-mode", "GOMCP_WAIT_MODE", string(tools.WaitModeLocal), "where wait_for port and url may connect: local (this host only), allow (this host and --wait-targets), block (any host but --wait-targets) or open (any host)")
 	str(&o.waitTargets, "wait-targets", "GOMCP_WAIT_TARGETS", "", "comma-separated destinations wait_for port and url may reach (allow) or not reach (block): IP addresses, CIDRs, host names, or * for any (allow only)")
-	fs.StringVar(&o.waitAlias, "wait-hosts", "", "deprecated alias of --wait-targets (used when --wait-targets is empty)")
+	str(&o.waitAlias, "wait-hosts", "GOMCP_WAIT_HOSTS", "", "deprecated alias used when neither --wait-targets nor GOMCP_WAIT_TARGETS is set")
 	str(&o.logLevel, "log-level", "GOMCP_LOG_LEVEL", "info", "debug, info, warn or error (logs go to stderr)")
 	str(&o.tmuxSocket, "tmux-socket", "GOMCP_TMUX_SOCKET", "gomcp", "tmux server name (tmux -L) background jobs run on")
 	str(&o.jobBackend, "job-backend", "GOMCP_JOB_BACKEND", "auto", "background jobs run in tmux (attachable, interactive), as plain processes (pipe), or auto: tmux when installed")
@@ -355,8 +355,7 @@ func givenFlags(fs *flag.FlagSet) setFlags {
 
 // takeWaitTargets settles where wait_for may connect and returns warnings.
 // It writes the canonical mode and the targets to o.waitMode and
-// o.waitTargets, so call it before toolsConfig, and it reports a gift the
-// caller must log.
+// o.waitTargets, so call it before toolsConfig.
 //
 //   - --wait-hosts (GOMCP_WAIT_HOSTS) is a deprecated alias of
 //     --wait-targets, still honoured while saying so.
@@ -372,29 +371,23 @@ func (o *options) takeWaitTargets(set setFlags) []string {
 	const dep = "--wait-hosts (GOMCP_WAIT_HOSTS) is now --wait-targets (GOMCP_WAIT_TARGETS)"
 	var warns []string
 
-	// Both fields already hold their variables as defaults, so a given flag
-	// has overwritten its variable already, empty value included.
+	// flagSet applies environment defaults before parsing flags. An explicitly
+	// empty new setting still takes precedence over the deprecated alias.
 	targets := strings.TrimSpace(o.waitTargets)
 	alias := strings.TrimSpace(o.waitAlias)
-	if !set["wait-hosts"] {
-		alias = strings.TrimSpace(os.Getenv("GOMCP_WAIT_HOSTS"))
-	}
 	mode := strings.TrimSpace(o.waitMode)
-	if !set["wait-mode"] {
-		mode = orDefault(strings.TrimSpace(os.Getenv("GOMCP_WAIT_MODE")), string(tools.WaitModeLocal))
-	}
+	_, targetsEnvSet := os.LookupEnv("GOMCP_WAIT_TARGETS")
+	_, modeEnvSet := os.LookupEnv("GOMCP_WAIT_MODE")
 
-	// The alias supplies the targets unless --wait-targets was given, empty
-	// or not: a given flag, not a value, decides.
 	switch {
 	case alias == "":
-	case set["wait-targets"]:
+	case set["wait-targets"] || targetsEnvSet:
 		warns = append(warns, dep+"; both are set, so --wait-targets wins")
 	default:
 		targets = alias
 		warns = append(warns, dep+"; it still works, but the name is deprecated")
 		// The mode the operator did not choose follows the legacy list.
-		if !set["wait-mode"] && mode == string(tools.WaitModeLocal) {
+		if !set["wait-mode"] && !modeEnvSet {
 			mode = string(tools.WaitModeAllow)
 			warns = append(warns, "the deprecated name reaches its destinations with --wait-mode allow")
 		}
@@ -407,13 +400,6 @@ func (o *options) takeWaitTargets(set setFlags) []string {
 	}
 	o.waitMode, o.waitTargets = string(m), targets
 	return warns
-}
-
-func orDefault(v, def string) string {
-	if v == "" {
-		return def
-	}
-	return v
 }
 
 func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {

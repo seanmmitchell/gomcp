@@ -971,7 +971,7 @@ func TestNetPolicyWildcardMode(t *testing.T) {
 	if local.openWorld() {
 		t.Error("local with *: openWorld true, want false")
 	}
-	if !strings.Contains(local.reach(), "connect only to this host") {
+	if !strings.Contains(local.reach(), "targets are set but unused") {
 		t.Errorf("local with *: reach %q", local.reach())
 	}
 	allow := testPolicyMode(t, WaitModeAllow, []string{"*"}, true)

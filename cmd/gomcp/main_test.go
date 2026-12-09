@@ -152,6 +152,10 @@ func TestLegacyWaitHostsSelectsAllow(t *testing.T) {
 	if o := parseTools(t, "--wait-hosts", "192.0.2.7", "--wait-mode", "open"); o.waitMode != string(tools.WaitModeOpen) {
 		t.Errorf("explicit mode with --wait-hosts: %q, want open", o.waitMode)
 	}
+	t.Setenv("GOMCP_WAIT_MODE", "local")
+	if o := parseTools(t); o.toolsConfig(nil).WaitMode != tools.WaitModeLocal {
+		t.Errorf("explicit GOMCP_WAIT_MODE=local with legacy hosts: mode %q, want local", o.waitMode)
+	}
 }
 
 // TestWaitTargetsFlagClears: a given flag outranks its variable even when it
@@ -166,6 +170,9 @@ func TestWaitTargetsFlagClears(t *testing.T) {
 	}
 	// Clearing the alias while the new variable is set leaves its value.
 	t.Setenv("GOMCP_WAIT_HOSTS", "198.51.100.9")
+	if o := parseTools(t); o.waitTargets != "192.0.2.1" || o.waitMode != string(tools.WaitModeLocal) {
+		t.Errorf("both environment lists set: mode %q, targets %q, want local and the new list", o.waitMode, o.waitTargets)
+	}
 	if o := parseTools(t, "--wait-hosts="); o.waitTargets != "192.0.2.1" {
 		t.Errorf("cleared --wait-hosts = %q, want the new variable's value", o.waitTargets)
 	}

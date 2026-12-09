@@ -427,7 +427,7 @@ func (p *netPolicy) reach() string {
 	switch {
 	case p.mode == WaitModeOpen || p.mode == WaitModeAllow && p.any:
 		return "port and url may connect to any host."
-	case p.mode == WaitModeLocal && len(p.nets)+len(p.names) > 0:
+	case p.mode == WaitModeLocal && (p.any || len(p.nets)+len(p.names) > 0):
 		// Rules set without the mode are the common upgrade: say they are
 		// not used, rather than let them look obeyed.
 		return "port and url connect only to this host (localhost and its own addresses); " +
