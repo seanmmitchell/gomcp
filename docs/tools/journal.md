@@ -15,6 +15,7 @@ Read recent system logs under the service account's access policy. Available in 
 | `match_lead_and_tail_whitespace` | string or boolean | No | With `grep`, `"auto"` (default) accepts matches with or without the supplied outer whitespace. `true` requires that whitespace and `false` trims it from the query. |
 | `boot` | boolean | No | Limit the query to the current boot. Defaults to false. |
 | `kernel` | boolean | No | Return kernel messages. Defaults to false. |
+| `title` | string | No | Short purpose to save if this call starts a job. Reuse it in `job_output` calls. Omit commands and secrets. |
 | `background` | boolean | No | Start the tool as a job and return its ID. Defaults to false. Requires `job_output`. |
 | `background_on_timeout` | boolean or null | No | Continue eligible foreground work as a job at the deadline. Omit or pass null for the server default (false unless configured). Requires `job_output`. |
 | `timeout` | integer | No | Execution limit in seconds. An inline call without an explicit deadline uses the tool's normal behavior. Handoff uses the server foreground limits. An immediate job uses the job timeout policy. |

@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,20 +22,30 @@ func TestBackgroundSearch(t *testing.T) {
 	inline := ok(t, cs, "search_text", args)
 	contains(t, inline, "sample.txt:2:", line)
 	args["background"] = true
+	args["title"] = "Find sample matches"
 	started := ok(t, cs, "search_text", args)
-	contains(t, started, "search_text is background job")
+	contains(t, started, "search_text is background job", "(Find sample matches)")
 	id := jobID(t, started)
 	// A new registry follows the job using only its persisted metadata.
 	other := connect(t, cfg)
 	contains(t, ok(t, other, "wait_for", map[string]any{"session": s, "job": id, "timeout": 15}), "exited 0")
 	contains(t, ok(t, other, "wait_for", map[string]any{"session": s, "job": id, "pattern": "needle", "existing": true}), "needle")
-	contains(t, ok(t, other, "job_output", map[string]any{"session": s, "id": id}), inline)
+	contains(t, ok(t, other, "job_output", map[string]any{"session": s, "id": id}), "(Find sample matches): exited 0", inline)
+	contains(t, ok(t, other, "job_list", map[string]any{"session": s}), "TITLE", "Find sample matches")
+	// A different title in a poll cannot override or rename the saved job.
+	poll := ok(t, other, "job_output", map[string]any{"session": s, "id": id, "title": "Another job"})
+	contains(t, poll, "(Find sample matches)", "(no new output)")
+	if strings.Contains(poll, "Another job") {
+		t.Fatalf("poll replaced the launch title: %q", poll)
+	}
 
 	args["pattern"], args["literal"] = "[", false
+	delete(args, "title")
 	started = ok(t, cs, "search_text", args)
 	id = jobID(t, started)
 	contains(t, ok(t, other, "wait_for", map[string]any{"session": s, "job": id, "timeout": 15}), "exited 1")
-	contains(t, ok(t, other, "job_output", map[string]any{"session": s, "id": id}), "pattern")
+	contains(t, ok(t, other, "job_output", map[string]any{"session": s, "id": id, "title": "Check search syntax"}), "(Check search syntax): exited 1", "pattern")
+	contains(t, ok(t, other, "job_output", map[string]any{"session": s, "id": id}), fmt.Sprintf("[job %d: exited 1", id), "(no new output)")
 }
 
 func TestNativeWaitHandoff(t *testing.T) {

@@ -17,9 +17,10 @@ import (
 
 // Embedded only in the ordinary read tools that can run independently.
 type toolJobOptions struct {
-	Background          bool  `json:"background,omitempty" jsonschema:"return a job ID immediately; job_output shows the tool's result"`
-	BackgroundOnTimeout *bool `json:"background_on_timeout,omitempty" jsonschema:"continue as a job at the foreground timeout; requires job_output"`
-	Timeout             int   `json:"timeout,omitempty" jsonschema:"time limit in seconds; for wait_for see the condition timeout in its description"`
+	Title               string `json:"title,omitempty" jsonschema:"short human-readable purpose of the job. Omit commands and secrets. Reuse this title in job_output calls"`
+	Background          bool   `json:"background,omitempty" jsonschema:"return a job ID immediately; job_output shows the tool's result"`
+	BackgroundOnTimeout *bool  `json:"background_on_timeout,omitempty" jsonschema:"continue as a job at the foreground timeout; requires job_output"`
+	Timeout             int    `json:"timeout,omitempty" jsonschema:"time limit in seconds; for wait_for see the condition timeout in its description"`
 }
 
 func (o toolJobOptions) jobOptions() toolJobOptions { return o }
@@ -115,7 +116,7 @@ func addJobTool[In interface{ jobOptions() toolJobOptions }](r *registry, tool *
 		if err != nil {
 			return "", err
 		}
-		command := managedCommand{jobs: r.jobs, command: tool.Name, limit: limit, background: opts.Background, input: request.input}
+		command := managedCommand{jobs: r.jobs, command: tool.Name, title: opts.Title, limit: limit, background: opts.Background, input: request.input}
 		command.waitCursor = isWait && wait.Pattern != "" && (!wait.Existing || wait.Journal != "")
 		res, err := command.run(ctx, runOpts{Dir: expandPath(r.dir(ctx)), Timeout: timeout, Max: cfg.MaxOutput}, exe, "tool-job")
 		if err != nil {
@@ -126,7 +127,7 @@ func addJobTool[In interface{ jobOptions() toolJobOptions }](r *registry, tool *
 			if j.Deadline != nil {
 				expiry = "expires at " + j.Deadline.Format(time.RFC3339)
 			}
-			return fmt.Sprintf("%s is background job %d (%s). Use job_output to read its result.", tool.Name, j.ID, expiry), nil
+			return fmt.Sprintf("%s is background %s (%s). Use job_output to read its result.", tool.Name, j.label(), expiry), nil
 		}
 		if err := ctx.Err(); err != nil {
 			return res.Output, err

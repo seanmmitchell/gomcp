@@ -12,6 +12,7 @@ Find entries below a directory by name, type or depth. Available in stateless an
 | `max_depth` | integer | No | Maximum levels below the starting directory. Omission or zero permits unlimited depth. |
 | `ignore_case` | boolean | No | Compare base names case-insensitively. Defaults to false. |
 | `limit` | integer | No | Maximum results. Defaults to 500, capped at 100,000. |
+| `title` | string | No | Short purpose to save if this call starts a job. Reuse it in `job_output` calls. Omit commands and secrets. |
 | `background` | boolean | No | Start the tool as a job and return its ID. Defaults to false. Requires `job_output`. |
 | `background_on_timeout` | boolean or null | No | Continue eligible foreground work as a job at the deadline. Omit or pass null for the server default (false unless configured). Requires `job_output`. |
 | `timeout` | integer | No | Execution limit in seconds. An inline call without an explicit deadline uses the tool's normal behavior. Handoff uses the server foreground limits. An immediate job uses the job timeout policy. |

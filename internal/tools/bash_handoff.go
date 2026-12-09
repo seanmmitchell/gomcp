@@ -43,6 +43,7 @@ func extendedJobLimit(foreground, maximum time.Duration) time.Duration {
 type managedCommand struct {
 	jobs       *jobManager
 	command    string
+	title      string
 	limit      time.Duration
 	background bool
 	input      func(ready string) (io.Reader, error) // private native worker request
@@ -115,7 +116,7 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 		return result{}, err
 	}
 	j := jobMeta{ID: id, AgentSession: session.ID, Backend: "pipe", PID: cmd.Process.Pid,
-		Command: h.command, Cwd: o.Dir, Started: start}
+		Command: h.command, Title: cleanJobTitle(h.title), Cwd: o.Dir, Started: start}
 	if h.limit > 0 {
 		deadline := start.Add(h.limit)
 		j.Deadline = &deadline

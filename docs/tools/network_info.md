@@ -7,6 +7,7 @@ Inspect local interfaces, routes, DNS configuration and sockets. Available in st
 | Name | JSON type | Required | Meaning |
 | --- | --- | --- | --- |
 | `sockets` | string | No | `listening` (default), `all` (includes established connections), or `none`. |
+| `title` | string | No | Short purpose to save if this call starts a job. Reuse it in `job_output` calls. Omit commands and secrets. |
 | `background` | boolean | No | Start the tool as a job and return its ID. Defaults to false. Requires `job_output`. |
 | `background_on_timeout` | boolean or null | No | Continue eligible foreground work as a job at the deadline. Omit or pass null for the server default (false unless configured). Requires `job_output`. |
 | `timeout` | integer | No | Execution limit in seconds. An inline call without an explicit deadline uses the tool's normal behavior. Handoff uses the server foreground limits. An immediate job uses the job timeout policy. |

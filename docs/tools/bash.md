@@ -9,6 +9,7 @@ Execute a command as the service account using the configured shell. Available i
 | `command` | string | Yes | Nonempty command string passed to the configured shell. |
 | `cwd` | string | No | Working directory for this call. Defaults to the session directory or service user's home. |
 | `timeout` | integer | No | Seconds before a foreground stop or handoff (default 900, cap 86,400). For an immediate job the default is seven days. Use `-1` to request no job limit, subject to server policy. |
+| `title` | string | No | Short purpose to save if this call starts a job. Reuse it in `job_output` calls. Omit commands and secrets. |
 | `background` | boolean | No | Start a job immediately. Defaults to false. Use true for interactive input. |
 | `background_on_timeout` | boolean or null | No | Let eligible foreground work continue as a job at its deadline. Omit or pass null to use the server setting (default false). Requires `job_output`. |
 | `session` | string | Stateful only | An open ID from `session_start`. Omit this field in stateless mode. |
