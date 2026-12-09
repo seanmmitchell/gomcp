@@ -8,7 +8,7 @@ Wait until a host condition is true, a matching line appears, or a job finishes.
 | --- | --- | --- | --- |
 | `service` | string | One of six | Systemd unit to watch. |
 | `state` | string | No | Desired active state for `service`. Defaults to `active`. |
-| `port` | string | One of six | TCP port string from `1` to `65535`, or `host:port`. A bare port uses `127.0.0.1`. |
+| `port` | string | One of six | TCP port string from `1` to `65535`, or `host:port`. Both `"8080"` and `":8080"` use `127.0.0.1`. |
 | `closed` | boolean | No | With `port`, succeed on a refused connection. A DNS failure, timeout or unreachable host does not establish closure. Defaults to false. |
 | `url` | string | One of six | HTTP or HTTPS URL to request with GET. |
 | `status` | integer | No | Required HTTP status for `url`. Defaults to any 2xx response. An explicit 3xx status checks the redirect response itself. |
@@ -31,7 +31,10 @@ Wait until a host condition is true, a matching line appears, or a job finishes.
 Supply exactly one of `service`, `port`, `url`, `file`, `journal` or `job`. For example, a URL
 and a status code form one condition. A journal wait requires a pattern. File and job patterns
 normally watch newly written lines. A job pattern requires `job_output` and leaves its read
-cursor alone. A job wait without a pattern succeeds on completion even if the job exited nonzero.
+cursor alone. A job wait without a pattern also works on a read-only server sharing the
+job store. It succeeds on completion even if the job exited nonzero. A journal wait
+matches message lines from `journalctl` and requires that executable. On a host with
+only syslog files, use a file condition.
 
 For a file pattern, each poll reads the newest 8 MiB of unread data and skips a line cut by
 that boundary. This limit also applies to the first poll with `existing: true`. A missing
@@ -41,8 +44,9 @@ or read a file for a pattern, the wait returns the permission error.
 Job patterns scan the selected range, skipping individual lines longer than 8 MiB.
 They match terminal-cleaned lines both with and without their LF or CRLF ending, so
 `ready$` and `ready\s` can match the same completed line. A growing prompt can match
-before a newline arrives. With `existing: true`, the scan includes output returned at
-launch, even after the job has exited.
+before a newline arrives. If a line was already in progress when a new-only wait
+started, the wait skips the rest of that line. Use `existing: true` to match a prompt
+that started earlier or a marker returned at launch. This works even after the job exits.
 
 Success reports the elapsed time, check count and last observation. A timeout is a tool error
 and leaves the watched job running. When a new-output wait skipped earlier job output,
@@ -51,8 +55,11 @@ error includes the job state, the pattern and a terminal-cleaned excerpt from th
 512 bytes of the log, when available. A malformed regex or a blocked destination can
 also fail before the deadline.
 
-With `background: true`, the returned ID identifies the wait itself. If the job has a deadline,
-the launch reply gives its expiry. The condition uses `timeout` or, if omitted, `--wait-timeout`.
+With `background: true`, the returned ID identifies the wait itself. For a new-output
+pattern, the worker establishes its starting position before returning a handle to a
+running wait. The caller can then trigger the event it wants to observe. The same checks
+continue across a foreground handoff. If the job has a deadline, the launch reply gives
+its expiry. The condition uses `timeout` or, if omitted, `--wait-timeout`.
 With default settings, a condition that remains unmet times out after 60 seconds even though
 the job has a seven-day runtime limit. A foreground wait that hands off can continue until
 its extended deadline, subject to `--wait-max-timeout` and the job maximum.

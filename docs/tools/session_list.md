@@ -13,8 +13,10 @@ List sessions or inspect a single session by ID. Available in stateful mode, inc
 ## Result and behavior
 
 By default, lists the 20 most recently used open sessions, with ID, state, age, last use,
-client and topic. Detail lookup adds workspace, directory, names of exported or unset variables
-and associated jobs where permitted. Variable values are never displayed.
+client and topic. The listing includes the working directory when audit details are
+available. Detail lookup shows the workspace and, for open sessions, names of exported
+and unset variables. A shell-enabled server also lists the session's recorded jobs with
+their IDs and states. Variable values are never displayed.
 
 Without shell access, directory and environment details are withheld unless audit details are
 enabled. Once cleanup finishes, a closed record can expire when the session's idle limit has

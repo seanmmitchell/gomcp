@@ -6,7 +6,7 @@ Look up installed package names and versions. Available in stateless and statefu
 
 | Name | JSON type | Required | Meaning |
 | --- | --- | --- | --- |
-| `filter` | string | No | Case-insensitive package-name substring or glob, such as `libssl*`. |
+| `filter` | string | No | Case-insensitive substring of the package name. A pattern containing `*`, `?` or `[` is a glob matched against the whole name. |
 | `limit` | integer | No | Maximum packages to return after filtering. Defaults to 200. |
 | `title` | string | No | Short purpose to save if this call starts a job. Reuse it in `job_output` calls. Omit commands and secrets. |
 | `background` | boolean | No | Start the tool as a job and return its ID. Defaults to false. Requires `job_output`. |

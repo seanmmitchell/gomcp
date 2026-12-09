@@ -19,13 +19,17 @@ Send text or terminal keys to a running job and read its reply. Available when `
 
 Text is sent first, followed by Enter unless suppressed, then any named keys. With keys alone
 there is no automatic Enter. With only an ID, the tool sends Enter. The reply starts at the
-previous end of the log and advances the job's output cursor. The reply uses the same
+end of the log observed before input is sent. Earlier unread bytes can therefore be
+skipped. When the previous cursor is known, the reply identifies the gap and the offset
+to request with `job_output`. The reply uses the same
 terminal cleanup and regex matching as [job_output](job_output.md#result-and-behavior).
 For a prompt such as `build> `, set `match_lead_and_tail_whitespace` to `true` when the
 trailing space is part of the prompt you need to see.
 
-The pipe backend needs its owning execution process and open stdin. It supports text, Enter,
-`C-c` and `C-d`. Other special keys require tmux. Finished jobs, invalid keys, closed stdin or
+The pipe backend needs its owning execution process and open stdin. It supports text and
+Enter. On a pipe job, `C-d` closes stdin and `C-c` signals the process group on Unix.
+On Windows, `C-c` requests forceful termination of the process tree. Other special keys
+require tmux. Finished jobs, invalid keys, closed stdin or
 an unverifiable job state can produce errors. Input may already have reached the program if a
 later key fails. If a pipe write times out while stdin is full, the pending write can still
 finish when the program reads. Check the job's output before resending the same input.

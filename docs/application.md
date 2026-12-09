@@ -9,8 +9,8 @@ account running gomcp determines which files, processes and services its clients
 | Entry point | Observable behavior |
 | --- | --- |
 | `gomcp` or `gomcp serve` | Serves MCP on stdin and stdout by default. Diagnostics go to stderr. An SSH client can launch one instance per connection. |
-| `gomcp serve --http <address>` | Serves stateless streamable HTTP at `/mcp`. Every request requires `Authorization: Bearer <token>`. Missing or incorrect credentials return HTTP 401. TLS requires both `--tls-cert` and `--tls-key`. |
-| `GET /healthz` | On the HTTP listener, returns `ok` followed by a newline without bearer authentication. A configured Host allow-list applies to both endpoints and returns HTTP 403 for a disallowed host. |
+| `gomcp serve --http <address>` | Serves stateless streamable HTTP at `/mcp`. Requests need `Authorization: Bearer <token>`. The bearer check returns HTTP 401 for missing or incorrect credentials. On connections to a loopback address, the MCP SDK also requires a loopback Host header and returns HTTP 403 otherwise. TLS requires both `--tls-cert` and `--tls-key`. |
+| `GET /healthz` | On the HTTP listener, returns `ok` followed by a newline without bearer authentication. A configured Host allow-list applies before authentication on both endpoints. It compares hostnames case-insensitively, ignores ports and returns HTTP 403 for a disallowed host. |
 | `gomcp tools` | Lists tool names and whether the supplied configuration enables them. |
 | `gomcp audit` and `gomcp audit migrate` | Query recorded calls or create and upgrade the audit schema with the configured database credentials. |
 | `gomcp token` and `gomcp version` | Print a random 256-bit bearer token or the build version. |
@@ -30,8 +30,8 @@ or report an unsupported operation. [Installation and configuration](../README.m
    The network policy also affects the advertised reach and `openWorldHint` of `wait_for`.
 3. Send `tools/call` with the advertised `name` and an `arguments` object. An ordinary successful
    call returns a text content item. Tool execution errors use the MCP tool-error result.
-   With auditing enabled, a call rejected before dispatch for an unknown tool or invalid
-   arguments produces a failed audit record. [Rejected calls](tools/audit_log.md#result-and-behavior)
+   The SDK can reject an unknown tool or invalid arguments before dispatch. With auditing
+   enabled, gomcp attempts to record the rejection once. [Rejected calls](tools/audit_log.md#result-and-behavior)
 
 For example, after initialization a client can check host health in either mode.
 
@@ -55,7 +55,7 @@ sudo. A client that can reach a shell-enabled server can act as that OS user.
 | --- | --- |
 | `--read-only` | Removes `bash`, `job_*`, `write_file`, `edit_file` and `session_close`. Read-only tools advertise `readOnlyHint`. |
 | `--disable <names>` | Omits named tools. Disabling `bash` also removes all four job tools. Stateful mode requires its session-management tools and rejects attempts to disable them individually with this flag. |
-| `--audit-db off` | Removes `audit_log` and turns off audit receipts and receipt-based call recovery. |
+| `--audit-db off` | Removes `audit_log` and runs tool handlers in the transport process. There are no audit receipts for reconnecting clients. |
 | `--wait-mode`, `--wait-targets` | Port and URL waits default to this host (`local`). Use `allow` to add destinations, `block` to exclude addresses or ranges, or `open` to permit any destination. The policy also applies on redirects. [Network policy](tools/wait_for.md#network-policy) |
 
 The HTTP token grants access to all tools exposed by that instance. Sessions and job IDs are
@@ -75,7 +75,9 @@ access, each session owns a workspace and resolves relative paths against its wo
 Completed foreground calls can save the working directory and exported scalar variables when
 `bash`, `sh`, `dash` or `ash` takes the command through `-c`. Other shells start each call
 in the session directory. A one-off `cwd` override leaves the session directory in place.
-A background job inherits a snapshot.
+A background shell job inherits a snapshot of the session's shell state.
+A stateful server without shell access uses sessions to group calls. Its relative file
+paths resolve from the service user's home directory.
 
 Session records survive transport restarts under `<data-dir>/sessions`. Closing or expiring a
 session discards saved environment values. Cleanup removes an empty, owned workspace when it
@@ -126,5 +128,6 @@ Servers without shell access restrict reads of their own private state, withhold
 sensitive arguments in audit results and disable audit text searches. `--audit-log-details`
 enables full audit queries and lets the file tools access this server's data directory, SQLite
 database and its sidecar files with the service account's permissions. On a shared PostgreSQL
-store, the MCP tool defaults to the current host.
+store, `audit_log` is restricted to the current host by default. With `--audit-log-all-hosts`,
+an unfiltered query can return records from every host visible to the database role.
 [Audit queries and deployment options](../README.md#audit-log)

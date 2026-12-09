@@ -19,8 +19,11 @@ for the **host running gomcp**. Releases cover Linux (amd64, arm64, armv7, 386),
 Windows (amd64, arm64), and FreeBSD (amd64). Linux supports the full tool set. On other systems
 the shell and file tools work, while host inspection depends on the utilities available.
 
-To install with Go, run `go install github.com/seanmmitchell/gomcp/cmd/gomcp@latest`.
-To build this checkout, use Go 1.26 or later and run `make build`. The binary is `bin/gomcp`.
+To install the latest tagged release with Go, run
+`go install github.com/seanmmitchell/gomcp/cmd/gomcp@latest`. This README describes the
+code in its checkout. If you installed a release, use the README at its tag and run
+`gomcp tools` to see its tool set. To build this checkout, use Go 1.26 or later and run
+`make build`. The binary is `bin/gomcp`.
 
 ## Connect a client
 
@@ -326,9 +329,11 @@ descendants directly. To bound a privileged command, run it under `sudo timeout 
 File reads, searches, waits and host queries with the background parameters in the tool tables
 also support handoff. For example, send `{"path":".","pattern":"build failed","background":true}`
 to `search_text`, then use `job_output` for the results. These tools make their results available
-on completion. Background execution needs the job tools. With `background: true`, `wait_for`
+on completion. Native tool jobs and foreground handoffs require `job_output`. An immediate
+background shell can still launch with that tool disabled. With `background: true`, `wait_for`
 keeps its condition timeout (one minute by default), even if the job has a later expiry.
-A foreground wait that hands off can extend up to `--wait-max-timeout`. External helpers
+A foreground wait that hands off can extend up to `--wait-max-timeout`. An inline
+`wait_for` on a job ID alone can observe completion with `job_output` disabled. External helpers
 retain their own time limits.
 
 ### Recovering after an MCP server restart
@@ -372,7 +377,8 @@ has exited, or `UNFINISHED` when gomcp cannot determine its state.
 The server must open its configured audit database to start. Once running, it records calls on
 a best-effort basis by default. Set `--audit-required` to refuse calls whose start cannot be
 recorded. The `audit_log` tool remains available to inspect the database. `--audit-retention 90d`
-prunes completed calls 90 days after completion and keeps unfinished receipts.
+prunes completed calls older than 90 days at startup and then every six hours. It keeps
+unfinished receipts. On PostgreSQL, automatic pruning covers only the current host.
 
 <details>
 <summary>Audit privacy and storage failures</summary>
@@ -386,10 +392,10 @@ For a separate trust boundary, use a dedicated OS account with a private state d
 its journal access and consider `--disable list_processes,service_status` where process command
 lines are sensitive.
 
-Unknown tools and invalid arguments rejected before dispatch produce a failed record with the
-tool name and reason. gomcp omits those arguments and the validation message. For accepted
-calls, stored arguments over 256 kB retain the first and last 128 kB. Audit displays escape
-control characters.
+For an unknown tool or invalid arguments rejected before dispatch, gomcp attempts one audit
+write with the tool name and reason. It omits the arguments and validation message. For
+accepted calls, stored arguments and error text over 256 KiB retain up to 128 KiB from each
+end. Audit displays escape control characters.
 
 If optional auditing cannot record a start, the worker tries again with the completed call.
 If writing a result fails after recording the start, the execution process retries from memory
@@ -456,8 +462,9 @@ WHERE finished
 ```
 
 Start each host with its own DSN file. With automatic migration disabled, gomcp checks that
-the schema is current. The MCP tool defaults to the local host in a shared database.
-`gomcp audit --host web01` selects one host at the CLI.
+the schema is current. By default the MCP tool searches only the local host in a shared
+database. With `--audit-log-all-hosts`, an omitted `host` searches every visible host.
+The CLI searches every visible host by default. Use `gomcp audit --host web01` to select one.
 
 ```sh
 gomcp serve --audit-db postgres --audit-dsn-file /etc/gomcp/audit-dsn --audit-migrate=false
@@ -473,7 +480,7 @@ underscores and add `GOMCP_`. For example, `--wait-timeout 30s` is `GOMCP_WAIT_T
 
 | To configure | Flags | Default behavior |
 | --- | --- | --- |
-| Transport and authentication | `--http`, `--token-file`, `--token`, `--allowed-hosts`, `--tls-cert`, `--tls-key` | Stdio. HTTP requires a token and accepts any Host header unless restricted. |
+| Transport and authentication | `--http`, `--token-file`, `--token`, `--allowed-hosts`, `--tls-cert`, `--tls-key` | Stdio. HTTP requires a bearer token for `/mcp`. Requests to `/mcp` over loopback also need a loopback Host header. |
 | Available tools | `--read-only`, `--disable`, `--sudo`, `--wait-mode`, `--wait-targets` | Shell enabled. Inspection helpers run as the service user. Network waits target this host. |
 | Foreground commands | `--shell`, `--timeout`, `--max-timeout`, `--background-on-timeout` | Uses `bash -lc` when available. Foreground timeout is 15 minutes, capped at 24 hours. Handoff is opt-in. |
 | Waits | `--wait-timeout`, `--wait-max-timeout` | Wait up to 1 minute, capped at 2 hours. |
@@ -490,14 +497,18 @@ service user a private directory. On Unix, gomcp checks ownership, permissions a
 using its state, audit database and session workspaces. A service account without a home or
 state directory needs an explicit `--data-dir`.
 
-With `--sudo`, gomcp uses `sudo -n` for `journalctl`, `systemctl` and `ss`. Limit passwordless
+The CLI defaults to running helpers as the service user. The installer's example environment
+enables `GOMCP_SUDO=true`. With `--sudo`, a non-root server with `sudo` installed uses
+`sudo -n` for service status (`systemctl` or `service`), journal queries (`journalctl`)
+and socket listings (`ss` or `netstat`). Limit passwordless
 sudo rules to the inspection commands and arguments the service needs. If sudo permits the
 `timeout` wrapper, gomcp uses it to stop the helper and its descendants. If the wrapper is
 unavailable or sudo refuses it, gomcp runs the authorized helper directly.
 
 Prefer credential files for the bearer token and PostgreSQL DSN. For values from the environment,
-a direct value takes precedence over a file. With neither set, gomcp reads the corresponding
-`token` or `audit-dsn` credential from systemd.
+a direct value takes precedence over a file. With neither set, `gomcp serve` reads the
+corresponding `token` or `audit-dsn` credential from systemd. For `gomcp audit` and
+`gomcp audit migrate`, supply the DSN flag or environment setting when the database needs one.
 
 ### Systemd installation and upgrades
 
@@ -514,9 +525,12 @@ Let active calls and jobs finish before restarting the worker to apply changes.
   no configured data directory, set `GOMCP_DATA_DIR=/var/lib/gomcp` as well. The stock units
   create `/var/lib/gomcp`. On an existing install, keep the data directory that contains the
   jobs and audit history.
-- **Upgrade.** Rerun `deploy/install.sh` from the new release. It retains the token, environment
-  file and firewall. `--force` replaces the environment file, `--allow` replaces the allow-list
-  and `--no-firewall` removes the firewall. An installer-managed firewall follows the configured
+- **Upgrade.** Rerun `sudo ./deploy/install.sh --user <service-account>` from the new release.
+  It restarts the transport and preserves a running worker. Once its calls and jobs finish,
+  restart `gomcp-calls.service` to load the upgraded worker binary. The installer retains the
+  token, environment file and firewall. `--force` replaces the environment file,
+  `--allow` replaces the allow-list and `--no-firewall` removes the firewall.
+  An installer-managed firewall follows the configured
   port. If the installer warns that an older token may have been readable by others, remove
   `/etc/gomcp/token`, rerun the installer and update clients with the replacement token.
 - **Configuration changes.** Use `true` or `false` for boolean environment values, with comments
