@@ -11,6 +11,7 @@ Read a job's output stream or capture its visible terminal. Available when `bash
 | `offset` | integer or null | No | Byte offset. Omit or pass null to continue from the job's saved read position. Zero includes the full log in the requested range, subject to the stream window below. |
 | `wait` | integer | No | Maximum seconds to wait. Returns immediately by default, or waits 30 seconds by default with `wait_for`. Capped at 300 seconds. |
 | `wait_for` | string | No | Regular expression to match against new, terminal-cleaned output. |
+| `match_lead_and_tail_whitespace` | string or boolean | No | With `wait_for`, `"auto"` (default) accepts matches with or without the supplied outer whitespace. `true` requires that whitespace and `false` trims it from the query. |
 | `screen` | boolean | No | Return the visible pane of a tmux job. Defaults to false. |
 | `max_bytes` | integer | No | Content budget for stream output. Defaults to the server output budget and cannot raise it. Screen capture uses only the server budget. |
 | `session` | string | Stateful only | An open ID from `session_start`. Omit this field in stateless mode. |

@@ -43,6 +43,33 @@ func TestOctalMode(t *testing.T) {
 	}
 }
 
+func TestFileSearchPatternWhitespace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "markers.txt")
+	if err := os.WriteFile(path, []byte("DONE\r\n DONE \nDONE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cs := connect(t, Config{})
+	for _, literal := range []bool{true, false} {
+		args := map[string]any{"path": path, "pattern": " DONE ", "literal": literal}
+		contains(t, ok(t, cs, "search_text", args), "3 matches")
+		args["match_lead_and_tail_whitespace"] = "auto"
+		contains(t, ok(t, cs, "search_text", args), "3 matches")
+		args["match_lead_and_tail_whitespace"] = false
+		contains(t, ok(t, cs, "search_text", args), "3 matches")
+		args["match_lead_and_tail_whitespace"] = true
+		contains(t, ok(t, cs, "search_text", args), "1 matches", ":2:  DONE ")
+	}
+	for expr, want := range map[string]string{
+		`DONE\r\n`: "1 matches", `DONE\ `: "1 matches", " ": "1 matches", `\n`: "2 matches",
+		" +DONE": "1 matches", "missing| ": "1 matches", " |missing": "1 matches",
+	} {
+		contains(t, ok(t, cs, "search_text", map[string]any{"path": path, "pattern": expr}), want)
+	}
+	for _, expr := range []string{" DONE\r\n ", `^DONE\r\n$`} {
+		contains(t, ok(t, cs, "wait_for", map[string]any{"file": path, "pattern": expr, "existing": true, "timeout": 1}), "matched: DONE")
+	}
+}
+
 func TestSearchSymlinkRoot(t *testing.T) {
 	dir := t.TempDir()
 	real := filepath.Join(dir, "real")

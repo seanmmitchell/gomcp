@@ -17,6 +17,7 @@ Wait until a host condition is true, a matching line appears, or a job finishes.
 | `file` | string | One of six | Path to watch. An existence check can match a directory. A line pattern requires a regular file. |
 | `journal` | string | One of six | Systemd unit whose messages must match `pattern`. The initial lookback starts about one second before the wait, rounded down to a whole second. Later queries follow the journal cursor. |
 | `pattern` | string | With `journal` | Regular expression matched against a line in `file`, `journal` or job output. Required with `journal`. |
+| `match_lead_and_tail_whitespace` | string or boolean | No | With `pattern`, `"auto"` (default) accepts matches with or without the supplied outer whitespace. `true` requires that whitespace and `false` trims it from the query. |
 | `existing` | boolean | No | With `file` or `job` and `pattern`, also consider earlier lines. Defaults to false. |
 | `job` | integer | One of six | Positive job ID. Wait for completion, or for output when `pattern` is supplied. |
 | `timeout` | integer | No | Condition timeout in seconds. Defaults to 60, capped at 7,200 by default. The same foreground deadline controls an eligible handoff. |

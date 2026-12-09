@@ -421,13 +421,11 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 	// tool finds the session in its context (see sessionFrom).
 	free := slices.Contains(sessionFree, t.Name)
 	inSession := r.cfg.stateful() && !free
-	if r.cfg.stateful() {
-		schema, err := sessionSchema[In](free, r.enabled("bash", true))
-		if err != nil {
-			panic(fmt.Sprintf("tool %s: %v", t.Name, err)) // a tool's input type is wrong
-		}
-		t.InputSchema = schema
+	schema, err := inputSchema[In](r.cfg.stateful(), free, r.enabled("bash", true))
+	if err != nil {
+		panic(fmt.Sprintf("tool %s: %v", t.Name, err)) // a tool's input type is wrong
 	}
+	t.InputSchema = schema
 	log, max := r.cfg.Logger, r.cfg.MaxOutput
 	handle := func(ctx context.Context, req *mcp.CallToolRequest, in In, origin Invocation) (string, error) {
 		ctx, cancelReq := linkRequest(ctx)

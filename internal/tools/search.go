@@ -44,6 +44,7 @@ type findIn struct {
 
 type searchIn struct {
 	toolJobOptions
+	patternOptions
 	Pattern    string `json:"pattern" jsonschema:"RE2 regular expression (or plain text with literal) to look for in each line"`
 	Path       string `json:"path,omitempty" jsonschema:"file or directory to search (default: the home directory)"`
 	Glob       string `json:"glob,omitempty" jsonschema:"only search files whose base name matches this glob, e.g. *.py"`
@@ -367,7 +368,7 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 	if in.Pattern == "" {
 		return "", errors.New("pattern is empty")
 	}
-	expr := in.Pattern
+	expr := in.expression(in.Pattern, in.Literal)
 	if in.Literal {
 		expr = regexp.QuoteMeta(expr)
 	}
@@ -409,6 +410,9 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 	searchFile := func(path string, d fs.DirEntry) error {
 		f, st, err := openEntry(path, d)
 		if err != nil {
+			if d == nil && errors.Is(err, fs.ErrPermission) {
+				return err // the file the caller explicitly asked to search
+			}
 			skipped++
 			return nil
 		}
@@ -435,15 +439,23 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 		searched++
 		sc := bufio.NewScanner(br)
 		sc.Buffer(make([]byte, 64<<10), 1<<20)
+		sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+			n, line, err := bufio.ScanLines(data, atEOF)
+			if line != nil {
+				line = data[:n] // retain the terminator for expressions that consume it
+			}
+			return n, line, err
+		})
 		hit := false
 		for n := 1; sc.Scan(); n++ {
-			if !re.Match(sc.Bytes()) {
+			text := sc.Text()
+			if !matchesLine(re, text) {
 				continue
 			}
 			if matches == maxResults {
 				return errEnough
 			}
-			line := strings.ToValidUTF8(strings.TrimRight(sc.Text(), "\r"), "�")
+			line := strings.ToValidUTF8(strings.TrimRight(text, "\r\n"), "�")
 			entry := fmt.Sprintf("%s:%d: %s\n", path, n, clipLine(line, 300))
 			if b.Len()+len(entry) > budget && matches > 0 {
 				full = true

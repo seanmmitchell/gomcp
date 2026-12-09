@@ -12,6 +12,7 @@ Send text or terminal keys to a running job and read its reply. Available when `
 | `keys` | array of strings or null | No | Ordered list of key names to send after text, such as `Enter`, `Tab`, `Up` or `C-c`. |
 | `wait` | integer | No | Seconds to wait for the reply. Defaults to 2, capped at 300. |
 | `wait_for` | string | No | Regular expression that ends the reply wait when it matches. |
+| `match_lead_and_tail_whitespace` | string or boolean | No | With `wait_for`, `"auto"` (default) accepts matches with or without the supplied outer whitespace. `true` requires that whitespace and `false` trims it from the query. |
 | `session` | string | Stateful only | An open ID from `session_start`. Omit this field in stateless mode. |
 
 ## Result and behavior

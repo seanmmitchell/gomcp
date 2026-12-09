@@ -7,6 +7,7 @@ Find matching lines in a file or across a directory tree. Available in stateless
 | Name | JSON type | Required | Meaning |
 | --- | --- | --- | --- |
 | `pattern` | string | Yes | Nonempty RE2 regular expression, or text when `literal` is true. |
+| `match_lead_and_tail_whitespace` | string or boolean | No | With `pattern`, `"auto"` (default) accepts matches with or without the supplied outer whitespace. `true` requires that whitespace and `false` trims it from the query. |
 | `path` | string | No | File or directory to search. Defaults to the session working directory or service user's home. |
 | `glob` | string | No | During a directory search, restrict files by base name, such as `*.go`. An explicitly named regular file is searched regardless of its name. |
 | `ignore_case` | boolean | No | Match without regard to case. Defaults to false. |

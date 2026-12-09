@@ -17,6 +17,7 @@ import (
 )
 
 type jobOutputIn struct {
+	patternOptions
 	ID       int    `json:"id" jsonschema:"job id from the launch result or job_list"`
 	Title    string `json:"title,omitempty" jsonschema:"include the job's short title so people can identify this fetch while it runs. Use the launch title or summarize the known purpose. Omit commands and secrets"`
 	Offset   *int64 `json:"offset,omitempty" jsonschema:"byte offset to read from (default: continue after the last read; 0 rereads everything)"`
@@ -27,6 +28,7 @@ type jobOutputIn struct {
 }
 
 type jobInputIn struct {
+	patternOptions
 	ID      int      `json:"id" jsonschema:"job id"`
 	Input   string   `json:"input,omitempty" jsonschema:"text to type into the job"`
 	NoEnter bool     `json:"no_enter,omitempty" jsonschema:"do not press Enter after input. With only keys, Enter is not pressed"`
@@ -113,7 +115,7 @@ func (r *registry) jobOutput(ctx context.Context, in jobOutputIn) (string, error
 	if j.Title == "" {
 		j.Title = cleanJobTitle(in.Title)
 	}
-	until, err := compileOptional(in.WaitFor, "wait_for")
+	until, err := compileOptional(in.expression(in.WaitFor, false), "wait_for")
 	if err != nil {
 		return "", err
 	}
@@ -136,7 +138,7 @@ func (r *registry) jobInput(ctx context.Context, in jobInputIn) (string, error) 
 	if in.Input == "" && len(in.Keys) == 0 && in.NoEnter {
 		return "", fmt.Errorf("nothing to send: give input or keys")
 	}
-	until, err := compileOptional(in.WaitFor, "wait_for")
+	until, err := compileOptional(in.expression(in.WaitFor, false), "wait_for")
 	if err != nil {
 		return "", err
 	}

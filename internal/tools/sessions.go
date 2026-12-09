@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"text/tabwriter"
@@ -26,7 +27,7 @@ var sessionFree = []string{"session_start", "session_list", "guest_health"}
 // sessionArgText describes the session argument of the tools that need it.
 const sessionArgText = "required: your session id from session_start, like s1a2b3c4d5e6f (session_list shows the open sessions)"
 
-// sessionSchema is In's input schema for stateful mode: with the session
+// inputSchema is In's input schema. In stateful mode it adds the session
 // argument, and, where relative paths follow the session (follow: on a
 // server with bash, see dir), with the descriptions of paths relative to
 // the home directory saying they are relative to the session's directory.
@@ -38,10 +39,12 @@ const sessionArgText = "required: your session id from session_start, like s1a2b
 // call that does not match its schema, so that refusal names session_start
 // only through the argument's description. The receiving middleware records
 // that rejection. A malformed, unknown or closed session reaches add.
-func sessionSchema[In any](free, follow bool) (*jsonschema.Schema, error) {
-	s, err := jsonschema.For[In](nil)
-	if err != nil {
-		return nil, err
+func inputSchema[In any](stateful, free, follow bool) (*jsonschema.Schema, error) {
+	s, err := jsonschema.For[In](&jsonschema.ForOptions{TypeSchemas: map[reflect.Type]*jsonschema.Schema{
+		reflect.TypeFor[whitespaceMode](): {Types: []string{"string", "boolean"}, Enum: []any{"auto", true, false}, Default: json.RawMessage(`"auto"`)},
+	}})
+	if err != nil || !stateful {
+		return s, err
 	}
 	if s.Properties == nil {
 		s.Properties = map[string]*jsonschema.Schema{}

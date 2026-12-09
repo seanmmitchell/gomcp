@@ -12,6 +12,7 @@ Read recent system logs under the service account's access policy. Available in 
 | `until` | string | No | End of the time window in the same format as `since`. |
 | `priority` | string | No | Severity threshold from `emerg` (0) through `debug` (7), or a range such as `err..warning`. |
 | `grep` | string | No | Regular expression to match against messages. |
+| `match_lead_and_tail_whitespace` | string or boolean | No | With `grep`, `"auto"` (default) accepts matches with or without the supplied outer whitespace. `true` requires that whitespace and `false` trims it from the query. |
 | `boot` | boolean | No | Limit the query to the current boot. Defaults to false. |
 | `kernel` | boolean | No | Return kernel messages. Defaults to false. |
 | `title` | string | No | Short purpose to save if this call starts a job. Reuse it in `job_output` calls. Omit commands and secrets. |

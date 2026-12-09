@@ -29,6 +29,7 @@ type serviceIn struct {
 
 type journalIn struct {
 	toolJobOptions
+	patternOptions
 	Unit     string `json:"unit,omitempty" jsonschema:"only this systemd unit, e.g. ssh or nginx.service"`
 	Lines    int    `json:"lines,omitempty" jsonschema:"most recent entries to return (default 100, max 10000)"`
 	Since    string `json:"since,omitempty" jsonschema:"start time as journalctl accepts it, e.g. '1 hour ago', today, '2026-12-01 10:00'"`
@@ -188,6 +189,7 @@ func (r *registry) journal(ctx context.Context, in journalIn) (string, error) {
 	if in.Priority != "" && !priority.MatchString(in.Priority) {
 		return "", fmt.Errorf("priority %q: use emerg, alert, crit, err, warning, notice, info, debug or 0-7", in.Priority)
 	}
+	in.Grep = in.expression(in.Grep, false)
 	if in.Grep != "" {
 		if _, err := regexp.Compile(in.Grep); err != nil {
 			return "", fmt.Errorf("bad grep pattern: %w", err)
