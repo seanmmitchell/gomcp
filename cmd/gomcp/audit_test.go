@@ -1,18 +1,16 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/seanmmitchell/gomcp/internal/audit"
 	"github.com/seanmmitchell/gomcp/internal/tools"
 )
@@ -20,17 +18,43 @@ import (
 func TestAuditMigrateCommand(t *testing.T) {
 	dir := privateDir(t)
 	t.Setenv("GOMCP_DATA_DIR", dir)
-	t.Setenv("GOMCP_AUDIT_MIGRATE", "false") // the migrate command migrates anyway
+	t.Setenv("GOMCP_AUDIT_MIGRATE", "false")
 
 	// Without migrations a new database is refused.
 	os.WriteFile(filepath.Join(dir, "audit.db"), nil, 0o600)
 	if code, _, errOut := runArgs("audit"); code != 1 || !strings.Contains(errOut, "gomcp audit migrate") {
 		t.Errorf("audit on a database that is not set up: %d %q", code, errOut)
 	}
-	if code, out, errOut := runArgs("audit", "migrate"); code != 0 || !strings.Contains(out, "applied 2 migration(s); the audit schema is at version 2") {
+	// The migrate command always migrates: told not to, it stops.
+	for _, c := range []struct {
+		env  string
+		args []string
+		says string
+	}{
+		{"false", []string{"audit", "migrate"}, "GOMCP_AUDIT_MIGRATE=false says"},
+		{" Off", []string{"audit", "migrate"}, "GOMCP_AUDIT_MIGRATE=Off says"},
+		{"false", []string{"audit", "migrate", "--audit-migrate=false"}, "--audit-migrate=false says"},
+	} {
+		t.Setenv("GOMCP_AUDIT_MIGRATE", c.env)
+		code, out, errOut := runArgs(c.args...)
+		if code != 1 || out != "" || !strings.Contains(errOut, "always migrates, and "+c.says) || !strings.Contains(errOut, "gomcp audit --audit-migrate=false") {
+			t.Errorf("%v: %d %q %q", c.args, code, out, errOut)
+		}
+	}
+	if code, _, _ := runArgs("audit"); code != 1 {
+		t.Errorf("audit after audit migrate was told not to migrate: exit %d, want 1", code)
+	}
+	// Its help says so too, not that false only checks the schema.
+	if _, _, errOut := runArgs("audit", "migrate", "-h"); strings.Contains(errOut, "false only checks") || !strings.Contains(errOut, "must stay true") {
+		t.Errorf("audit migrate -h: %q", errOut)
+	}
+	if _, _, errOut := runArgs("audit", "-h"); !strings.Contains(errOut, "false only checks") {
+		t.Errorf("audit -h: %q", errOut)
+	}
+	if code, out, errOut := runArgs("audit", "migrate", "--audit-migrate=true"); code != 0 || !strings.Contains(out, "applied 4 migration(s); the audit schema is at version 4") {
 		t.Errorf("audit migrate: %d %q %q", code, out, errOut)
 	}
-	if code, out, errOut := runArgs("audit", "migrate"); code != 0 || !strings.Contains(out, "up to date (version 2)") {
+	if code, out, errOut := runArgs("audit", "migrate", "--audit-migrate"); code != 0 || !strings.Contains(out, "up to date (version 4)") {
 		t.Errorf("audit migrate again: %d %q %q", code, out, errOut)
 	}
 	if code, out, errOut := runArgs("audit"); code != 0 || !strings.Contains(out, "no tool calls") {
@@ -69,11 +93,24 @@ func TestAuditFlags(t *testing.T) {
 	if cfg := o.toolsConfig(nil); !cfg.AuditRequired || !cfg.AuditAllHosts || !cfg.AuditLogDetails || o.auditMigrate {
 		t.Errorf("from the environment: required %v, all hosts %v, details %v, migrate %v", cfg.AuditRequired, cfg.AuditAllHosts, cfg.AuditLogDetails, o.auditMigrate)
 	}
-	// An empty or unknown value keeps a default of true.
-	for v, want := range map[string]bool{"": true, " ": true, "ture": true, "0": false, "off": false, "No": false, "on": true} {
+	// An empty value keeps a default of true; one that is neither true nor
+	// false is an error, unless the flag is given.
+	for v, want := range map[string]bool{"": true, " ": true, "0": false, "off": false, "No": false, "on": true} {
 		t.Setenv("GOMCP_AUDIT_MIGRATE", v)
-		if o := parse(); o.auditMigrate != want {
-			t.Errorf("GOMCP_AUDIT_MIGRATE=%q: migrate %v, want %v", v, o.auditMigrate, want)
+		var o options
+		fs := flagSet("serve", &o, &bytes.Buffer{})
+		if err := fs.Parse(nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := o.checkEnv(fs); err != nil || o.auditMigrate != want {
+			t.Errorf("GOMCP_AUDIT_MIGRATE=%q: migrate %v (%v), want %v", v, o.auditMigrate, err, want)
+		}
+	}
+	t.Setenv("GOMCP_DATA_DIR", privateDir(t))
+	t.Setenv("GOMCP_AUDIT_MIGRATE", "ture")
+	for _, args := range [][]string{{"audit"}, {"audit", "migrate"}, {"tools"}} {
+		if code, _, errOut := runArgs(args...); code != 1 || !strings.Contains(errOut, `GOMCP_AUDIT_MIGRATE="ture"`) {
+			t.Errorf("%v with GOMCP_AUDIT_MIGRATE=ture: %d %q", args, code, errOut)
 		}
 	}
 	t.Setenv("GOMCP_AUDIT_MIGRATE", "false")
@@ -81,7 +118,6 @@ func TestAuditFlags(t *testing.T) {
 		t.Errorf("flags beat the environment: migrate %v, required %v", o.auditMigrate, o.auditRequired)
 	}
 
-	t.Setenv("GOMCP_DATA_DIR", privateDir(t))
 	if code, _, errOut := runArgs("serve", "--audit-db", "off", "--audit-required"); code != 1 || !strings.Contains(errOut, "--audit-required needs the audit log") {
 		t.Errorf("--audit-required without an audit log: %d %q", code, errOut)
 	}
@@ -114,7 +150,7 @@ func TestAuditCommandHostsAndEscapes(t *testing.T) {
 	}
 }
 
-// TestHelperServe is gomcp serve, started by TestKilledCallIsAudited.
+// TestHelperServe runs the CLI for stdio integration tests.
 func TestHelperServe(t *testing.T) {
 	args := os.Getenv("GOMCP_TEST_HELPER_SERVE")
 	if args == "" {
@@ -123,61 +159,83 @@ func TestHelperServe(t *testing.T) {
 	os.Exit(run(context.Background(), strings.Split(args, "\n"), os.Stdout, os.Stderr))
 }
 
-// A call that kills gomcp still leaves its record: it was written before
-// the command ran, and shows as interrupted.
+// Killing the execution process interrupts its original receipt. The
+// transport stays up and can report the loss without resubmitting the wait.
 func TestKilledCallIsAudited(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("kills the server with kill -9 $PPID from bash")
-	}
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not installed")
-	}
+	t.Setenv("GOMCP_CALL_SOCKET", "")
 	dir := privateDir(t)
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperServe$")
-	cmd.Env = append(os.Environ(), "GOMCP_TEST_HELPER_SERVE="+strings.Join([]string{"serve", "--data-dir", dir,
-		"--job-backend", "pipe", "--tmux-socket", "gomcp-test-killed", "--log-level", "error"}, "\n"))
-	stdin, _ := cmd.StdinPipe()
-	stdout, _ := cmd.StdoutPipe()
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer cmd.Process.Kill()
-	replies := bufio.NewReader(stdout)
-	io.WriteString(stdin, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}`+"\n")
-	if line, err := replies.ReadString('\n'); err != nil || !strings.Contains(line, `"id":1`) {
-		t.Fatalf("initialize: %q %v; stderr: %s", line, err, stderr.String())
-	}
-	io.WriteString(stdin, `{"jsonrpc":"2.0","method":"notifications/initialized"}`+"\n")
-	io.WriteString(stdin, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bash","arguments":{"command":"echo started; kill -9 $PPID"}}}`+"\n")
-	waited := make(chan error, 1)
-	go func() { waited <- cmd.Wait() }()
-	select {
-	case err := <-waited:
-		if err == nil {
-			t.Fatalf("gomcp exited cleanly; stderr: %s", stderr.String())
-		}
-	case <-time.After(60 * time.Second):
-		t.Fatalf("gomcp was not killed; stderr: %s", stderr.String())
-	}
-
-	st, err := audit.Open(context.Background(), audit.Options{Driver: "sqlite", DSN: filepath.Join(dir, "audit.db")})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cs, front := restartClient(t, ctx, "--data-dir", dir, "--job-backend", "pipe")
+	st, err := audit.Open(ctx, audit.Options{Driver: "sqlite", DSN: filepath.Join(dir, "audit.db")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	recs, err := st.Query(context.Background(), tools.AuditQuery{Failed: true})
-	if err != nil || len(recs) != 1 {
-		t.Fatalf("records of failed or unfinished calls: %+v (%v)", recs, err)
+	done := make(chan string, 1)
+	go func() {
+		reply, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "wait_for", Arguments: map[string]any{"file": filepath.Join(dir, "never-created"), "timeout": 25}})
+		if err != nil || !reply.IsError || len(reply.Content) == 0 {
+			done <- ""
+			return
+		}
+		done <- reply.Content[0].(*mcp.TextContent).Text
+	}()
+	query := tools.AuditQuery{Tool: "wait_for"}
+	var original tools.CallRecord
+	untilRestart(t, func() bool {
+		rows, err := st.Query(ctx, query)
+		if err != nil || len(rows) != 1 {
+			return false
+		}
+		original = rows[0]
+		return original.State == tools.StateRunning
+	})
+	// This private database belongs to the test and contains exactly one
+	// call. Only its worker, never the test or transport, may be stopped.
+	if original.PID <= 1 || original.PID == front.Process.Pid || original.PID == os.Getpid() || original.Client != "restart-test 1" {
+		t.Fatalf("unexpected worker: %+v", original)
 	}
-	r := recs[0]
-	if r.Tool != "bash" || !strings.Contains(r.Args, "kill -9 $PPID") || r.State != tools.StateInterrupted || r.PID != cmd.Process.Pid || r.Client != "e2e 1" {
-		t.Errorf("the record of the call that killed gomcp: %+v", r)
+	worker, err := os.FindProcess(original.PID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Release()
+	if err := worker.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case reason := <-done:
+		if !strings.Contains(reason, "worker disconnected") {
+			t.Fatalf("lost worker reply: %q", reason)
+		}
+	case <-ctx.Done():
+		t.Fatal("transport did not report the lost worker")
+	}
+	untilRestart(t, func() bool {
+		rows, err := st.Query(ctx, query)
+		return err == nil && len(rows) == 1 && rows[0].ID == original.ID && rows[0].State == tools.StateInterrupted
+	})
+	if out := restartCall(t, ctx, cs, "guest_health", nil); !strings.Contains(out, "active calls=0") {
+		t.Fatal(out)
+	}
+	// A new forwarded call on the same live transport needs a new worker.
+	// Make the interrupted wait's condition true. It must never be replayed.
+	path := filepath.Join(dir, "never-created")
+	restartCall(t, ctx, cs, "write_file", map[string]any{"path": path, "content": "replacement worker", "append": true})
+	if b, err := os.ReadFile(path); err != nil || string(b) != "replacement worker" {
+		t.Fatalf("new worker output: %q, %v", b, err)
+	}
+	writes, err := st.Query(ctx, tools.AuditQuery{Tool: "write_file"})
+	if err != nil || len(writes) != 1 || !writes[0].OK || writes[0].PID == front.Process.Pid {
+		t.Fatalf("replacement worker receipt: %+v, %v", writes, err)
+	}
+	if rows, err := st.Query(ctx, query); err != nil || len(rows) != 1 || rows[0].ID != original.ID || rows[0].State != tools.StateInterrupted {
+		t.Fatalf("interrupted wait after worker replacement: %+v, %v", rows, err)
 	}
 	t.Setenv("GOMCP_DATA_DIR", dir)
-	if _, out, _ := runArgs("audit", "--id", "1"); !strings.Contains(out, "INTERRUPTED") || !strings.Contains(out, "kill -9") {
-		t.Errorf("gomcp audit --id 1:\n%s", out)
+	if _, out, _ := runArgs("audit", "--id", strconv.FormatInt(original.ID, 10)); !strings.Contains(out, "INTERRUPTED") || !strings.Contains(out, "never-created") {
+		t.Fatal(out)
 	}
 }
 

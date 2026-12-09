@@ -73,3 +73,26 @@ func prepareDataDir(dir string, auditDB, jobs bool) error {
 	}
 	return nil
 }
+
+// prepareSessions creates, for stateful mode, the sessions directory in the
+// data directory and the directory the sessions' workspaces go in (if
+// any: a server without bash has none), and makes sure both are the
+// user's own, like the data directory: the session files hold the
+// variables agents exported (tokens, say), and another user who could
+// change the workspace directory could swap a session's workspace for one
+// of theirs.
+func prepareSessions(dataDir, workspaces string) error {
+	if err := privfs.MkdirAll(dataDir); err != nil {
+		return fmt.Errorf("data directory: %w (--data-dir sets another)", err)
+	}
+	if err := privfs.MkdirAll(filepath.Join(dataDir, "sessions")); err != nil {
+		return fmt.Errorf("data directory: %w (--data-dir sets another)", err)
+	}
+	if workspaces == "" {
+		return nil
+	}
+	if err := privfs.MkdirAll(workspaces); err != nil {
+		return fmt.Errorf("workspace directory: %w (--workspace-dir sets another)", err)
+	}
+	return nil
+}

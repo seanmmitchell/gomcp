@@ -17,8 +17,8 @@ func TestLinkRequest(t *testing.T) {
 	cancel()
 
 	// Over HTTP the call ends with its request, also when the handler's
-	// context is not cancelled with it (as the SDK's is not, for most
-	// protocol versions).
+	// context is not cancelled with it (as the SDK's is not: gomcp leaves
+	// PropagateRequestCancellation off).
 	req, endReq := context.WithCancel(context.Background())
 	ctx, cancel = linkRequest(context.WithoutCancel(WithRequest(req)))
 	defer cancel()
@@ -31,8 +31,8 @@ func TestLinkRequest(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the call did not end with its request")
 	}
-	if !errors.Is(context.Cause(ctx), errClientGone) {
-		t.Errorf("cause = %v, want %v", context.Cause(ctx), errClientGone)
+	if !errors.Is(context.Cause(ctx), ErrClientGone) {
+		t.Errorf("cause = %v, want %v", context.Cause(ctx), ErrClientGone)
 	}
 
 	// A call that ends first leaves the request alone.

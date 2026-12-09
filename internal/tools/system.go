@@ -141,6 +141,7 @@ func readKV(path, sep string) map[string]string {
 type healthIn struct{}
 
 type procIn struct {
+	toolJobOptions
 	Filter string `json:"filter,omitempty" jsonschema:"only processes whose user or command line contains this text (case-insensitive)"`
 	Sort   string `json:"sort,omitempty" jsonschema:"cpu (default), mem, pid or time"`
 	Limit  int    `json:"limit,omitempty" jsonschema:"most processes to return (default 50)"`
@@ -151,7 +152,7 @@ func (r *registry) addHealth() {
 		Name:  "guest_health",
 		Title: "Host health summary",
 		Description: "One-call health check of this host: OS, kernel, uptime, load, memory, swap, disk usage " +
-			"of /, failed systemd units, clock sync, the server's user and sudo access, and warnings for " +
+			"of /, open sessions, running background jobs, active MCP calls and their processes, failed systemd units, clock sync, the server's user and sudo access, and warnings for " +
 			"anything that looks wrong. Start here when asked how the machine is doing.",
 	}, false, r.health)
 }
@@ -228,6 +229,43 @@ func (r *registry) health(ctx context.Context, _ healthIn) (string, error) {
 	field("user", fmt.Sprintf("%s (uid %s), sudo: %s", h.User, h.UID, h.Sudo))
 	field("server", fmt.Sprintf("%s, pid %d, up %s", version.String(), os.Getpid(), duration(time.Since(started))))
 
+	// Stateful and stateless transports can share the same directory.
+	n, err := r.sessions.openCount()
+	if err != nil {
+		field("sessions", "unknown")
+	} else {
+		field("sessions", fmt.Sprintf("%d open", n))
+	}
+	if store, ok := r.cfg.Audit.(ActivityStore); ok {
+		query, cancel := context.WithTimeout(ctx, 3*time.Second)
+		activity, err := store.Activity(query)
+		cancel()
+		if err != nil {
+			field("MCP work", "unknown")
+		} else {
+			v := fmt.Sprintf("active calls=%d, execution processes=%d, active sessions=%d", activity.Calls, activity.Processes, activity.Sessions)
+			if activity.Unverified != 0 {
+				v += fmt.Sprintf(", unverified calls=%d", activity.Unverified)
+			}
+			field("MCP work", v)
+		}
+	} else {
+		field("MCP work", "unavailable (no activity store)")
+	}
+
+	query, cancel := context.WithTimeout(ctx, 3*time.Second)
+	running, unknown, err := r.jobs.activity(query)
+	cancel()
+	if err != nil {
+		field("jobs", "unknown")
+	} else {
+		v := fmt.Sprintf("%d running", running)
+		if unknown != 0 {
+			v += fmt.Sprintf(", %d unverified", unknown)
+		}
+		field("jobs", v)
+	}
+
 	status := "status: ok\n"
 	if len(warn) > 0 {
 		status = "status: WARNING - " + strings.Join(warn, "; ") + "\n"
@@ -251,7 +289,7 @@ type proc struct {
 }
 
 func (r *registry) addProcesses() {
-	add(r, &mcp.Tool{
+	addJobTool(r, &mcp.Tool{
 		Name:  "list_processes",
 		Title: "List processes",
 		Description: "List running processes (from ps) with PID, parent, user, CPU and memory use, resident " +

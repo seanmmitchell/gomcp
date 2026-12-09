@@ -19,6 +19,8 @@ import (
 )
 
 type waitIn struct {
+	toolJobOptions
+	patternOptions
 	Service  string `json:"service,omitempty" jsonschema:"systemd unit: wait until it reaches state"`
 	State    string `json:"state,omitempty" jsonschema:"with service: active (default), inactive, failed, activating, ..."`
 	Port     string `json:"port,omitempty" jsonschema:"TCP port (localhost) or host:port: wait until it accepts a connection"`
@@ -29,27 +31,28 @@ type waitIn struct {
 	Insecure bool   `json:"insecure,omitempty" jsonschema:"with url: accept any TLS certificate (self-signed lab hosts)"`
 	File     string `json:"file,omitempty" jsonschema:"file path: wait until it exists, or with pattern until a new line matches"`
 	Journal  string `json:"journal,omitempty" jsonschema:"systemd unit: wait until a new journal entry for it matches pattern"`
-	Pattern  string `json:"pattern,omitempty" jsonschema:"regular expression for file or journal lines"`
-	Existing bool   `json:"existing,omitempty" jsonschema:"with file and pattern: also match lines already in the file (default: only lines written after the wait starts)"`
-	Job      int    `json:"job,omitempty" jsonschema:"background job id: wait until it ends"`
-	Timeout  int    `json:"timeout,omitempty" jsonschema:"seconds to wait before giving up (the default and the maximum are in the tool description)"`
+	Pattern  string `json:"pattern,omitempty" jsonschema:"regular expression for a line in a file, the journal or job output"`
+	Existing bool   `json:"existing,omitempty" jsonschema:"with file or job and pattern: also match lines already present (default: only lines written after the wait starts)"`
+	Job      int    `json:"job,omitempty" jsonschema:"background job id: wait until it ends, or until its output matches pattern (requires job_output)"`
 }
 
 func (r *registry) addWait() {
-	// An invalid WaitHosts makes every port and url wait fail (gomcp
-	// serve and tools reject it at startup with CheckWaitHosts).
+	// An invalid mode or targets make every port and url wait fail
+	// (gomcp serve and tools reject it at startup with CheckWaitRules).
 	reach, open := "", false
-	if pol, err := newNetPolicy(r.cfg.WaitHosts); err == nil {
+	if pol, err := newNetPolicy(r.cfg.WaitMode, r.cfg.WaitTargets); err == nil {
 		reach, open = " "+pol.reach(), pol.openWorld()
 	}
 	const title = "Wait for a condition"
-	add(r, &mcp.Tool{
+	addJobTool(r, &mcp.Tool{
 		Name:  "wait_for",
 		Title: title,
 		Description: "Wait until one condition holds, instead of polling with sleep in bash: a systemd service " +
 			"reaches a state, a TCP port opens (or closes), a URL returns the expected status (and text), a " +
 			"file appears or gains a line matching pattern, the journal of a unit logs a line matching " +
-			"pattern, or a background job ends. Give exactly one of service, port, url, file, journal or " +
+			"pattern, or a background job ends or prints a line matching pattern. A job pattern watches new lines. " +
+			"Set existing: true for a marker the job may already have printed, including output returned at launch. " +
+			"Give exactly one of service, port, url, file, journal or " +
 			"job. Returns as soon as the condition holds, with how long it took; a timeout is an error that " +
 			"reports the last thing seen. Timeout " + FormatDuration(r.cfg.WaitTimeout) + " by default, at most " +
 			FormatDuration(r.cfg.WaitMaxTimeout) + "." + reach,
@@ -73,7 +76,7 @@ func (r *registry) waitFor(ctx context.Context, in waitIn) (string, error) {
 		return "", errors.New("give exactly one of service, port, url, file, journal or job")
 	}
 	timeout := timeoutFor(in.Timeout, r.cfg.WaitTimeout, r.cfg.WaitMaxTimeout)
-	pattern, err := compileOptional(in.Pattern, "pattern")
+	pattern, err := compileOptional(in.expression(in.Pattern, false), "pattern")
 	if err != nil {
 		return "", err
 	}
@@ -85,7 +88,7 @@ func (r *registry) waitFor(ctx context.Context, in waitIn) (string, error) {
 	)
 	var pol *netPolicy
 	if in.Port != "" || in.URL != "" {
-		if pol, err = newNetPolicy(r.cfg.WaitHosts); err != nil {
+		if pol, err = newNetPolicy(r.cfg.WaitMode, r.cfg.WaitTargets); err != nil {
 			return "", err
 		}
 	}
@@ -97,18 +100,24 @@ func (r *registry) waitFor(ctx context.Context, in waitIn) (string, error) {
 	case in.URL != "":
 		check, what, err = waitURL(in, pol)
 	case in.File != "":
+		in.File = expandPathIn(r.dir(ctx), in.File) // relative to the session's directory
 		check, what, err = waitFile(in, pattern, r.private())
 	case in.Journal != "":
 		check, what, err = r.waitJournal(in, pattern)
 		every = time.Second
 	case in.Job != 0:
-		check, what, err = r.waitJob(in)
+		check, what, err = r.waitJob(in, pattern)
 	}
 	if err != nil {
 		return "", err
 	}
 
 	start := time.Now()
+	if ready, _ := ctx.Value(toolJobContextKey{}).(string); ready != "" {
+		if err := os.WriteFile(ready, nil, 0600); err != nil {
+			return "", fmt.Errorf("acknowledging wait startup: %w", err)
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	last := ""
@@ -263,6 +272,7 @@ func waitURL(in waitIn, pol *netPolicy) (waitCheck, string, error) {
 	if in.Insecure {
 		t.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // asked for
 	}
+	redirected := false // by the request in progress (checks run one at a time)
 	client := &http.Client{
 		Transport: t,
 		Timeout:   10 * time.Second,
@@ -276,6 +286,7 @@ func waitURL(in waitIn, pol *netPolicy) (waitCheck, string, error) {
 			case req.URL.Scheme != "http" && req.URL.Scheme != "https":
 				return errRedirectScheme
 			}
+			redirected = true
 			return nil
 		},
 	}
@@ -291,9 +302,14 @@ func waitURL(in waitIn, pol *netPolicy) (waitCheck, string, error) {
 		if err != nil {
 			return false, "", err
 		}
+		redirected = false
 		res, err := client.Do(req)
 		if err != nil {
 			if b := asBlocked(err); b != nil {
+				if redirected {
+					// The server chose the destination: not named.
+					return false, "", &blockedError{redirect: true, mode: pol.mode}
+				}
 				return false, "", b
 			}
 			if ctx.Err() != nil {
@@ -320,8 +336,10 @@ func waitURL(in waitIn, pol *netPolicy) (waitCheck, string, error) {
 	}, what, nil
 }
 
-// waitFile waits for in.File. It keeps out of private, checked again
-// before each look: a symlink along the path may change during the wait.
+// waitFile waits for in.File. It keeps out of private and, on Windows, off
+// network and device paths, checked again before each look: a symlink or
+// junction along the path may change during the wait. A file it reads is
+// checked once open too (see privateState.checkOpen).
 func waitFile(in waitIn, pattern *regexp.Regexp, private privateState) (waitCheck, string, error) {
 	path, err := filePath(in.File) // no network or device paths on Windows
 	if err != nil {
@@ -332,10 +350,16 @@ func waitFile(in waitIn, pattern *regexp.Regexp, private privateState) (waitChec
 	}
 	if pattern == nil {
 		return func(context.Context) (bool, string, error) {
+			if err := checkLocalPath(path); err != nil {
+				return false, "", err
+			}
 			if err := private.check(path); err != nil {
 				return false, "", err
 			}
 			st, err := os.Stat(path)
+			if errors.Is(err, os.ErrPermission) {
+				return false, "", pathErr(err)
+			}
 			if err != nil {
 				return false, "", nil
 			}
@@ -351,9 +375,17 @@ func waitFile(in waitIn, pattern *regexp.Regexp, private privateState) (waitChec
 	if st, err := os.Stat(path); err == nil && !in.Existing {
 		t.offset = st.Size()
 		t.id = st
-		t.mark = t.markAt(t.offset)
+		f, st, err := t.open()
+		if err != nil {
+			return nil, "", err
+		}
+		if f != nil {
+			t.offset, t.id = st.Size(), st
+			t.mark = markAt(f, t.offset)
+			f.Close()
+		}
 	}
-	return t.check, fmt.Sprintf("a line matching %q in %s", in.Pattern, path), nil
+	return t.check, fmt.Sprintf("a line matching %s in %s", displayPattern(pattern.String()), path), nil
 }
 
 // fileTail follows a growing file for waitFile, line by line.
@@ -373,17 +405,41 @@ type fileTail struct {
 // oldest part is skipped.
 const tailRead = 8 << 20
 
-// markAt returns the (up to) 64 bytes before off.
-func (t *fileTail) markAt(off int64) []byte {
+// open opens the file for a look, once it is seen to be a regular file
+// (opening a named pipe blocks until a writer comes), and refuses it if it
+// is gomcp's private state. It returns no file and no error while there is
+// none to read; the stat is of the open file.
+func (t *fileTail) open() (*os.File, os.FileInfo, error) {
+	st, err := os.Stat(t.path)
+	if errors.Is(err, os.ErrPermission) {
+		return nil, nil, pathErr(err)
+	}
+	if err != nil {
+		return nil, nil, nil
+	}
+	if !st.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s is now a %s, not a regular file", t.path, fileType(st.Mode()))
+	}
+	f, st, err := openRegular(t.path, os.O_RDONLY, 0)
+	switch {
+	case errors.Is(err, os.ErrPermission) || (err != nil && st != nil):
+		return nil, nil, err // unreadable or no longer a regular file
+	case err != nil:
+		return nil, nil, nil
+	}
+	if err := t.private.checkOpen(f); err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, st, nil
+}
+
+// markAt returns the (up to) 64 bytes of f before off.
+func markAt(f *os.File, off int64) []byte {
 	n := min(off, 64)
 	if n == 0 {
 		return nil
 	}
-	f, err := os.Open(t.path)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
 	b := make([]byte, n)
 	if k, err := f.ReadAt(b, off-n); err != nil || int64(k) != n {
 		return nil
@@ -397,16 +453,17 @@ func (t *fileTail) restart(st os.FileInfo) {
 }
 
 func (t *fileTail) check(context.Context) (bool, string, error) {
+	if err := checkLocalPath(t.path); err != nil {
+		return false, "", err
+	}
 	if err := t.private.check(t.path); err != nil {
 		return false, "", err
 	}
-	st, err := os.Stat(t.path)
-	if err != nil {
-		return false, "", nil
+	f, st, err := t.open()
+	if f == nil {
+		return false, "", err
 	}
-	if !st.Mode().IsRegular() {
-		return false, "", fmt.Errorf("%s is now a %s, not a regular file", t.path, fileType(st.Mode()))
-	}
+	defer f.Close()
 	switch {
 	case t.id != nil && !os.SameFile(t.id, st): // rotated: a new file
 		t.restart(st)
@@ -414,14 +471,14 @@ func (t *fileTail) check(context.Context) (bool, string, error) {
 	case st.Size() < t.offset: // truncated
 		t.restart(st)
 		return false, t.path + " was truncated", nil
-	case t.mark != nil && !bytes.Equal(t.markAt(t.offset), t.mark):
+	case t.mark != nil && !bytes.Equal(markAt(f, t.offset), t.mark):
 		// Truncated and written again past the old offset before this check.
 		t.restart(st)
 		return false, t.path + " was rewritten", nil
 	}
 	t.id = st
 
-	data, _, skipped, err := readFrom(t.path, t.offset, tailRead)
+	data, _, skipped, err := readOpen(f, t.offset, tailRead)
 	if err != nil {
 		return false, "", nil
 	}
@@ -435,7 +492,7 @@ func (t *fileTail) check(context.Context) (bool, string, error) {
 		i := bytes.IndexByte(data, '\n')
 		if i < 0 {
 			t.offset, t.partial = base+int64(len(data)), ""
-			t.mark = t.markAt(t.offset)
+			t.mark = markAt(f, t.offset)
 			return false, "", nil
 		}
 		data, base, t.midLine = data[i+1:], base+int64(i)+1, false
@@ -444,14 +501,14 @@ func (t *fileTail) check(context.Context) (bool, string, error) {
 	// Complete lines are matched once; the offset then moves past them.
 	end := bytes.LastIndexByte(data, '\n')
 	if end >= 0 {
-		for _, l := range strings.Split(string(data[:end]), "\n") {
-			if l = strings.TrimSuffix(l, "\r"); t.pattern.MatchString(l) {
-				return true, "matched: " + clipLine(l, 300), nil
+		for l := range strings.SplitAfterSeq(string(data[:end+1]), "\n") {
+			if l != "" && matchesLine(t.pattern, l) {
+				return true, "matched: " + clipLine(strings.TrimRight(l, "\r\n"), 300), nil
 			}
 		}
 	}
 	t.offset = base + int64(end) + 1
-	t.mark = t.markAt(t.offset)
+	t.mark = markAt(f, t.offset)
 
 	// An unterminated last line may still grow, so it is read again next
 	// time. It is matched once it has stayed the same for a whole interval
@@ -490,23 +547,29 @@ func (r *registry) waitJournal(in waitIn, pattern *regexp.Regexp) (waitCheck, st
 		if done, err := helperFailed(ctx, res, err, "journalctl"); done {
 			return false, "", err
 		}
-		for _, l := range strings.Split(res.Output, "\n") {
+		for l := range strings.SplitAfterSeq(res.Output, "\n") {
 			if c, ok := strings.CutPrefix(l, "-- cursor: "); ok {
 				cursor = strings.TrimSpace(c)
 				continue
 			}
-			if l != "" && pattern.MatchString(strings.TrimSuffix(l, "\r")) {
-				return true, "matched: " + clipLine(l, 300), nil
+			if l != "" && matchesLine(pattern, l) {
+				return true, "matched: " + clipLine(strings.TrimRight(l, "\r\n"), 300), nil
 			}
 		}
 		return false, "", nil
-	}, fmt.Sprintf("a journal line from %s matching %q", in.Journal, in.Pattern), nil
+	}, fmt.Sprintf("a journal line from %s matching %s", in.Journal, displayPattern(pattern.String())), nil
 }
 
-func (r *registry) waitJob(in waitIn) (waitCheck, string, error) {
+func (r *registry) waitJob(in waitIn, pattern *regexp.Regexp) (waitCheck, string, error) {
+	if pattern != nil && !r.enabled("job_output", false) {
+		return nil, "", errors.New("a job output pattern requires job_output to be enabled on this server")
+	}
 	j, err := r.jobs.load(in.Job)
 	if err != nil {
 		return nil, "", err
+	}
+	if pattern != nil {
+		return r.jobs.waitForPattern(j, pattern, in.Existing)
 	}
 	return func(ctx context.Context) (bool, string, error) {
 		st := r.jobs.state(ctx, j)

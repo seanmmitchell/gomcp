@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -73,6 +74,28 @@ func beginCall(t *testing.T, st *Store, command string) int64 {
 	return id
 }
 
+// A successful completion can enter the retry queue after SQL selected an
+// unfinished call as failed. Its place on the page belongs to the next match.
+func TestFailedPageFillsAfterConcurrentCompletion(t *testing.T) {
+	setRetries(t, time.Hour, time.Hour)
+	st, _ := keptStores(t, &bytes.Buffer{})
+	oldest := beginCall(t, st, "oldest")
+	middle := beginCall(t, st, "middle")
+	newest := beginCall(t, st, "newest")
+	var once sync.Once
+	if err := st.read.Callback().Query().After("gorm:query").Register("test:complete-after-query", func(db *gorm.DB) {
+		once.Do(func() {
+			st.keep(keptResult{id: newest, tool: "bash", res: result{ok: true, finishedAt: time.Now()}})
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.Query(t.Context(), tools.AuditQuery{Tool: "bash", Failed: true, Limit: 2})
+	if err != nil || len(rows) != 2 || rows[0].ID != middle || rows[1].ID != oldest {
+		t.Fatalf("failed page = %+v (%v), want IDs %d and %d", rows, err, middle, oldest)
+	}
+}
+
 // A result the database did not take when the call ended is stored by a
 // later try, with the real outcome of the call.
 func TestFinishRetried(t *testing.T) {
@@ -114,6 +137,156 @@ func TestFinishRetried(t *testing.T) {
 	}
 }
 
+// Stopping one drain waiter must not cancel the background retry that
+// owns the results. A later waiter can still drain them all.
+func TestWaitForResultsAfterCanceledWait(t *testing.T) {
+	setRetries(t, 10*time.Millisecond, 20*time.Millisecond)
+	var logs bytes.Buffer
+	worker, observer := keptStores(t, &logs)
+	var recovering atomic.Bool
+	retrying := make(chan struct{})
+	firstRetry := sync.OnceFunc(func() { close(retrying) })
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	hookResults(t, worker, func() error {
+		if !recovering.Load() {
+			return errors.New("audit unavailable")
+		}
+		firstRetry()
+		<-release
+		return nil
+	})
+
+	results := []tools.CallRecord{{Tool: "wait_for", OK: true, Output: "ready"}, {Tool: "wait_for", Error: "timed out"}}
+	var ids []int64
+	for _, result := range results {
+		id, err := worker.Begin(t.Context(), tools.CallRecord{Started: time.Now(), Host: "kali", PID: os.Getpid(), Tool: result.Tool})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := worker.Finish(t.Context(), id, result); err == nil {
+			t.Fatal("completion succeeded while the database was unavailable")
+		}
+		ids = append(ids, id)
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	recovering.Store(true)
+	select {
+	case <-retrying:
+	case <-ctx.Done():
+		t.Fatal("retry did not start")
+	}
+	wait, cancel := context.WithCancel(ctx)
+	returned := make(chan struct{})
+	go func() { worker.WaitForResults(wait); close(returned) }()
+	cancel()
+	select {
+	case <-returned:
+	case <-ctx.Done():
+		t.Fatal("canceling a drain waiter left it blocked on the database")
+	}
+	for _, id := range ids {
+		if r := get(t, observer, id); r.State == "" {
+			t.Fatalf("receipt %d finished while its retry was blocked", id)
+		}
+	}
+	unblock()
+	worker.WaitForResults(ctx)
+	if err := ctx.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range ids {
+		r := get(t, observer, id)
+		if r.State != "" || r.OK != results[i].OK || r.Output != results[i].Output || r.Error != results[i].Error {
+			t.Fatalf("drained receipt %d: %+v, want %+v", id, r, results[i])
+		}
+	}
+}
+
+func TestRetentionAndActivityDuringCompletionFailure(t *testing.T) {
+	setRetries(t, time.Hour, time.Hour)
+	var logs bytes.Buffer
+	worker, front := keptStores(t, &logs)
+	exerciseRetentionDuringCompletionFailure(t, worker, front)
+}
+
+func exerciseRetentionDuringCompletionFailure(t *testing.T, worker, front *Store) {
+	t.Helper()
+	ctx := t.Context()
+	start := time.Now()
+	id, err := worker.Begin(ctx, tools.CallRecord{Started: start, Host: "kali", PID: os.Getpid(), Tool: "wait_for"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPrune := func() {
+		t.Helper()
+		if n, err := front.Prune(ctx, 20*time.Millisecond); n != 0 || err != nil {
+			t.Fatalf("pruning an outstanding or freshly completed call: deleted %d, %v", n, err)
+		}
+	}
+	checkActivity := func(calls, unknown int) {
+		t.Helper()
+		a, err := front.Activity(ctx)
+		if err != nil || a.Calls != calls || a.Processes != calls || a.Unverified != unknown {
+			t.Fatalf("calls=%d, unverified=%d: %+v, %v", calls, unknown, a, err)
+		}
+	}
+	time.Sleep(40 * time.Millisecond)
+	checkPrune()
+	checkActivity(1, 0)
+	var down atomic.Bool
+	down.Store(true)
+	hookResults(t, worker, func() error {
+		if down.Load() {
+			return errors.New("temporary completion failure")
+		}
+		return nil
+	})
+	// The retry must persist the original wall time, even when it differs
+	// from the tool runtime or the time of the retry.
+	finished := time.Now().Add(-15 * time.Minute).UTC().Truncate(time.Microsecond)
+	if err := worker.Finish(ctx, id, tools.CallRecord{Finished: finished, Duration: time.Millisecond, OK: true, Output: "original result"}); err == nil {
+		t.Fatal("completion unexpectedly succeeded")
+	}
+	// The owner process is still live while its result awaits a retry.
+	checkActivity(0, 1)
+	if r := get(t, worker, id); !r.Finished.Equal(finished) {
+		t.Fatalf("queued completion time = %v, want %v", r.Finished, finished)
+	}
+	checkPrune()
+	down.Store(false)
+	if err := worker.storeKept(ctx); err != nil {
+		t.Fatal(err)
+	}
+	longStart := time.Now().Add(-48 * time.Hour)
+	// A queued call can start long before its handler runs.
+	if err := worker.Record(ctx, tools.CallRecord{Started: longStart, Finished: time.Now(), Duration: time.Millisecond, Host: "kali", Tool: "bash", OK: true}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := front.Prune(ctx, time.Hour); n != 0 || err != nil {
+		t.Fatalf("pruned a recently completed result: %d, %v", n, err)
+	}
+	if r := get(t, front, id); r.State != "" || r.Output != "original result" || !r.Finished.Equal(finished) {
+		t.Fatalf("recovered receipt: %+v", r)
+	}
+	if n, err := front.Prune(ctx, 10*time.Minute); n != 1 || err != nil {
+		t.Fatalf("expected only the retried result to have expired, deleted %d: %v", n, err)
+	}
+
+	// A host with an older binary can write such rows after migration.
+	for _, runtime := range []time.Duration{time.Second, 48 * time.Hour} {
+		row := toolCall{StartedAt: longStart.UTC(), DurationMs: runtime.Milliseconds(), Finished: true, Host: "kali", Tool: "bash"}
+		if err := worker.db.Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := front.Prune(ctx, time.Hour); n != 1 || err != nil {
+		t.Fatalf("legacy retention deleted %d: %v", n, err)
+	}
+}
+
 // Close stores the results that wait to be stored. Until then the process
 // that ran the call shows its result.
 func TestCloseStoresKeptResults(t *testing.T) {
@@ -152,6 +325,50 @@ func TestCloseStoresKeptResults(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "could not be stored") {
 		t.Errorf("log:\n%s", logs.String())
+	}
+}
+
+// While Finish writes a result, the process that ran the call shows it as
+// running, not as unfinished; then with its result, stored or kept.
+func TestRunningWhileFinishing(t *testing.T) {
+	setRetries(t, time.Hour, time.Hour)
+	var logs bytes.Buffer
+	st, _ := keptStores(t, &logs)
+	var (
+		id     atomic.Int64
+		down   atomic.Bool
+		during []string
+	)
+	hookResults(t, st, func() error {
+		if id := id.Swap(0); id != 0 { // Finish's write, not Close's
+			during = append(during, get(t, st, id).State)
+		}
+		if down.Load() {
+			return errors.New("database is locked")
+		}
+		return nil
+	})
+
+	ctx := context.Background()
+	stored := beginCall(t, st, "make")
+	id.Store(stored)
+	if err := st.Finish(ctx, stored, tools.CallRecord{Tool: "bash", OK: true, Output: "built"}); err != nil {
+		t.Fatal(err)
+	}
+	down.Store(true)
+	kept := beginCall(t, st, "make check")
+	id.Store(kept)
+	if err := st.Finish(ctx, kept, tools.CallRecord{Tool: "bash", Error: "exit status 2"}); err == nil {
+		t.Fatal("Finish with the database locked succeeded")
+	}
+	if !slices.Equal(during, []string{tools.StateRunning, tools.StateRunning}) {
+		t.Errorf("states while the results were written: %q, want running", during)
+	}
+	if r := get(t, st, stored); r.State != "" || !r.OK || r.Output != "built" {
+		t.Errorf("a call whose result was stored: %+v", r)
+	}
+	if r := get(t, st, kept); r.State != "" || r.OK || r.Error != "exit status 2" {
+		t.Errorf("a call whose result was kept: %+v", r)
 	}
 }
 
@@ -202,7 +419,7 @@ func TestQueryKeptResults(t *testing.T) {
 }
 
 // At most maxKept results wait to be stored: past that the oldest is
-// dropped, with a warning.
+// dropped, with an error in the log.
 func TestKeptResultsBound(t *testing.T) {
 	setRetries(t, time.Hour, time.Hour)
 	defer func(n int) { maxKept = n }(maxKept)
@@ -249,13 +466,14 @@ func TestKeptResultsBound(t *testing.T) {
 		}
 	}
 	l := logs.String()
-	if strings.Count(l, "dropping the oldest") != 1 || !strings.Contains(l, "record="+strconv.FormatInt(ids[0], 10)) {
+	if strings.Count(l, "level=ERROR msg=\"audit: too many call results wait to be stored; dropping the oldest") != 1 || !strings.Contains(l, "record="+strconv.FormatInt(ids[0], 10)) {
 		t.Errorf("log:\n%s", l)
 	}
 }
 
 // Close gives up on a database that does not answer, after closeTimeout,
-// and says which results were not stored.
+// and says which results were not stored, at the error level: a log that
+// shows only errors keeps it too.
 func TestCloseDoesNotHang(t *testing.T) {
 	setRetries(t, time.Hour, time.Hour)
 	defer func(d time.Duration) { closeTimeout = d }(closeTimeout)
@@ -283,7 +501,7 @@ func TestCloseDoesNotHang(t *testing.T) {
 		t.Errorf("Close took %s", took)
 	}
 	l := logs.String()
-	if !strings.Contains(l, "could not be stored") || !strings.Contains(l, "records=["+strconv.FormatInt(id, 10)+"]") {
+	if !strings.Contains(l, "level=ERROR msg=\"audit: the results of these calls could not be stored") || !strings.Contains(l, "records=["+strconv.FormatInt(id, 10)+"]") {
 		t.Errorf("log:\n%s", l)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -32,6 +33,7 @@ func resultBudget(maxOutput int) int { return max(maxOutput-300, maxOutput/2) }
 var pseudoFS = map[string]bool{"/proc": true, "/sys": true, "/dev": true}
 
 type findIn struct {
+	toolJobOptions
 	Path       string `json:"path,omitempty" jsonschema:"directory to search (default: the home directory)"`
 	Name       string `json:"name,omitempty" jsonschema:"glob matched against each entry's base name, e.g. *.conf or id_*"`
 	Type       string `json:"type,omitempty" jsonschema:"only entries of this type: file, dir or symlink"`
@@ -41,6 +43,8 @@ type findIn struct {
 }
 
 type searchIn struct {
+	toolJobOptions
+	patternOptions
 	Pattern    string `json:"pattern" jsonschema:"RE2 regular expression (or plain text with literal) to look for in each line"`
 	Path       string `json:"path,omitempty" jsonschema:"file or directory to search (default: the home directory)"`
 	Glob       string `json:"glob,omitempty" jsonschema:"only search files whose base name matches this glob, e.g. *.py"`
@@ -50,7 +54,11 @@ type searchIn struct {
 }
 
 func (r *registry) addSearch() {
-	add(r, &mcp.Tool{
+	large := "read it with read_file, a range of lines at a time"
+	if r.enabled("bash", true) {
+		large = "use bash with grep"
+	}
+	addJobTool(r, &mcp.Tool{
 		Name:  "find_files",
 		Title: "Find files",
 		Description: "Find files and directories under a path by name glob, type and depth, like find(1). " +
@@ -58,20 +66,24 @@ func (r *registry) addSearch() {
 			"stops at limit, or when it fills the output.",
 	}, false, r.findFiles)
 
-	add(r, &mcp.Tool{
+	addJobTool(r, &mcp.Tool{
 		Name:  "search_text",
 		Title: "Search file contents",
 		Description: "Search the lines of a file, or of every text file under a directory, for a regular " +
 			"expression, like grep -rn. Returns path:line: text, and stops at max_results or when the " +
 			"matches fill the output. Binary files, files over 32 MiB and /proc, /sys and /dev are " +
-			"skipped; a single file over 32 MiB is refused (use bash with grep).",
+			"skipped; a single file over 32 MiB is refused (" + large + ").",
 	}, false, r.searchText)
 }
 
-// walk calls fn for every entry under root, depth 0 being root itself. It
-// skips the pseudo file systems and gomcp's private state (see
-// privateState), and counts unreadable directories.
-func walk(ctx context.Context, root string, maxDepth int, private privateState, fn func(path string, d fs.DirEntry, depth int) error) (denied int, err error) {
+// walk calls fn for every entry under root, depth 0 being root itself, in
+// lexical order, without following symlinks. It skips the pseudo file
+// systems and gomcp's private state (see privateState), and counts
+// unreadable directories. With private state it opens each directory, and
+// passes each entry to fn so that a file is opened (see openEntry), from
+// the directory above it (see walkDir), and checks each directory before
+// it reads it (checkOpenIn, with cleared).
+func walk(ctx context.Context, root string, maxDepth int, private privateState, cleared map[string]bool, fn func(path string, d fs.DirEntry, depth int) error) (denied int, err error) {
 	sep := string(filepath.Separator)
 	base := strings.Count(strings.TrimRight(filepath.Clean(root), sep), sep)
 	// WalkDir does not follow a root that is a symlink (/bin on merged-/usr
@@ -81,6 +93,9 @@ func walk(ctx context.Context, root string, maxDepth int, private privateState, 
 		if st, err := os.Stat(root); err == nil && st.IsDir() && !strings.HasSuffix(root, sep) {
 			root += sep
 		}
+	}
+	if len(private) > 0 {
+		return walkChecked(ctx, root, maxDepth, private, cleared, fn)
 	}
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
@@ -103,12 +118,6 @@ func walk(ctx context.Context, root string, maxDepth int, private privateState, 
 		if d.IsDir() && path != root && pseudoFS[path] {
 			return fs.SkipDir
 		}
-		if path != root && private.skip(path, d.Name()) {
-			if d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
 		if err := fn(path, d, depth); err != nil {
 			return err
 		}
@@ -120,10 +129,145 @@ func walk(ctx context.Context, root string, maxDepth int, private privateState, 
 	return denied, err
 }
 
+// A walkDir is a directory a walk with private state has open: file is the
+// directory, open for reading, and open and openFile open the directory or
+// the file name in it (at path) without following a link out of it.
+type walkDir interface {
+	file() *os.File
+	open(name, path string) (walkDir, error)
+	openFile(name, path string) (*os.File, error)
+	Close() error
+}
+
+// walkEntry is an entry a walk with private state passes to fn, with the
+// directory it is in, so that a file is opened from there (open).
+type walkEntry struct {
+	fs.DirEntry
+	dir  walkDir
+	path string
+}
+
+// openEntry is openRegular for reading for the file d at path that walk
+// passed to fn: on a walk with private state it is opened from the
+// directory the walk read, not by path, which a link that took that
+// directory's place since could lead elsewhere.
+func openEntry(path string, d fs.DirEntry) (*os.File, fs.FileInfo, error) {
+	if e, ok := d.(walkEntry); ok {
+		return e.open()
+	}
+	return openRegular(path, os.O_RDONLY, 0)
+}
+
+// open is openRegular for a file a walk found, opened for reading from
+// the directory it is in.
+func (e walkEntry) open() (*os.File, fs.FileInfo, error) {
+	f, err := e.dir.openFile(e.Name(), e.path)
+	if err != nil {
+		return nil, nil, pathErr(err)
+	}
+	st, err := f.Stat()
+	if err == nil && !st.Mode().IsRegular() {
+		err = fmt.Errorf("%s is a %s, not a regular file", e.path, fileType(st.Mode()))
+	}
+	if err != nil {
+		f.Close()
+		return nil, st, err
+	}
+	return f, st, nil
+}
+
+// walkChecked is walk with private state.
+func walkChecked(ctx context.Context, root string, maxDepth int, private privateState, cleared map[string]bool, fn func(path string, d fs.DirEntry, depth int) error) (int, error) {
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	fi, err := os.Lstat(root)
+	if err != nil {
+		return 0, pathErr(err)
+	}
+	d := fs.FileInfoToDirEntry(fi)
+	if err := fn(root, d, 0); err != nil || !d.IsDir() {
+		return 0, err
+	}
+	dir, err := openWalkDir(root)
+	if err != nil {
+		return 0, pathErr(err)
+	}
+	defer dir.Close()
+	if cleared == nil {
+		cleared = map[string]bool{}
+	}
+	w := walker{ctx: ctx, maxDepth: maxDepth, private: private, cleared: cleared, fn: fn}
+	err = w.walk(dir, root, 0)
+	return w.denied, err
+}
+
+// walker is the state of one walkChecked.
+type walker struct {
+	ctx      context.Context
+	maxDepth int
+	private  privateState
+	cleared  map[string]bool
+	fn       func(path string, d fs.DirEntry, depth int) error
+	denied   int
+}
+
+// walk reads dir, the directory at path, and walks its entries.
+func (w *walker) walk(dir walkDir, path string, depth int) error {
+	f := dir.file()
+	if err := w.private.checkOpenIn(f, w.cleared); err != nil {
+		if depth == 0 {
+			return err
+		}
+		return nil // gomcp's state under another name: left out
+	}
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		if w.ctx.Err() != nil {
+			return w.ctx.Err()
+		}
+		if depth == 0 {
+			return pathErr(err)
+		}
+		w.denied++
+		return nil
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	for _, e := range entries {
+		if w.ctx.Err() != nil {
+			return w.ctx.Err()
+		}
+		p := filepath.Join(path, e.Name())
+		if e.IsDir() && pseudoFS[p] || w.private.skip(p, e) {
+			continue
+		}
+		if err := w.fn(p, walkEntry{e, dir, p}, depth+1); err != nil {
+			return err
+		}
+		if !e.IsDir() || w.maxDepth > 0 && depth+1 >= w.maxDepth {
+			continue
+		}
+		sub, err := dir.open(e.Name(), p)
+		if err != nil {
+			if w.ctx.Err() != nil {
+				return w.ctx.Err()
+			}
+			w.denied++
+			continue
+		}
+		err = w.walk(sub, p, depth+1)
+		sub.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 var errEnough = errors.New("enough results")
 
 func (r *registry) findFiles(ctx context.Context, in findIn) (string, error) {
-	root, err := filePath(in.Path)
+	root, err := filePathIn(r.dir(ctx), in.Path)
 	if err != nil {
 		return "", err
 	}
@@ -156,7 +300,7 @@ func (r *registry) findFiles(ctx context.Context, in findIn) (string, error) {
 
 	var b strings.Builder
 	found, full := 0, false
-	denied, err := walk(ctx, root, in.MaxDepth, private, func(path string, d fs.DirEntry, depth int) error {
+	denied, err := walk(ctx, root, in.MaxDepth, private, nil, func(path string, d fs.DirEntry, depth int) error {
 		if depth == 0 {
 			return nil
 		}
@@ -224,7 +368,7 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 	if in.Pattern == "" {
 		return "", errors.New("pattern is empty")
 	}
-	expr := in.Pattern
+	expr := in.expression(in.Pattern, in.Literal)
 	if in.Literal {
 		expr = regexp.QuoteMeta(expr)
 	}
@@ -245,7 +389,7 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 		maxResults = 200
 	}
 	maxResults = min(maxResults, maxSearchResults)
-	root, err := filePath(in.Path)
+	root, err := filePathIn(r.dir(ctx), in.Path)
 	if err != nil {
 		return "", err
 	}
@@ -257,16 +401,29 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 	// away, and keeping them could take more memory than the server has.
 	budget := resultBudget(r.cfg.MaxOutput)
 
+	cleared := map[string]bool{} // see checkOpenIn
 	var b strings.Builder
 	matches, files, searched, skipped, cut := 0, 0, 0, 0, 0
 	full := false
-	searchFile := func(path string) error {
-		f, st, err := openRegular(path, os.O_RDONLY, 0)
+	// searchFile searches the file at path, which a walk found as d (or
+	// nil: the file searched).
+	searchFile := func(path string, d fs.DirEntry) error {
+		f, st, err := openEntry(path, d)
 		if err != nil {
+			if d == nil && errors.Is(err, fs.ErrPermission) {
+				return err // the file the caller explicitly asked to search
+			}
 			skipped++
 			return nil
 		}
 		defer f.Close()
+		if err := private.checkOpenIn(f, cleared); err != nil {
+			if path == root {
+				return err
+			}
+			skipped++ // gomcp's state under another name
+			return nil
+		}
 		if st.Size() > maxSearchFileSize { // it grew since the walk saw it
 			skipped++
 			return nil
@@ -282,15 +439,23 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 		searched++
 		sc := bufio.NewScanner(br)
 		sc.Buffer(make([]byte, 64<<10), 1<<20)
+		sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+			n, line, err := bufio.ScanLines(data, atEOF)
+			if line != nil {
+				line = data[:n] // retain the terminator for expressions that consume it
+			}
+			return n, line, err
+		})
 		hit := false
 		for n := 1; sc.Scan(); n++ {
-			if !re.Match(sc.Bytes()) {
+			text := sc.Text()
+			if !matchesLine(re, text) {
 				continue
 			}
 			if matches == maxResults {
 				return errEnough
 			}
-			line := strings.ToValidUTF8(strings.TrimRight(sc.Text(), "\r"), "�")
+			line := strings.ToValidUTF8(strings.TrimRight(text, "\r\n"), "�")
 			entry := fmt.Sprintf("%s:%d: %s\n", path, n, clipLine(line, 300))
 			if b.Len()+len(entry) > budget && matches > 0 {
 				full = true
@@ -324,11 +489,15 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 		// Opening a named pipe would block until a writer comes.
 		return "", fmt.Errorf("%s is a %s, not a regular file", root, fileType(st.Mode()))
 	case !st.IsDir() && st.Size() > maxSearchFileSize:
-		return "", fmt.Errorf("%s is %s; search_text reads files up to %s: use bash with grep", root, humanSize(st.Size()), humanSize(maxSearchFileSize))
+		hint := "read it with read_file, a range of lines at a time (offset and limit)"
+		if r.enabled("bash", true) {
+			hint = "use bash with grep"
+		}
+		return "", fmt.Errorf("%s is %s; search_text reads files up to %s: %s", root, humanSize(st.Size()), humanSize(maxSearchFileSize), hint)
 	case !st.IsDir():
-		err = searchFile(root)
+		err = searchFile(root, nil)
 	default:
-		denied, err = walk(ctx, root, 0, private, func(path string, d fs.DirEntry, _ int) error {
+		denied, err = walk(ctx, root, 0, private, cleared, func(path string, d fs.DirEntry, _ int) error {
 			if !d.Type().IsRegular() {
 				return nil
 			}
@@ -341,7 +510,7 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 				skipped++
 				return nil
 			}
-			return searchFile(path)
+			return searchFile(path, d)
 		})
 	}
 	if err != nil && !errors.Is(err, errEnough) {

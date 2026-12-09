@@ -14,25 +14,30 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // CallRecord is one tool call in the audit log.
 type CallRecord struct {
-	ID        int64
-	Started   time.Time
-	Duration  time.Duration
-	Host      string
-	Tool      string
-	Args      string // the arguments the call ran with, as JSON
-	OK        bool
-	Error     string
-	Output    string // possibly shortened by the store
-	Client    string // MCP client name and version
-	Session   string // MCP session id (HTTP)
-	Remote    string // client address
-	Transport string // stdio or http
-	PID       int    // the gomcp process that ran the call
+	ID       int64
+	Started  time.Time
+	Finished time.Time // wall clock when the result became available; zero for unfinished or legacy rows
+	Duration time.Duration
+	Host     string
+	Tool     string
+	Args     string // the arguments the call ran with, as JSON
+	OK       bool
+	Error    string
+	Output   string // possibly shortened by the store
+	Client   string // MCP client name and version
+	Session  string // MCP session id (HTTP)
+	// AgentSession is the gomcp session (session_start, stateful mode)
+	// the call was made in; empty without one.
+	AgentSession string
+	Remote       string // client address
+	Transport    string // stdio or http
+	PID          int    // the gomcp process that ran the call
 	// State is empty for a call that ended. A call whose start was recorded
 	// but not its end is StateRunning, StateInterrupted or StateUnfinished.
 	State string
@@ -52,8 +57,19 @@ type AuditQuery struct {
 	Since    time.Time
 	Failed   bool   // only calls that failed or did not finish
 	Contains string // in the arguments, output or error
-	Limit    int
-	ID       int64 // a single record
+	// AgentSession keeps to the calls made in this gomcp session.
+	AgentSession string
+	Limit        int
+	ID           int64 // a single record
+	BeforeID     int64 // only records with a smaller ID (0 starts at the newest)
+}
+
+// Activity summarizes live work on this host, excluding health checks.
+type Activity struct {
+	Calls, Processes, Sessions, Unverified int
+}
+type ActivityStore interface {
+	Activity(context.Context) (Activity, error)
 }
 
 // Audit stores tool calls and answers queries (internal/audit implements
@@ -98,18 +114,28 @@ const (
 var auditWriteTimeout = 5 * time.Second
 
 type auditIn struct {
+	BeforeID *int64 `json:"before_id,omitempty" jsonschema:"list matching calls with IDs below this exclusive cursor; keep the same filters when requesting the next page"`
 	ID       int64  `json:"id,omitempty" jsonschema:"show one call in full: arguments, error and output"`
 	Tool     string `json:"tool,omitempty" jsonschema:"only calls of this tool"`
 	Since    string `json:"since,omitempty" jsonschema:"only calls this recent: 30m, 24h, 7d (default 7d)"`
 	Failed   bool   `json:"failed,omitempty" jsonschema:"only calls that failed or did not finish"`
 	Contains string `json:"contains,omitempty" jsonschema:"only calls whose arguments, output or error contain this text (at most 512 bytes)"`
 	Host     string `json:"host,omitempty" jsonschema:"only calls on this host, in an audit database shared by several hosts (other hosts only if the server allows it)"`
-	Limit    int    `json:"limit,omitempty" jsonschema:"most calls to list (default 50)"`
+	// Not "session": in stateful mode that is the caller's own session.
+	InSession string `json:"in_session,omitempty" jsonschema:"only calls made in this gomcp session (an id like s1a2b3c4d5e6f, as the SESSION column shows)"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"most calls per page (default 50, max 1000)"`
+}
+
+// withheldArgsText lists withheldArgs for audit_log's description, without
+// session_close: its only argument is the session id, not a command, text,
+// file contents, URL or search.
+func withheldArgsText() string {
+	return strings.Join(slices.DeleteFunc(slices.Clone(withheldArgs), func(n string) bool { return strings.HasPrefix(n, "session_") }), ", ")
 }
 
 func (r *registry) addAudit() {
 	desc := "Search the audit log of tool calls made on this host by any MCP client, in this or " +
-		"earlier sessions: when, which tool, arguments, success, duration and client. Use it to see " +
+		"earlier connections: when, which tool, arguments, success, duration and client. Use it to see " +
 		"what was already done or changed here before acting. id shows one call in full with its output. " +
 		"A call is recorded when it starts: one without a result is RUNNING, INTERRUPTED when gomcp " +
 		"stopped during it, or UNFINISHED when that cannot be told."
@@ -117,9 +143,10 @@ func (r *registry) addAudit() {
 		desc += " It shows the arguments and output of every client's calls."
 	} else {
 		desc += " This server does not run bash, so audit_log withholds the output and errors of every call " +
-			"and the arguments of " + strings.Join(Mutating, ", ") + " (commands, typed text, file contents), " +
-			"and contains is not available. For the same reason the file tools and wait_for do not open " +
-			"gomcp's data directory and audit database here, which hold them and the output of background jobs."
+			"and the arguments of " + withheldArgsText() + " (commands, typed text, file contents, " +
+			"URLs and searches), and contains is not available. For the same reason the file tools and wait_for " +
+			"refuse paths in gomcp's data directory and audit database here, which hold them and the output of " +
+			"background jobs; wait_for with job still tells whether a job recorded there has ended, and how."
 	}
 	if r.cfg.AuditAllHosts {
 		desc += " host shows the calls of another host sharing the audit database."
@@ -168,9 +195,15 @@ func (r *registry) sharedAudit() bool {
 	return !ok || s.Shared()
 }
 
+// withheldArgs lists the tools whose arguments audit_log withholds without
+// auditDetails: those that change the host (commands, typed text, file
+// contents), wait_for (a url may carry a password or token) and audit_log
+// (the text other clients searched for).
+var withheldArgs = append(slices.Clone(Mutating), "wait_for", "audit_log")
+
 // withhold blanks what audit_log does not show without auditDetails.
 func withhold(c CallRecord) CallRecord {
-	if c.Args != "" && slices.Contains(Mutating, c.Tool) {
+	if c.Args != "" && slices.Contains(withheldArgs, c.Tool) {
 		c.Args = withheld
 	}
 	if c.Error != "" {
@@ -208,7 +241,13 @@ func (r *registry) auditLog(ctx context.Context, in auditIn) (string, error) {
 		// It would tell, match by match, what this server withholds.
 		return "", errors.New("contains is not available on this server: it would search the output and arguments audit_log withholds here; list calls by tool and since instead")
 	}
-	q := AuditQuery{ID: in.ID, Tool: in.Tool, Host: in.Host, Failed: in.Failed, Contains: in.Contains, Limit: in.Limit}
+	q := AuditQuery{ID: in.ID, Tool: in.Tool, Host: in.Host, AgentSession: in.InSession, Failed: in.Failed, Contains: in.Contains, Limit: in.Limit}
+	if in.BeforeID != nil {
+		if *in.BeforeID < 1 || in.ID != 0 {
+			return "", errors.New("before_id must be positive and can only be used when listing calls without id")
+		}
+		q.BeforeID = *in.BeforeID
+	}
 	if !r.cfg.AuditAllHosts && r.sharedAudit() {
 		// In a database shared by several hosts, the other hosts' calls
 		// (their arguments and output) are not for this host's clients.
@@ -230,7 +269,7 @@ func (r *registry) auditLog(ctx context.Context, in auditIn) (string, error) {
 		if q.Limit <= 0 {
 			q.Limit = 50
 		}
-		q.Limit = min(q.Limit, 1000)
+		q.Limit = min(q.Limit, 1000) + 1 // one extra match tells us whether to offer a next page
 	}
 	qctx, cancel := context.WithTimeout(ctx, auditQueryTimeout)
 	defer cancel()
@@ -255,22 +294,55 @@ func (r *registry) auditLog(ctx context.Context, in auditIn) (string, error) {
 	if len(recs) == 0 {
 		return "no matching tool calls", nil
 	}
-	return FormatRecords(recs) + fmt.Sprintf("\n[%d calls, newest first; audit_log with id shows one in full]", len(recs)), nil
+	// Keep entire rows visible. The generic response cap elides the middle,
+	// which would otherwise skip rows when a client follows the cursor.
+	for n := min(len(recs), q.Limit-1); ; n = (n + 1) / 2 {
+		footer := fmt.Sprintf("\n[%d calls, newest first; audit_log with id shows one in full]", n)
+		if n < len(recs) {
+			footer += fmt.Sprintf("\n[next page with the same filters: before_id=%d]", recs[n-1].ID)
+		}
+		page := FormatRecords(recs[:n]) + footer
+		if len(page) <= r.cfg.MaxOutput {
+			return page, nil
+		}
+		if n == 1 {
+			// Even one table row is too wide. Its ID still opens the full record.
+			row := fmt.Sprintf("id=%d", recs[0].ID)
+			if len(recs) > 1 {
+				row += fmt.Sprintf(" before_id=%d", recs[0].ID)
+			}
+			if len(row) > r.cfg.MaxOutput {
+				return "", errors.New("max-output is too small for an audit record ID and its pagination cursor")
+			}
+			return row, nil
+		}
+	}
 }
 
 // FormatRecords renders records as a table, one line each. Stored values
 // are escaped (see escape), so none can break a row or add one.
 func FormatRecords(recs []CallRecord) string {
+	// The SESSION column is there when a call was made in a gomcp session
+	// (stateful mode), so a log without any reads as before.
+	sessions := slices.ContainsFunc(recs, func(c CallRecord) bool { return c.AgentSession != "" })
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tTIME (UTC)\tHOST\tTOOL\tRESULT\tTOOK\tCLIENT\tARGUMENTS")
+	if sessions {
+		fmt.Fprintln(tw, "ID\tTIME (UTC)\tHOST\tSESSION\tTOOL\tRESULT\tTOOK\tCLIENT\tARGUMENTS")
+	} else {
+		fmt.Fprintln(tw, "ID\tTIME (UTC)\tHOST\tTOOL\tRESULT\tTOOK\tCLIENT\tARGUMENTS")
+	}
 	for _, c := range recs {
 		took := "-"
 		if c.State == "" {
 			took = c.Duration.Round(time.Millisecond).String()
 		}
+		host := orDash(escape(c.Host, false))
+		if sessions {
+			host += "\t" + orDash(escape(c.AgentSession, false))
+		}
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", c.ID, c.Started.UTC().Format("2006-01-02 15:04:05"),
-			orDash(escape(c.Host, false)), escape(c.Tool, false), outcome(c), took, orDash(escape(c.Client, false)),
+			host, escape(c.Tool, false), outcome(c), took, orDash(escape(c.Client, false)),
 			clipLine(escape(c.Args, false), 120))
 	}
 	tw.Flush()
@@ -290,6 +362,7 @@ func FormatRecord(c CallRecord) string {
 	field("id", strconv.FormatInt(c.ID, 10))
 	field("time", c.Started.UTC().Format(time.RFC3339)+" ("+ago(c.Started)+")")
 	field("host", escape(c.Host, false))
+	field("session", escape(c.AgentSession, false))
 	field("tool", escape(c.Tool, false))
 	res := outcome(c)
 	pid := "gomcp"
@@ -312,7 +385,7 @@ func FormatRecord(c CallRecord) string {
 	field("client", escape(c.Client, false))
 	field("remote", escape(c.Remote, false))
 	field("transport", escape(c.Transport, false))
-	field("session", escape(c.Session, false))
+	field("mcp sess", escape(c.Session, false)) // the MCP transport's session; within the column
 	field("arguments", escape(c.Args, false))
 	if c.Error != "" {
 		field("error", indent(escape(c.Error, true), strings.Repeat(" ", 11)))
@@ -472,6 +545,93 @@ func uniqueKeys(raw []byte) error {
 	return nil
 }
 
+// dispatchKey marks entry into a typed tool handler, which owns the audit
+// record even when execution is forwarded to another process. The SDK returns
+// the same IsError shape for an input schema rejection and a tool's own error.
+type dispatchKey struct{}
+
+func (r *registry) auditRejections(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		call, ok := req.(*mcp.CallToolRequest)
+		if !ok || call.Params == nil {
+			return next(ctx, method, req)
+		}
+		start := time.Now()
+		var dispatched bool
+		res, err := next(context.WithValue(ctx, dispatchKey{}, &dispatched), method, req)
+		if dispatched {
+			return res, err
+		}
+		var rpcErr *jsonrpc.Error
+		result, _ := res.(*mcp.CallToolResult)
+		var reason string
+		switch {
+		case errors.As(err, &rpcErr) && rpcErr.Code == jsonrpc.CodeInvalidParams:
+			reason = "unknown tool"
+		case result != nil && result.IsError:
+			reason = "invalid tool arguments"
+		default:
+			return res, err
+		}
+
+		// The SDK's validation message can echo an argument. Record only
+		// the category and, in stateful mode, a well-formed session ID.
+		var session string
+		if r.cfg.stateful() {
+			session = rejectedSession(call.Params.Arguments)
+		}
+		tool := clipLine(call.Params.Name, 128)
+		origin := r.origin(call)
+		r.recordRejection(ctx, origin, tool, session, start, reason)
+		r.cfg.Logger.Warn("tool call rejected", "tool", tool, "reason", reason, "session", session, "client", origin.Client, "remote", origin.Remote)
+		return res, err
+	}
+}
+
+// Rejected arguments did not pass schema validation. Attribute the call
+// only to one exact top-level "session" key. Unmarshalling into a struct
+// would accept different casing and let a duplicate overwrite the first ID.
+func rejectedSession(arguments json.RawMessage) string {
+	dec := json.NewDecoder(bytes.NewReader(arguments))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return ""
+	}
+	var session string
+	var value json.RawMessage
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil || dec.Decode(&value) != nil {
+			return ""
+		}
+		if key == "session" {
+			if session != "" || json.Unmarshal(value, &session) != nil || !validSessionID(session) {
+				return ""
+			}
+		}
+	}
+	return session
+}
+
+func (r *registry) recordRejection(ctx context.Context, origin Invocation, tool, session string, start time.Time, reason string) {
+	if r.cfg.Audit == nil {
+		return
+	}
+	_, done, err := r.cfg.Calls.begin(ctx)
+	if err != nil {
+		return // shutdown closed admission; the caller still logs the refusal
+	}
+	defer done()
+	c := r.callRecord(origin, tool, "", session, start)
+	c.Finished, c.Error = time.Now().UTC(), reason
+	// Insert once: if the database committed but lost the reply, retrying
+	// would invent a second refusal.
+	writeCtx, cancel := context.WithTimeout(context.Background(), auditWriteTimeout)
+	defer cancel()
+	if err := r.cfg.Audit.Record(writeCtx, c); err != nil {
+		r.cfg.Logger.Error("audit: recording the rejected call failed", "tool", tool, "error", err)
+	}
+}
+
 // auditCall is the audit record of one call, from its start to its end.
 // A nil *auditCall (no audit store) records nothing.
 type auditCall struct {
@@ -495,6 +655,7 @@ func (a *auditCall) finish(elapsed time.Duration, out string, callErr error) {
 		return // refused: the store failed just now, and the log has the call
 	}
 	c := a.rec
+	c.Finished = time.Now().UTC() // keep the same completion time across all write attempts
 	c.Duration, c.OK, c.Output = elapsed, callErr == nil, out
 	if callErr != nil {
 		c.Error = callErr.Error()
@@ -513,7 +674,7 @@ func (a *auditCall) finish(elapsed time.Duration, out string, callErr error) {
 		return audit.Record(ctx, c)
 	})
 	if err != nil {
-		a.r.cfg.Logger.Warn("audit: recording the call failed", "tool", c.Tool, "args", clip(c.Args, 512),
+		a.r.cfg.Logger.Error("audit: recording the call failed", "tool", c.Tool, "args", clip(c.Args, 512),
 			"ok", c.OK, "client", c.Client, "remote", c.Remote, "record", a.id, "error", err)
 	}
 }

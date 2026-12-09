@@ -2,10 +2,13 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -14,7 +17,9 @@ import (
 )
 
 type jobOutputIn struct {
-	ID       int    `json:"id" jsonschema:"job id from bash (background) or job_list"`
+	patternOptions
+	ID       int    `json:"id" jsonschema:"job id from the launch result or job_list"`
+	Title    string `json:"title,omitempty" jsonschema:"include the job's short title so people can identify this fetch while it runs. Use the launch title or summarize the known purpose. Omit commands and secrets"`
 	Offset   *int64 `json:"offset,omitempty" jsonschema:"byte offset to read from (default: continue after the last read; 0 rereads everything)"`
 	Wait     int    `json:"wait,omitempty" jsonschema:"seconds to wait for new output, a wait_for match or the job's end (default 0, max 300)"`
 	WaitFor  string `json:"wait_for,omitempty" jsonschema:"regular expression: stop waiting once the new output matches it, e.g. a prompt such as 'msf6.*> $'"`
@@ -23,6 +28,7 @@ type jobOutputIn struct {
 }
 
 type jobInputIn struct {
+	patternOptions
 	ID      int      `json:"id" jsonschema:"job id"`
 	Input   string   `json:"input,omitempty" jsonschema:"text to type into the job"`
 	NoEnter bool     `json:"no_enter,omitempty" jsonschema:"do not press Enter after input. With only keys, Enter is not pressed"`
@@ -43,8 +49,8 @@ func (r *registry) addJobs() {
 	add(r, &mcp.Tool{
 		Name:  "job_output",
 		Title: "Read a background job's output",
-		Description: "Read new output from a background job (started by bash with background set), with its " +
-			"state and exit code once it ends. Each call continues where the last one stopped; offset rereads. " +
+		Description: "Read new output from a background job started or handed off by bash or a native tool, with its " +
+			"state and exit code once it ends. Include its title alongside the id on each read. Each call continues where the last one stopped; offset rereads. " +
 			"wait and wait_for block until output arrives, a pattern such as a prompt appears, or the job " +
 			"ends. screen returns the visible terminal of a tmux job.",
 	}, false, r.jobOutput)
@@ -69,7 +75,7 @@ func (r *registry) addJobs() {
 	add(r, &mcp.Tool{
 		Name:  "job_list",
 		Title: "List background jobs",
-		Description: "List background jobs (from this and earlier sessions) with id, state, exit code, age, " +
+		Description: "List background jobs across sessions and connections with id, title when supplied, state, exit code, age, " +
 			"time limit, working directory and command, plus the tmux command a person can use to watch each one.",
 	}, false, r.jobList)
 }
@@ -104,7 +110,12 @@ func (r *registry) jobOutput(ctx context.Context, in jobOutputIn) (string, error
 	if err != nil {
 		return "", err
 	}
-	until, err := compileOptional(in.WaitFor, "wait_for")
+	// A poll can describe an untitled job for this call. The launch title
+	// stays authoritative across readers.
+	if j.Title == "" {
+		j.Title = cleanJobTitle(in.Title)
+	}
+	until, err := compileOptional(in.expression(in.WaitFor, false), "wait_for")
 	if err != nil {
 		return "", err
 	}
@@ -127,7 +138,7 @@ func (r *registry) jobInput(ctx context.Context, in jobInputIn) (string, error) 
 	if in.Input == "" && len(in.Keys) == 0 && in.NoEnter {
 		return "", fmt.Errorf("nothing to send: give input or keys")
 	}
-	until, err := compileOptional(in.WaitFor, "wait_for")
+	until, err := compileOptional(in.expression(in.WaitFor, false), "wait_for")
 	if err != nil {
 		return "", err
 	}
@@ -162,19 +173,82 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	if len(jobs) == 0 {
 		return "no background jobs (start one with bash and background: true)", nil
 	}
+	// Older jobs may have no session recorded. Show that alongside the current sessions.
+	sessions := r.cfg.stateful() || slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.AgentSession != "" })
+	tmuxJobs := slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.Backend == "tmux" })
+	titles := slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.Title != "" })
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tSTATE\tAGE\tLIMIT\tCWD\tCOMMAND")
+	header := "ID\tSTATE\tAGE\tLIMIT"
+	if sessions {
+		header += "\tSESSION"
+	}
+	if tmuxJobs {
+		header += "\tATTACH"
+	}
+	if titles {
+		header += "\tTITLE"
+	}
+	fmt.Fprintln(tw, header+"\tCWD\tCOMMAND")
+	canAttach := tmuxJobs && have("tmux")
+	owners := make(map[string]map[string]string)
+	attached := false
 	for _, j := range jobs {
 		st := r.jobs.state(ctx, j)
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st), j.Cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st))
+		if sessions {
+			fmt.Fprintf(tw, "\t%s", orDash(j.AgentSession))
+		}
+		if tmuxJobs {
+			hint := ""
+			if canAttach && j.Backend == "tmux" && !st.Unknown {
+				hint = r.jobs.verifiedAttachHint(ctx, j, st, owners)
+				attached = attached || hint != ""
+			}
+			fmt.Fprintf(tw, "\t%s", orDash(hint))
+		}
+		if titles {
+			fmt.Fprintf(tw, "\t%s", orDash(j.Title))
+		}
+		fmt.Fprintf(tw, "\t%s\t%s\n", j.Cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
 	}
 	tw.Flush()
-	backend := "tmux: watch a job with `tmux -L " + r.jobs.socket + " attach -t '=gomcp-<id>'` as " + currentUser()
-	if !r.jobs.tmux {
-		backend = "no tmux: jobs are plain processes; install tmux for attachable, interactive jobs"
+	if attached {
+		fmt.Fprintf(&b, "[attach as %s]", currentUser())
+	} else if !tmuxJobs && !r.jobs.tmux {
+		b.WriteString("[no tmux: jobs are plain processes; install tmux for attachable, interactive jobs]")
 	}
-	return b.String() + "[" + backend + "]", nil
+	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+// The job list has already verified the pane of a running job. An exit file
+// alone says nothing about the retained terminal: after a tmux restart a
+// different job can use the same session name. Check session ownership once
+// per recorded socket for all such rows.
+func (m *jobManager) verifiedAttachHint(ctx context.Context, j jobMeta, st jobState, owners map[string]map[string]string) string {
+	if st.Running && st.PID > 0 && st.PID == j.PID {
+		return m.attachHint(j)
+	}
+	if j.TmuxSocket == "" || ctx.Err() != nil {
+		return ""
+	}
+	sessions, checked := owners[j.TmuxSocket]
+	if !checked {
+		sessions = make(map[string]string)
+		out, err := m.tmuxCmd(ctx, j, "list-sessions", "-F", "#{session_name} #{"+tmuxOwner+"}")
+		if err == nil {
+			for line := range strings.SplitSeq(out, "\n") {
+				if name, mark, ok := strings.Cut(line, " "); ok {
+					sessions[name] = mark
+				}
+			}
+		}
+		owners[j.TmuxSocket] = sessions
+	}
+	if sessions[j.Session] == m.ownerMark(j.ID) {
+		return m.attachHint(j)
+	}
+	return ""
 }
 
 // limitText is a job's time limit for job_list: what is left while it
@@ -223,10 +297,120 @@ func (r *registry) jobLimit(sec int) (limit time.Duration, note string) {
 	return limit, ""
 }
 
+// waitForRestore keeps the call's private snapshot available until the job
+// has restored it. A close after acknowledgement cannot invalidate the job.
+func (m *jobManager) waitForRestore(ctx context.Context, j jobMeta, dir string) error {
+	ready := m.path(j.ID, ".ready")
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	var nextStateCheck time.Time
+	var failure error
+	for {
+		if marker, err := os.Stat(ready); err == nil {
+			if j.Deadline != nil && (marker.ModTime().After(*j.Deadline) ||
+				j.finishPipeStartup != nil && !time.Now().Before(*j.Deadline)) {
+				return fmt.Errorf("session startup exceeded the job deadline: %w", context.DeadlineExceeded)
+			}
+			return nil
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		// A close, exit or cancellation may race with the shell writing
+		// the marker. Check for its acknowledgement once more on failure.
+		if failure != nil {
+			return failure
+		}
+		// Explicit close removes the snapshot, even while a login profile
+		// is blocked. An unlimited job could otherwise hold the call forever.
+		if _, err := os.Stat(dir); err != nil {
+			failure = fmt.Errorf("accessing the session startup snapshot: %w", err)
+			continue
+		}
+		// Checking a tmux job can start a process. Poll the marker more
+		// often so a slow login profile does not spawn 20 clients a second.
+		if now := time.Now(); !now.Before(nextStateCheck) {
+			nextStateCheck = now.Add(time.Second)
+			state := m.state(ctx, j)
+			if !state.Running && !state.Unknown {
+				failure = fmt.Errorf("ended before restoring its session (%s)", state.Text)
+				continue
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			failure = fmt.Errorf("waiting for the shell to restore its session: %w", ctx.Err())
+		case <-tick.C:
+		}
+	}
+}
+
+// finishStartup owns the job's private restore script after launch. A failed
+// handoff must stop the job before dropping a snapshot it may still need.
+func (m *jobManager) finishStartup(ctx context.Context, j jobMeta, dir string, err error) error {
+	if err == nil {
+		if j.Deadline != nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, *j.Deadline)
+			defer cancel()
+		}
+		err = m.waitForRestore(ctx, j, dir)
+	}
+	if j.finishPipeStartup != nil {
+		var ready string
+		if err == nil {
+			ready = m.path(j.ID, ".ready")
+		}
+		if stopErr := j.finishPipeStartup(ready); stopErr != nil {
+			return fmt.Errorf("background job %d: %w (could not finish startup cleanup, snapshot retained)", j.ID, errors.Join(err, stopErr))
+		}
+	}
+	if err == nil {
+		// The job already consumed the snapshot. A later session sweep
+		// can retry cleanup without reporting a failed launch to the caller.
+		_ = os.RemoveAll(dir)
+		return nil
+	}
+	if j.ID != 0 && j.finishPipeStartup == nil {
+		stop, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		_, killErr := m.kill(stop, j, "KILL", false)
+		if state := m.state(stop, j); state.Running || state.Unknown {
+			return fmt.Errorf("background job %d: %w (snapshot retained, job status: %s)", j.ID, errors.Join(err, killErr), state.Text)
+		}
+	}
+	if j.ID != 0 {
+		err = fmt.Errorf("background job %d: %w (job_output shows its status and output)", j.ID, err)
+	}
+	return errors.Join(err, os.RemoveAll(dir))
+}
+
 // startBackground is bash with background set.
 func (r *registry) startBackground(ctx context.Context, in bashIn) (string, error) {
 	limit, note := r.jobLimit(in.Timeout)
-	j, err := r.jobs.start(ctx, in.Command, expandPath(in.Cwd), limit)
+	var before string // where the job started, if not where the session is
+	dir := expandPath(in.Cwd)
+	launch := jobLaunch{title: in.Title}
+	if m, ok := sessionFrom(ctx); ok {
+		// In the session's directory, with its variables; the job does not
+		// change the session.
+		dir, before = r.sessionStartDir(m, in.Cwd)
+		if abs, aerr := filepath.Abs(dir); aerr == nil {
+			dir = abs // the job and the session's shell get the same directory
+		}
+		launch.session = m.ID
+		if posixShell(r.cfg.Shell) {
+			startup, err := r.sessions.shellCall(m.ID, startupPrefix)
+			if err != nil {
+				return "", err
+			}
+			launch.snapshot = startup
+			launch.argv = func(ready string) []string { return r.sessionArgv(m, in.Command, dir, startup, ready) }
+		} else {
+			launch.vars = sessionVars(m)
+		}
+	}
+	j, err := r.jobs.startIn(ctx, in.Command, dir, limit, launch)
 	if err != nil {
 		return "", err
 	}
@@ -234,7 +418,7 @@ func (r *registry) startBackground(ctx context.Context, in bashIn) (string, erro
 	if err != nil {
 		first = "(could not read output: " + err.Error() + ")"
 	}
-	msg := fmt.Sprintf("started background job %d (%s backend). Use job_output to read it, job_input to type into it and job_kill to stop it.", j.ID, j.Backend)
+	msg := fmt.Sprintf("started background %s (%s backend). Use job_output to read it, job_input to type into it and job_kill to stop it.", j.label(), j.Backend)
 	if hint := r.jobs.attachHint(j); hint != "" {
 		msg += fmt.Sprintf(" A person can watch it with: %s (as %s)", hint, currentUser())
 	}
@@ -247,5 +431,5 @@ func (r *registry) startBackground(ctx context.Context, in bashIn) (string, erro
 	} else {
 		msg += " It has no time limit: stop it with job_kill once it is no longer needed."
 	}
-	return msg + "\n" + first, nil
+	return before + msg + "\n" + first, nil
 }

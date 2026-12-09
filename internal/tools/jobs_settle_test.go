@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
@@ -20,7 +19,7 @@ func TestTmuxJobFinalOutput(t *testing.T) {
 		t.Skip("needs tmux")
 	}
 	socket := fmt.Sprintf("gomcp-test-settle-%d", os.Getpid())
-	t.Cleanup(func() { _ = exec.Command("tmux", "-L", socket, "kill-server").Run() })
+	killTmuxServer(t, socket)
 	cs := connect(t, Config{JobBackend: "tmux", TmuxSocket: socket})
 	for i := 0; i < 5; i++ {
 		started := ok(t, cs, "bash", map[string]any{"command": "seq 1 20000; echo BUILD-RESULT=$?", "background": true})

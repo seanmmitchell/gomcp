@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/glebarez/sqlite"
+	"github.com/gofrs/flock"
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 	"gorm.io/driver/postgres"
@@ -39,7 +40,8 @@ var Drivers = []string{"sqlite", "postgres"}
 
 // Options configure Open.
 type Options struct {
-	Driver string // sqlite or postgres
+	Driver  string // sqlite or postgres
+	DataDir string // local state shared by the execution worker and its transports
 	// DSN is the SQLite file path, or a PostgreSQL URL or key=value
 	// connection string.
 	DSN string
@@ -54,10 +56,11 @@ type Options struct {
 	// unfinished calls are still running.
 	Host string
 	// NoMigrate leaves the schema as it is and only checks that it is
-	// current, for a database role that may not change it. Migrate with
-	// the owner's role then (gomcp audit migrate).
+	// current, for a database role that may not change it: it creates no
+	// table, not even goose's. Migrate with the owner's role then (gomcp
+	// audit migrate).
 	NoMigrate bool
-	// Logger gets the warnings about results Finish could not store
+	// Logger gets the errors about results Finish could not store
 	// (default: slog.Default()).
 	Logger *slog.Logger
 }
@@ -72,7 +75,6 @@ type Store struct {
 	// takes its own connection from the pool anyway.
 	read      *gorm.DB
 	driver    string
-	file      string // the SQLite database ("" for PostgreSQL)
 	dialect   goose.Dialect
 	host      string
 	maxOutput int
@@ -81,15 +83,15 @@ type Store struct {
 	log       *slog.Logger
 	bg        context.Context // ends when Close is called, and with it retry
 	stopBg    context.CancelFunc
-	retries   sync.WaitGroup // retry
 
-	mu      sync.Mutex
-	running map[int64]bool // the calls Begin recorded that Finish has not completed yet
+	mu          sync.Mutex
+	activityDir string
+	running     map[int64]*flock.Flock // the calls Begin recorded that Finish has not completed yet
 	// kept holds, oldest first, the results Finish could not store. retry
 	// stores them in the background, and Close a last time.
-	kept     []keptResult
-	retrying bool // retry runs
-	closed   bool
+	kept      []keptResult
+	retryDone chan struct{} // closed when the current background retry loop exits
+	closed    bool
 }
 
 // keptResult is the result of a call that Finish could not store.
@@ -101,6 +103,7 @@ type keptResult struct {
 
 // result is what Finish stores of a call: its result columns.
 type result struct {
+	finishedAt  time.Time
 	durationMs  int64
 	ok          bool
 	err, output string // limited, as stored
@@ -129,22 +132,26 @@ var processStart = time.Now()
 
 // toolCall is a row of tool_calls (schema: migrations/*/00001_tool_calls.sql).
 type toolCall struct {
-	ID          int64     `gorm:"column:id;primaryKey"`
-	StartedAt   time.Time `gorm:"column:started_at"`
-	Finished    bool      `gorm:"column:finished"` // false from the start of a call until its end (00002)
-	PID         int64     `gorm:"column:pid"`      // the gomcp process that ran it (00002)
-	DurationMs  int64     `gorm:"column:duration_ms"`
-	Host        string    `gorm:"column:host"`
-	Tool        string    `gorm:"column:tool"`
-	Args        string    `gorm:"column:args"`
-	OK          bool      `gorm:"column:ok"`
-	Error       string    `gorm:"column:error"`
-	Output      string    `gorm:"column:output"`
-	OutputBytes int64     `gorm:"column:output_bytes"`
-	Client      string    `gorm:"column:client"`
-	SessionID   string    `gorm:"column:session_id"`
-	RemoteAddr  string    `gorm:"column:remote_addr"`
-	Transport   string    `gorm:"column:transport"`
+	ID          int64      `gorm:"column:id;primaryKey"`
+	StartedAt   time.Time  `gorm:"column:started_at"`
+	FinishedAt  *time.Time `gorm:"column:finished_at"` // nil while running and on pre-v4 records
+	Finished    bool       `gorm:"column:finished"`    // false from the start of a call until its end (00002)
+	PID         int64      `gorm:"column:pid"`         // the gomcp process that ran it (00002)
+	DurationMs  int64      `gorm:"column:duration_ms"`
+	Host        string     `gorm:"column:host"`
+	Tool        string     `gorm:"column:tool"`
+	Args        string     `gorm:"column:args"`
+	OK          bool       `gorm:"column:ok"`
+	Error       string     `gorm:"column:error"`
+	Output      string     `gorm:"column:output"`
+	OutputBytes int64      `gorm:"column:output_bytes"`
+	Client      string     `gorm:"column:client"`
+	SessionID   string     `gorm:"column:session_id"`
+	RemoteAddr  string     `gorm:"column:remote_addr"`
+	Transport   string     `gorm:"column:transport"`
+	// AgentSession is the gomcp session (stateful mode) the call was made
+	// in (00003).
+	AgentSession string `gorm:"column:agent_session"`
 }
 
 func (toolCall) TableName() string { return "tool_calls" }
@@ -155,7 +162,6 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 	var (
 		dialector gorm.Dialector
 		dialect   goose.Dialect
-		readDSN   string
 	)
 	switch o.Driver {
 	case "sqlite":
@@ -165,11 +171,7 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 		if err := prepareSQLiteFile(o.DSN); err != nil {
 			return nil, err
 		}
-		// WAL and a busy timeout let several gomcp processes (one per SSH
-		// session plus the service) share the file.
-		dsn := o.DSN + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
-		dialector, dialect = sqlite.Open(dsn), goose.DialectSQLite3
-		readDSN = dsn + "&_pragma=query_only(1)" // audit_log cannot write through it
+		dialect = goose.DialectSQLite3
 	case "postgres":
 		if o.DSN == "" {
 			return nil, errors.New("the PostgreSQL audit database needs a DSN, e.g. postgres://user:pass@host/db")
@@ -189,13 +191,19 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 		err     error
 	)
 	for attempt, delay := 1, 100*time.Millisecond; ; attempt, delay = attempt+1, delay*2 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if o.Driver == "sqlite" {
+			dialector = sqlite.Open(sqliteDSN(ctx, o.DSN))
+		}
 		db, applied, err = connect(ctx, dialector, dialect, o.Driver, !o.NoMigrate)
 		if err == nil || o.Driver != "sqlite" || attempt == 6 || !sqliteContended(err) {
 			break
 		}
 		select {
 		case <-ctx.Done():
-			return nil, err
+			return nil, ctx.Err()
 		case <-time.After(delay):
 		}
 	}
@@ -203,9 +211,12 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 		return nil, err
 	}
 	st := &Store{db: db, read: db, driver: o.Driver, dialect: dialect, host: o.Host,
-		maxOutput: o.MaxOutput, maxArgs: o.MaxArgs, migrated: applied, log: o.Logger, running: map[int64]bool{}}
-	if o.Driver == "sqlite" {
-		st.file = o.DSN
+		maxOutput: o.MaxOutput, maxArgs: o.MaxArgs, migrated: applied, log: o.Logger, running: make(map[int64]*flock.Flock)}
+	if o.Driver == "sqlite" && o.DataDir == "" {
+		o.DataDir = filepath.Dir(o.DSN)
+	}
+	if o.DataDir != "" {
+		st.activityDir = filepath.Join(o.DataDir, "active-calls")
 	}
 	if st.host == "" {
 		st.host, _ = os.Hostname()
@@ -214,8 +225,9 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 		st.log = slog.Default()
 	}
 	st.bg, st.stopBg = context.WithCancel(context.Background())
-	if readDSN != "" {
-		if st.read, err = openReader(ctx, readDSN); err != nil {
+	if o.Driver == "sqlite" {
+		// audit_log cannot write through the query pool.
+		if st.read, err = openReader(ctx, sqliteDSN(ctx, o.DSN)+"&_pragma=query_only(1)"); err != nil {
 			closeDB(db)
 			return nil, err
 		}
@@ -223,10 +235,24 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 	return st, nil
 }
 
+// The driver applies connection pragmas before GORM's first version query,
+// without accepting a context. Limit the wait for the WAL lock to the time
+// left for this attempt. Subsequent tool writes use the normal busy timeout.
+func sqliteDSN(ctx context.Context, path string) string {
+	const busy = 5 * time.Second
+	openWait := busy
+	if deadline, ok := ctx.Deadline(); ok {
+		openWait = max(0, min(busy, time.Until(deadline)))
+	}
+	return fmt.Sprintf("%s?_pragma=busy_timeout(%d)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(%d)",
+		path, openWait.Milliseconds(), busy.Milliseconds())
+}
+
 // connect opens the database and migrates it, or with migrate false checks
 // that it needs no migration. It returns the migrations it applied.
 func connect(ctx context.Context, dialector gorm.Dialector, dialect goose.Dialect, driver string, migrate bool) (*gorm.DB, []int64, error) {
-	db, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Discard, SkipDefaultTransaction: true})
+	// Ping below with the caller's deadline, including the first connection.
+	db, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Discard, SkipDefaultTransaction: true, DisableAutomaticPing: true})
 	if err != nil {
 		return nil, nil, fmt.Errorf("opening the %s audit database: %w", driver, err)
 	}
@@ -257,7 +283,7 @@ func connect(ctx context.Context, dialector gorm.Dialector, dialect goose.Dialec
 // openReader opens the connections queries use on a SQLite file that
 // connect has opened (and migrated) already.
 func openReader(ctx context.Context, dsn string) (*gorm.DB, error) {
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Discard, SkipDefaultTransaction: true})
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Discard, SkipDefaultTransaction: true, DisableAutomaticPing: true})
 	if err != nil {
 		return nil, fmt.Errorf("opening the sqlite audit database for queries: %w", err)
 	}
@@ -360,15 +386,30 @@ func migrateUp(ctx context.Context, dialect goose.Dialect, driver string, db *sq
 }
 
 // checkSchema fails unless the database has every embedded migration. It
-// needs only SELECT on goose_db_version.
+// only reads: SELECT on goose_db_version, and the catalog to find it.
 func checkSchema(ctx context.Context, dialect goose.Dialect, driver string, db *sql.DB) error {
 	p, err := provider(dialect, driver, db, false)
 	if err != nil {
 		return err
 	}
-	current, target, err := p.GetVersions(ctx)
-	if err != nil {
-		return fmt.Errorf("checking the audit database schema (with --audit-migrate=false): %w; run `gomcp audit migrate` with the database owner's DSN first", err)
+	// goose creates goose_db_version when it is missing, even to read the
+	// version: a table the host role created would then block the owner's
+	// migration. Look for it first, where goose does.
+	exists := `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'goose_db_version'`
+	if driver == "postgres" {
+		exists = `SELECT count(*) FROM pg_tables WHERE (current_schema() IS NULL OR schemaname = current_schema()) AND tablename = 'goose_db_version'`
+	}
+	var n int
+	if err := db.QueryRowContext(ctx, exists).Scan(&n); err != nil {
+		return fmt.Errorf("checking the audit database schema (with --audit-migrate=false): %w", err)
+	}
+	sources := p.ListSources()
+	current, target := int64(0), sources[len(sources)-1].Version
+	if n > 0 {
+		current, target, err = p.GetVersions(ctx)
+		if err != nil {
+			return fmt.Errorf("checking the audit database schema (with --audit-migrate=false): %w; run `gomcp audit migrate` with the database owner's DSN first", err)
+		}
 	}
 	if current < target {
 		return fmt.Errorf("the audit database schema is at version %d and this gomcp needs %d: run `gomcp audit migrate` with the database owner's DSN (--audit-migrate=false does not migrate)", current, target)
@@ -390,12 +431,32 @@ func (s *Store) Migrated(ctx context.Context) (applied []int64, version int64, e
 	return s.migrated, version, err
 }
 
+// WaitForResults keeps a disconnected worker alive until its accepted results
+// have been stored, or the worker itself is asked to shut down. Call it after
+// the last writer returns, before Close cancels background retries.
+func (s *Store) WaitForResults(ctx context.Context) {
+	s.mu.Lock()
+	done := s.retryDone
+	s.mu.Unlock()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
 // Close stores the results Finish could not store, giving up after
 // closeTimeout, and closes the database.
 func (s *Store) Close() error {
 	s.mu.Lock()
-	again, busy := s.closed, s.retrying || len(s.kept) > 0
+	again, busy := s.closed, s.retryDone != nil || len(s.kept) > 0
 	s.closed = true
+	for id, lock := range s.running {
+		releaseActivity(lock)
+		delete(s.running, id)
+	}
 	s.mu.Unlock()
 	if again {
 		return nil
@@ -420,7 +481,7 @@ func (s *Store) flush() {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		s.retries.Wait() // for a retry under way
+		s.WaitForResults(context.Background()) // for a retry under way
 		done <- s.storeKept(ctx)
 	}()
 	var err error
@@ -436,7 +497,7 @@ func (s *Store) flush() {
 	}
 	s.mu.Unlock()
 	if len(ids) > 0 {
-		s.log.Warn("audit: the results of these calls could not be stored; their records stay unfinished", "records", ids, "error", err)
+		s.log.Error("audit: the results of these calls could not be stored; their records stay unfinished", "records", ids, "error", err)
 	}
 }
 
@@ -458,12 +519,25 @@ func (s *Store) row(c tools.CallRecord) toolCall {
 		SessionID:   text(c.Session),
 		RemoteAddr:  text(c.Remote),
 		Transport:   text(c.Transport),
+
+		AgentSession: text(c.AgentSession),
 	}
+}
+
+// Callers that submit a result directly may omit its timestamp. Take the
+// wall clock before the write, so a store retry keeps the same finish time.
+func completionTime(c tools.CallRecord) time.Time {
+	if c.Finished.IsZero() {
+		return time.Now().UTC()
+	}
+	return c.Finished.UTC()
 }
 
 // Record stores one call that has ended.
 func (s *Store) Record(ctx context.Context, c tools.CallRecord) error {
 	row := s.row(c)
+	finished := completionTime(c)
+	row.FinishedAt = &finished
 	return s.db.WithContext(ctx).Create(&row).Error
 }
 
@@ -477,24 +551,78 @@ func (s *Store) Begin(ctx context.Context, c tools.CallRecord) (int64, error) {
 	if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
 		return 0, err
 	}
+	// The INSERT assigns the id: a query in the moment between its commit
+	// and this may still show the new call as unfinished.
+	var lock *flock.Flock
+	if s.activityDir != "" && row.PID == int64(os.Getpid()) && row.Host == text(s.host) {
+		var err error
+		lock, err = s.lockCall(row)
+		if err != nil {
+			s.log.Warn("audit: other processes cannot verify this call's activity", "record", row.ID, "error", err)
+		}
+	}
 	s.mu.Lock()
-	s.running[row.ID] = true
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	if s.closed {
+		releaseActivity(lock)
+		return 0, errors.New("audit store closed")
+	}
+	s.running[row.ID] = lock
 	return row.ID, nil
+}
+
+// The receipt ID and start time identify one invocation. PostgreSQL stores
+// timestamps at microsecond precision. The file holds no arguments or output.
+func (s *Store) activityPath(r toolCall) string {
+	return filepath.Join(s.activityDir, fmt.Sprintf("%d-%d-%d.lock", r.PID, r.ID, r.StartedAt.UnixMicro()))
+}
+
+func (s *Store) lockCall(r toolCall) (*flock.Flock, error) {
+	if err := privfs.MkdirAll(s.activityDir); err != nil {
+		return nil, err
+	}
+	lock := flock.New(s.activityPath(r), flock.SetFlag(os.O_CREATE|os.O_EXCL|os.O_RDWR))
+	// A health probe can briefly take a shared lock between file creation
+	// and our exclusive lock. Let it finish before the tool starts.
+	if err := lock.Lock(); err != nil {
+		return nil, err
+	}
+	return lock, nil
+}
+
+func releaseActivity(lock *flock.Flock) {
+	if lock != nil {
+		lock.Close()
+		os.Remove(lock.Path())
+	}
+}
+
+// Concurrent observers use shared locks and never create a missing file.
+// Only the worker holds an exclusive lock, until Finish or process exit.
+func (s *Store) hasActivityLock(r toolCall) bool {
+	if s.activityDir == "" {
+		return false
+	}
+	return activityFileLocked(s.activityPath(r))
 }
 
 // Finish completes the record Begin made with the call's result. It
 // changes only the result columns: duration_ms, ok, error, output,
-// output_bytes and finished. A result it cannot store (the database is
+// output_bytes, finished and finished_at. A result it cannot store (the database is
 // down or locked) is kept, up to maxKept, and tried again in the
 // background with growing pauses, and a last time by Close. Until then
-// this process shows the call with its result, and the others without one
-// (running, or unfinished where they cannot tell).
+// this process shows the retained result and other processes see an unfinished record.
 func (s *Store) Finish(ctx context.Context, id int64, c tools.CallRecord) error {
-	s.mu.Lock()
-	delete(s.running, id) // the call has ended, whether its record is complete or not
-	s.mu.Unlock()
+	// The call shows as running until its result is stored or kept, and
+	// then with its result (Query looks for a kept one first).
+	defer func() {
+		s.mu.Lock()
+		releaseActivity(s.running[id])
+		delete(s.running, id)
+		s.mu.Unlock()
+	}()
 	res := result{
+		finishedAt:  completionTime(c),
 		durationMs:  c.Duration.Milliseconds(),
 		ok:          c.OK,
 		err:         text(limitMiddle(c.Error, s.maxArgs)),
@@ -521,6 +649,7 @@ func (s *Store) complete(ctx context.Context, id int64, r result) error {
 		"output":       r.output,
 		"output_bytes": r.outputBytes,
 		"finished":     true,
+		"finished_at":  r.finishedAt,
 	})
 	if res.Error != nil {
 		return res.Error
@@ -550,14 +679,13 @@ func (s *Store) keep(k keptResult) bool {
 		}
 		s.kept = append(s.kept, k)
 	}
-	if !s.retrying {
-		s.retrying = true
-		s.retries.Add(1)
-		go s.retry()
+	if s.retryDone == nil {
+		s.retryDone = make(chan struct{})
+		go s.retry(s.retryDone)
 	}
 	s.mu.Unlock()
 	if dropped != nil {
-		s.log.Warn("audit: too many call results wait to be stored; dropping the oldest, its record stays unfinished",
+		s.log.Error("audit: too many call results wait to be stored; dropping the oldest, its record stays unfinished",
 			"record", dropped.id, "tool", dropped.tool, "kept", maxKept)
 	}
 	return true
@@ -598,8 +726,8 @@ func (s *Store) keptIDs(match func(result) bool) []int64 {
 // retry stores the kept results in the background, with a pause before
 // each try that doubles while the database stays down, until none is
 // left or Close is called.
-func (s *Store) retry() {
-	defer s.retries.Done()
+func (s *Store) retry(done chan struct{}) {
+	defer close(done)
 	for delay := retryFirst; ; {
 		select {
 		case <-s.bg.Done():
@@ -609,7 +737,7 @@ func (s *Store) retry() {
 		err := s.storeKept(s.bg)
 		s.mu.Lock()
 		if len(s.kept) == 0 {
-			s.retrying = false
+			s.retryDone = nil
 			s.mu.Unlock()
 			return
 		}
@@ -699,18 +827,41 @@ func limitMiddle(s string, max int) string {
 // statement once it is stepping through rows, so a long search goes on in
 // the background, on a connection of its own.
 func (s *Store) Query(ctx context.Context, q tools.AuditQuery) ([]tools.CallRecord, error) {
+	limit := q.Limit
+	out, next, err := s.queryPage(ctx, q)
+	for next != 0 {
+		q.BeforeID, q.Limit = next, limit-len(out)
+		var more []tools.CallRecord
+		more, next, err = s.queryPage(ctx, q)
+		out = append(out, more...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// queryPage returns a continuation only when the SQL limit was reached and a
+// newly completed call was filtered out while applying queued results.
+func (s *Store) queryPage(ctx context.Context, q tools.AuditQuery) ([]tools.CallRecord, int64, error) {
 	tx := s.read.WithContext(ctx).Model(&toolCall{})
 	// Filters go through text() like the stored values, so a search for a
 	// NUL byte matches its stored \x00 form (and PostgreSQL accepts it).
-	q.Tool, q.Host, q.Contains = text(q.Tool), text(q.Host), text(q.Contains)
+	q.Tool, q.Host, q.Contains, q.AgentSession = text(q.Tool), text(q.Host), text(q.Contains), text(q.AgentSession)
 	if q.ID != 0 {
 		tx = tx.Where("id = ?", q.ID)
+	}
+	if q.BeforeID > 0 {
+		tx = tx.Where("id < ?", q.BeforeID)
 	}
 	if q.Tool != "" {
 		tx = tx.Where("tool = ?", q.Tool)
 	}
 	if q.Host != "" {
 		tx = tx.Where("host = ?", q.Host)
+	}
+	if q.AgentSession != "" {
+		tx = tx.Where("agent_session = ?", q.AgentSession)
 	}
 	if !q.Since.IsZero() {
 		tx = tx.Where("started_at >= ?", q.Since.UTC())
@@ -750,10 +901,10 @@ func (s *Store) Query(ctx context.Context, q tools.AuditQuery) ([]tools.CallReco
 	select {
 	case err := <-found:
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	case <-ctx.Done():
-		return nil, context.Cause(ctx)
+		return nil, 0, context.Cause(ctx)
 	}
 	out := make([]tools.CallRecord, 0, len(rows))
 	for _, r := range rows {
@@ -772,11 +923,17 @@ func (s *Store) Query(ctx context.Context, q tools.AuditQuery) ([]tools.CallReco
 			Remote:    r.RemoteAddr,
 			Transport: r.Transport,
 			PID:       int(r.PID),
+
+			AgentSession: r.AgentSession,
+		}
+		if r.FinishedAt != nil {
+			c.Finished = *r.FinishedAt
 		}
 		if !r.Finished {
 			if res, ok := s.keptFor(r.ID); ok {
 				// The call ended in this process; its result waits to be
 				// stored (see Finish).
+				c.Finished = res.finishedAt
 				c.Duration = time.Duration(res.durationMs) * time.Millisecond
 				c.OK, c.Error, c.Output = res.ok, res.err, res.output
 				if q.Failed && c.OK { // kept since the query was built
@@ -788,75 +945,127 @@ func (s *Store) Query(ctx context.Context, q tools.AuditQuery) ([]tools.CallReco
 		}
 		out = append(out, c)
 	}
-	return out, nil
+	if len(rows) == q.Limit && len(out) < len(rows) {
+		return out, rows[len(rows)-1].ID, nil
+	}
+	return out, 0, nil
 }
 
-// state tells what became of a call that has no result: whether the gomcp
-// process that ran it is still there. Only this host's processes can be
-// checked, and only where the system tells when a process started can a
-// process be told from a later one that got the same pid: elsewhere a call
-// whose pid is in use again is unfinished, not running.
+// Activity counts other calls with a live owner on this host. Read only
+// identities, so health never loads arguments, output or completed history.
+func (s *Store) Activity(ctx context.Context) (tools.Activity, error) {
+	var activity tools.Activity
+	var pending []toolCall
+	err := s.read.WithContext(ctx).Select("id", "pid", "host", "started_at", "agent_session").Where("finished = ? AND host = ? AND tool <> ?", false, text(s.host), "guest_health").Find(&pending).Error
+	if err != nil {
+		return activity, err
+	}
+	owners := make(map[int64]bool)
+	sessions := make(map[string]bool)
+	for _, r := range pending {
+		if err := ctx.Err(); err != nil {
+			return tools.Activity{}, err
+		}
+		if _, kept := s.keptFor(r.ID); kept {
+			continue
+		}
+		switch s.state(r) {
+		case tools.StateRunning:
+			activity.Calls++
+			owners[r.PID] = true
+			if r.AgentSession != "" {
+				sessions[r.AgentSession] = true
+			}
+		case tools.StateUnfinished:
+			activity.Unverified++
+		}
+	}
+	activity.Processes, activity.Sessions = len(owners), len(sessions)
+	return activity, nil
+}
+
+// state distinguishes confirmed running calls (owned here or holding a local
+// activity lock), interrupted calls (their process is gone), and unknowns.
 func (s *Store) state(r toolCall) string {
 	if r.Host != text(s.host) || r.PID <= 0 {
 		return tools.StateUnfinished
 	}
 	if int(r.PID) == os.Getpid() {
 		s.mu.Lock()
-		running := s.running[r.ID]
+		_, running := s.running[r.ID]
 		s.mu.Unlock()
 		switch {
-		case running:
+		case running || s.hasActivityLock(r):
 			return tools.StateRunning
 		case r.StartedAt.Before(processStart):
 			return tools.StateInterrupted // an earlier process with this pid
 		}
 		return tools.StateUnfinished // e.g. completing its record failed
 	}
+	// The kernel releases the call-specific lock on exit. A held lock is
+	// stronger evidence than an estimated process start time or a PID seen
+	// from a transport in a different process namespace.
+	if s.hasActivityLock(r) {
+		return tools.StateRunning
+	}
 	alive, started, known := processInfo(int(r.PID))
 	switch {
-	case !known:
-		return tools.StateUnfinished
-	case !alive:
+	case known && !alive:
 		return tools.StateInterrupted
-	case started.IsZero():
-		return tools.StateUnfinished // maybe a later process with this pid
-	case started.After(r.StartedAt.Add(time.Second)):
+	case known && started.After(r.StartedAt.Add(time.Second)):
 		return tools.StateInterrupted // a later process with this pid
+	default:
+		return tools.StateUnfinished // a live PID alone cannot confirm this call
 	}
-	return tools.StateRunning
 }
 
 func escapeLike(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
-// Prune deletes the calls older than age and returns how many it deleted.
-// In PostgreSQL, which several hosts may share, it deletes only this
-// host's: the others' are theirs to prune (by their own clocks). A SQLite
-// file holds only this machine's calls, also those recorded under an
-// earlier hostname, and Prune deletes them all.
+// Prune expires completed results by end time. An unfinished receipt may
+// still be starting or awaiting a result retry in a different process.
+// Process visibility and wall clocks cannot authorize deleting that receipt.
 func (s *Store) Prune(ctx context.Context, age time.Duration) (int64, error) {
-	tx := s.db.WithContext(ctx).Where("started_at < ?", time.Now().Add(-age).UTC())
+	cutoff := time.Now().Add(-age).UTC()
+	// Older writers can still finish calls after migration. Only their NULL
+	// timestamps need the historical start-plus-duration approximation.
+	write := s.db.WithContext(ctx).Where("finished = ?", true)
+	legacy := s.read.WithContext(ctx).Select("id", "started_at", "duration_ms").
+		Where("finished = ? AND finished_at IS NULL AND started_at < ?", true, cutoff)
 	if s.Shared() {
-		tx = tx.Where("host = ?", text(s.host))
+		write = write.Where("host = ?", text(s.host))
+		legacy = legacy.Where("host = ?", text(s.host))
 	}
-	res := tx.Delete(&toolCall{})
-	return res.RowsAffected, res.Error
+	// Use independent sessions for each deletion's predicates.
+	write = write.Session(&gorm.Session{})
+	res := write.Where("finished_at < ?", cutoff).Delete(&toolCall{})
+	count := res.RowsAffected
+	if res.Error != nil {
+		return count, res.Error
+	}
+	var rows []toolCall
+	err := legacy.FindInBatches(&rows, 256, func(_ *gorm.DB, _ int) error {
+		var expired []int64
+		for _, r := range rows {
+			if r.StartedAt.Add(time.Duration(r.DurationMs) * time.Millisecond).Before(cutoff) {
+				expired = append(expired, r.ID)
+			}
+		}
+		if len(expired) == 0 {
+			return nil
+		}
+		res := write.Where("finished_at IS NULL AND id IN ?", expired).Delete(&toolCall{})
+		count += res.RowsAffected
+		return res.Error
+	}).Error
+	return count, err
 }
 
 // Shared reports whether other hosts may record into the store too: a
 // PostgreSQL database may be shared, a SQLite file is this machine's. It
 // implements tools.SharedAudit.
 func (s *Store) Shared() bool { return s.driver == "postgres" }
-
-// Files returns the files of a SQLite database: the database and its
-// -wal, -shm and -journal files. PostgreSQL has none.
-func (s *Store) Files() []string {
-	if s.file == "" {
-		return nil
-	}
-	return []string{s.file, s.file + "-wal", s.file + "-shm", s.file + "-journal"}
-}
 
 // Host is the name of this host's calls.
 func (s *Store) Host() string { return s.host }

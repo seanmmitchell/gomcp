@@ -21,9 +21,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -65,6 +67,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch cmd {
 	case "serve", "server":
 		err = cmdServe(ctx, rest, stderr)
+	case "call-service":
+		err = cmdServer(ctx, rest, stderr, true)
+	case "call-worker":
+		err = runCallWorker(ctx, os.Stdin, stdout)
+	case "tool-job":
+		err = tools.RunToolJob(ctx, os.Stdin, stdout)
 	case "tools":
 		err = cmdTools(rest, stdout, stderr)
 	case "audit":
@@ -109,19 +117,22 @@ Run "gomcp serve -h" for the serve flags and their GOMCP_* variables.
 
 // options are the serve flags.
 type options struct {
-	http, token, tokenFile, allowedHosts, tlsCert, tlsKey   string
-	name, instructions, instructionsFile, instructionsExtra string
-	shell, disable, logLevel, waitHosts                     string
-	readOnly, sudo                                          bool
-	auditRequired, auditAllHosts, auditLogDetails           bool
-	maxOutput                                               int
-	defaultTimeout, maxTimeout                              time.Duration
-	waitTimeout, waitMaxTimeout                             time.Duration
-	jobTimeout, jobMaxTimeout                               time.Duration
+	http, token, tokenFile, allowedHosts, tlsCert, tlsKey      string
+	name, instructions, instructionsFile, instructionsExtra    string
+	shell, disable, logLevel, waitTargets, waitAlias, waitMode string
+	mode, workspaceDir                                         string
+	readOnly, sudo                                             bool
+	backgroundOnTimeout                                        bool
+	auditRequired, auditAllHosts, auditLogDetails              bool
+	maxOutput                                                  int
+	defaultTimeout, maxTimeout                                 time.Duration
+	waitTimeout, waitMaxTimeout                                time.Duration
+	jobTimeout, jobMaxTimeout                                  time.Duration
+	sessionIdle                                                time.Duration
 	state
-	// envErrs are bad GOMCP_* duration values, by flag name: an error
-	// unless the flag is given on the command line (see checkEnv).
-	envErrs map[string]error
+	// waitWarns are the wait_for warnings from takeWaitTargets, logged by
+	// the command that ran it.
+	waitWarns []string
 }
 
 // noLimit is how a duration flag that accepts "none" stores it; tools.Config
@@ -165,17 +176,31 @@ func (f durationFlag) Set(s string) error {
 	return nil
 }
 
-// checkEnv fails on a bad GOMCP_* duration whose flag was not given on the
-// command line, which would replace it.
-func (o *options) checkEnv(fs *flag.FlagSet) error {
+// checkEnv fails on a bad GOMCP_* duration or boolean whose flag was not
+// given on the command line, which would replace it.
+func (s *state) checkEnv(fs *flag.FlagSet) error {
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
-	for _, f := range []string{"timeout", "max-timeout", "wait-timeout", "wait-max-timeout", "job-timeout", "job-max-timeout"} {
-		if err := o.envErrs[f]; err != nil && !set[f] {
-			return err
+	for _, f := range slices.Sorted(maps.Keys(s.envErrs)) {
+		if !set[f] {
+			return s.envErrs[f]
 		}
 	}
 	return nil
+}
+
+// envWarnings are the warnings about GOMCP_* booleans read as false (see
+// flagSet) whose flag was not given on the command line.
+func (s *state) envWarnings(fs *flag.FlagSet) []string {
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	var out []string
+	for _, f := range slices.Sorted(maps.Keys(s.envWarns)) {
+		if !set[f] {
+			out = append(out, s.envWarns[f])
+		}
+	}
+	return out
 }
 
 // state are the flags for the data directory and the audit database,
@@ -185,10 +210,17 @@ type state struct {
 	auditDB, auditDSN, auditDSNFile, auditRetain string
 	auditOutput                                  int
 	auditMigrate                                 bool
+	// envErrs are bad GOMCP_* duration and boolean values, by flag name:
+	// an error unless the flag is given on the command line (see checkEnv).
+	// envWarns are bad booleans that are only warned about (envWarnings).
+	envErrs  map[string]error
+	envWarns map[string]string
 }
 
 // addStateFlags declares the data directory and audit database flags.
 func addStateFlags(fs *flag.FlagSet, s *state) {
+	s.envErrs = map[string]error{}
+	s.envWarns = map[string]string{}
 	str := func(p *string, flagName, env, def, help string) {
 		fs.StringVar(p, flagName, envOr(env, def), help+" ("+env+")")
 	}
@@ -196,7 +228,13 @@ func addStateFlags(fs *flag.FlagSet, s *state) {
 	str(&s.auditDB, "audit-db", "GOMCP_AUDIT_DB", "sqlite", "audit database: sqlite, postgres or off")
 	str(&s.auditDSN, "audit-dsn", "GOMCP_AUDIT_DSN", "", "SQLite file (default <data-dir>/audit.db) or PostgreSQL URL; prefer --audit-dsn-file for passwords")
 	str(&s.auditDSNFile, "audit-dsn-file", "GOMCP_AUDIT_DSN_FILE", "", "file holding the audit DSN")
-	fs.BoolVar(&s.auditMigrate, "audit-migrate", envBoolOr("GOMCP_AUDIT_MIGRATE", true), "create and upgrade the audit schema on start; false only checks it, for a database role that may not change it (GOMCP_AUDIT_MIGRATE)")
+	// false protects the schema, so another value is an error (checkEnv):
+	// a typo must not migrate with a role meant only to use it.
+	migrate, err := envBoolOr("GOMCP_AUDIT_MIGRATE", true)
+	if err != nil {
+		s.envErrs["audit-migrate"] = err
+	}
+	fs.BoolVar(&s.auditMigrate, "audit-migrate", migrate, "create and upgrade the audit schema on start; false only checks it, for a database role that may not change it (GOMCP_AUDIT_MIGRATE)")
 }
 
 // flagSet declares the serve flags with defaults from the environment.
@@ -218,21 +256,41 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.instructionsExtra, "instructions-extra", "GOMCP_INSTRUCTIONS_EXTRA", "", "text appended to the instructions, e.g. site notes")
 	str(&o.shell, "shell", "GOMCP_SHELL", "", `command the bash tool runs commands with (default "bash -lc", else "sh -c")`)
 	str(&o.disable, "disable", "GOMCP_DISABLE", "", "comma-separated tools to turn off")
-	str(&o.waitHosts, "wait-hosts", "GOMCP_WAIT_HOSTS", "", "comma-separated destinations wait_for port and url may reach besides this host: IP addresses, CIDRs, host names or * for any (default: this host only)")
+	str(&o.mode, "mode", "GOMCP_MODE", tools.ModeStateless, "stateless: every call stands alone; stateful: agents open a session with session_start and pass its id to every tool, and the session keeps a workspace, the working directory and exported variables")
+	str(&o.workspaceDir, "workspace-dir", "GOMCP_WORKSPACE_DIR", "", "stateful mode: directory each session's workspace is created in, <dir>/<session id> (default ~/gomcp-workspaces)")
+	str(&o.waitMode, "wait-mode", "GOMCP_WAIT_MODE", string(tools.WaitModeLocal), "where wait_for port and url may connect: local (this host only), allow (this host and --wait-targets), block (any host but --wait-targets) or open (any host)")
+	str(&o.waitTargets, "wait-targets", "GOMCP_WAIT_TARGETS", "", "comma-separated destinations wait_for port and url may reach (allow) or not reach (block): IP addresses, CIDRs, host names, or * for any (allow only)")
+	str(&o.waitAlias, "wait-hosts", "GOMCP_WAIT_HOSTS", "", "deprecated alias used when neither --wait-targets nor GOMCP_WAIT_TARGETS is set")
 	str(&o.logLevel, "log-level", "GOMCP_LOG_LEVEL", "info", "debug, info, warn or error (logs go to stderr)")
 	str(&o.tmuxSocket, "tmux-socket", "GOMCP_TMUX_SOCKET", "gomcp", "tmux server name (tmux -L) background jobs run on")
 	str(&o.jobBackend, "job-backend", "GOMCP_JOB_BACKEND", "auto", "background jobs run in tmux (attachable, interactive), as plain processes (pipe), or auto: tmux when installed")
 	str(&o.auditRetain, "audit-retention", "GOMCP_AUDIT_RETENTION", "", "delete audit records older than this, e.g. 90d (default: keep all)")
 	fs.IntVar(&o.auditOutput, "audit-output", envInt("GOMCP_AUDIT_OUTPUT", 65536), "most bytes of each call's output to keep in the audit log; 0 keeps none (GOMCP_AUDIT_OUTPUT)")
 	addStateFlags(fs, &o.state)
-	fs.BoolVar(&o.readOnly, "read-only", envBool("GOMCP_READ_ONLY"), "turn off bash, the job tools, write_file and edit_file (GOMCP_READ_ONLY)")
-	fs.BoolVar(&o.sudo, "sudo", envBool("GOMCP_SUDO"), "run journalctl, systemctl and ss through sudo -n for a full view (GOMCP_SUDO)")
-	fs.BoolVar(&o.auditRequired, "audit-required", envBool("GOMCP_AUDIT_REQUIRED"), "refuse a tool call whose start cannot be recorded in the audit log, instead of running it unrecorded (GOMCP_AUDIT_REQUIRED)")
-	fs.BoolVar(&o.auditAllHosts, "audit-log-all-hosts", envBool("GOMCP_AUDIT_LOG_ALL_HOSTS"), "let audit_log show the calls of every host sharing the audit database, not only this host's (GOMCP_AUDIT_LOG_ALL_HOSTS)")
-	fs.BoolVar(&o.auditLogDetails, "audit-log-details", envBool("GOMCP_AUDIT_LOG_DETAILS"), "let audit_log show the output, errors and commands of every call on a server without bash (--read-only), which withholds them by default, and let its file tools open the data directory and audit database (GOMCP_AUDIT_LOG_DETAILS)")
+	// A GOMCP_* boolean that is neither true nor false (systemd keeps a
+	// comment after a value as part of it) is an error (checkEnv) when the
+	// flag turns on a protection: a typo must not leave --read-only or
+	// --audit-required off. When the flag grants more, the value is read as
+	// false, as gomcp always did, with a warning (envWarnings): false is the
+	// safe reading, and a gomcp.env kept by an upgrade keeps working.
+	boolean := func(p *bool, flagName, env string, protects bool, help string) {
+		v, err := envBool(env)
+		if err != nil {
+			if protects {
+				o.envErrs[flagName] = err
+			} else {
+				o.envWarns[flagName] = fmt.Sprintf("%s=%q is neither true nor false: read as false (use true or false, with no comment after it)", env, strings.TrimSpace(os.Getenv(env)))
+			}
+		}
+		fs.BoolVar(p, flagName, v, help+" ("+env+")")
+	}
+	boolean(&o.readOnly, "read-only", "GOMCP_READ_ONLY", true, "turn off bash, the job tools, write_file and edit_file")
+	boolean(&o.sudo, "sudo", "GOMCP_SUDO", false, "run journalctl, systemctl and ss through sudo -n for a full view")
+	boolean(&o.auditRequired, "audit-required", "GOMCP_AUDIT_REQUIRED", true, "refuse every tool call but audit_log (which only reads the log) whose start cannot be recorded in the audit log, instead of running it unrecorded")
+	boolean(&o.auditAllHosts, "audit-log-all-hosts", "GOMCP_AUDIT_LOG_ALL_HOSTS", false, "let audit_log show the calls of every host sharing the audit database, not only this host's")
+	boolean(&o.auditLogDetails, "audit-log-details", "GOMCP_AUDIT_LOG_DETAILS", false, "let audit_log show the output, errors and arguments of every call on a server without bash (--read-only), which withholds them by default, and let its file tools open the data directory and audit database")
 	fs.IntVar(&o.maxOutput, "max-output", envInt("GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
 	// Durations take days too (7d). A bad GOMCP_* value is an error (checkEnv).
-	o.envErrs = map[string]error{}
 	dur := func(p *time.Duration, flagName, env string, def time.Duration, none bool, help string) {
 		*p = def
 		f := durationFlag{p: p, none: none}
@@ -245,32 +303,39 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 		fs.Var(f, flagName, help+" ("+env+")")
 	}
 	dur(&o.defaultTimeout, "timeout", "GOMCP_TIMEOUT", 15*time.Minute, false, "default bash timeout")
+	boolean(&o.backgroundOnTimeout, "background-on-timeout", "GOMCP_BACKGROUND_ON_TIMEOUT", false, "by default continue eligible foreground Bash and native tool calls as jobs when their timeout expires")
 	dur(&o.maxTimeout, "max-timeout", "GOMCP_MAX_TIMEOUT", 24*time.Hour, false, "longest bash timeout a call may ask for")
 	dur(&o.waitTimeout, "wait-timeout", "GOMCP_WAIT_TIMEOUT", time.Minute, false, "default wait_for timeout")
 	dur(&o.waitMaxTimeout, "wait-max-timeout", "GOMCP_WAIT_MAX_TIMEOUT", 2*time.Hour, false, "longest wait_for timeout a call may ask for")
 	dur(&o.jobTimeout, "job-timeout", "GOMCP_JOB_TIMEOUT", 7*24*time.Hour, true, "time limit of a background job whose call sets no timeout; none: no limit")
 	dur(&o.jobMaxTimeout, "job-max-timeout", "GOMCP_JOB_MAX_TIMEOUT", noLimit, true, "longest time limit a background job may ask for; none lets a job ask for no limit (timeout -1)")
+	dur(&o.sessionIdle, "session-idle", "GOMCP_SESSION_IDLE", 7*24*time.Hour, true, "stateful mode: close a session unused for this long (deleting its saved variables) and forget one closed this long ago; none: never. A session keeps the limit of the server that started it")
 	return fs
 }
 
 func (o *options) toolsConfig(log *slog.Logger) tools.Config {
 	return tools.Config{
-		MaxOutput:      o.maxOutput,
-		DefaultTimeout: o.defaultTimeout,
-		MaxTimeout:     o.maxTimeout,
-		WaitTimeout:    o.waitTimeout,
-		WaitMaxTimeout: o.waitMaxTimeout,
-		JobTimeout:     o.jobTimeout,
-		JobMaxTimeout:  o.jobMaxTimeout,
-		Shell:          strings.Fields(o.shell),
-		ReadOnly:       o.readOnly,
-		Disabled:       splitList(o.disable),
-		Sudo:           o.sudo,
-		DataDir:        o.dataDir,
-		TmuxSocket:     o.tmuxSocket,
-		JobBackend:     o.jobBackend,
-		Logger:         log,
-		WaitHosts:      splitList(o.waitHosts),
+		MaxOutput:           o.maxOutput,
+		DefaultTimeout:      o.defaultTimeout,
+		BackgroundOnTimeout: o.backgroundOnTimeout,
+		MaxTimeout:          o.maxTimeout,
+		WaitTimeout:         o.waitTimeout,
+		WaitMaxTimeout:      o.waitMaxTimeout,
+		JobTimeout:          o.jobTimeout,
+		JobMaxTimeout:       o.jobMaxTimeout,
+		Shell:               strings.Fields(o.shell),
+		ReadOnly:            o.readOnly,
+		Disabled:            splitList(o.disable),
+		Sudo:                o.sudo,
+		DataDir:             o.dataDir,
+		TmuxSocket:          o.tmuxSocket,
+		JobBackend:          o.jobBackend,
+		Logger:              log,
+		WaitMode:            tools.WaitMode(o.waitMode),
+		WaitTargets:         splitList(o.waitTargets),
+		Mode:                strings.TrimSpace(o.mode),
+		WorkspaceDir:        o.workspaceDir,
+		SessionIdle:         o.sessionIdle,
 
 		AuditRequired:   o.auditRequired,
 		AuditAllHosts:   o.auditAllHosts,
@@ -278,7 +343,70 @@ func (o *options) toolsConfig(log *slog.Logger) tools.Config {
 	}
 }
 
+// setFlags are the flag names given on the command line, which outrank both
+// their environment variables and the deprecated aliases.
+type setFlags map[string]bool
+
+func givenFlags(fs *flag.FlagSet) setFlags {
+	set := setFlags{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	return set
+}
+
+// takeWaitTargets settles where wait_for may connect and returns warnings.
+// It writes the canonical mode and the targets to o.waitMode and
+// o.waitTargets, so call it before toolsConfig.
+//
+//   - --wait-hosts (GOMCP_WAIT_HOSTS) is a deprecated alias of
+//     --wait-targets, still honoured while saying so.
+//   - A legacy list alone selects allow: with the new local default it would
+//     otherwise be parsed and ignored, and the warning would claim a setting
+//     that no longer works. An explicit mode stays authoritative.
+//   - A given flag outranks its variable even when empty, so an operator can
+//     clear an inherited list.
+//   - The mode is stored canonically (LOCAL as local). The worker handshake
+//     fingerprints the configuration, so a server and its execution service
+//     spelling it differently would reject every call.
+func (o *options) takeWaitTargets(set setFlags) []string {
+	const dep = "--wait-hosts (GOMCP_WAIT_HOSTS) is now --wait-targets (GOMCP_WAIT_TARGETS)"
+	var warns []string
+
+	// flagSet applies environment defaults before parsing flags. An explicitly
+	// empty new setting still takes precedence over the deprecated alias.
+	targets := strings.TrimSpace(o.waitTargets)
+	alias := strings.TrimSpace(o.waitAlias)
+	mode := strings.TrimSpace(o.waitMode)
+	_, targetsEnvSet := os.LookupEnv("GOMCP_WAIT_TARGETS")
+	_, modeEnvSet := os.LookupEnv("GOMCP_WAIT_MODE")
+
+	switch {
+	case alias == "":
+	case set["wait-targets"] || targetsEnvSet:
+		warns = append(warns, dep+"; both are set, so --wait-targets wins")
+	default:
+		targets = alias
+		warns = append(warns, dep+"; it still works, but the name is deprecated")
+		// The mode the operator did not choose follows the legacy list.
+		if !set["wait-mode"] && !modeEnvSet {
+			mode = string(tools.WaitModeAllow)
+			warns = append(warns, "the deprecated name reaches its destinations with --wait-mode allow")
+		}
+	}
+
+	m, err := tools.CanonicalWaitMode(tools.WaitMode(mode))
+	if err != nil {
+		// CheckWaitRules reports it with the rest; keep it as written.
+		m = tools.WaitMode(mode)
+	}
+	o.waitMode, o.waitTargets = string(m), targets
+	return warns
+}
+
 func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
+	return cmdServer(ctx, args, stderr, false)
+}
+
+func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerService bool) error {
 	var o options
 	fs := flagSet("serve", &o, stderr)
 	if err := fs.Parse(args); err != nil {
@@ -294,12 +422,21 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	if err := o.checkEnv(fs); err != nil {
 		return err
 	}
+	for _, w := range o.takeWaitTargets(givenFlags(fs)) {
+		o.waitWarns = append(o.waitWarns, w)
+	}
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(o.logLevel)); err != nil {
 		return fmt.Errorf("--log-level: %w", err)
 	}
 	// Logs go to stderr: on stdio, stdout carries the protocol.
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
+	for _, w := range o.envWarnings(fs) {
+		log.Warn(w)
+	}
+	for _, w := range o.waitWarns {
+		log.Warn(w)
+	}
 
 	// systemd's LoadCredential (247+) hands the root-only token and DSN
 	// files to the service in $CREDENTIALS_DIRECTORY.
@@ -321,8 +458,11 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 
 	cfg := o.toolsConfig(log)
-	if err := tools.CheckWaitHosts(cfg.WaitHosts); err != nil {
+	if err := tools.CheckWaitRules(cfg.WaitMode, cfg.WaitTargets); err != nil {
 		return err
+	}
+	if w := waitTargetsUnused(cfg); w != "" {
+		log.Warn(w)
 	}
 	if err := o.checkDataDir(fs); err != nil {
 		return err
@@ -330,38 +470,78 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	if err := prepareDataDir(o.dataDir, o.defaultAuditDB(), jobsEnabled(cfg)); err != nil {
 		return err
 	}
+	if cfg.Mode == tools.ModeStateful {
+		// A server without bash keeps no workspaces: its sessions only
+		// group calls.
+		if jobsEnabled(cfg) {
+			cfg.WorkspaceDir = tools.WorkspaceDir(cfg)
+			if cfg.WorkspaceDir == "" {
+				return errors.New("stateful mode: there is no home directory for the sessions' workspaces; set --workspace-dir")
+			}
+		} else {
+			cfg.WorkspaceDir = ""
+		}
+		if err := prepareSessions(o.dataDir, cfg.WorkspaceDir); err != nil {
+			return err
+		}
+	}
 
 	cfg.Transport, cfg.Remote = "stdio", sshClient()
 	if o.http != "" {
 		cfg.Transport, cfg.Remote = "http", ""
 	}
+	o.state, err = o.state.resolveAuditFile()
+	if err != nil {
+		return err
+	}
+	if o.state.auditDB == "sqlite" && o.auditDSN != "" {
+		// Protect external SQLite state even before a worker can connect.
+		file := o.auditDSN
+		cfg.PrivatePaths = []string{file, file + "-wal", file + "-shm", file + "-journal"}
+	}
+	if o.auditOff() && o.auditRequired {
+		return errors.New("--audit-required needs the audit log, which --audit-db turns off")
+	}
+	if workerService {
+		if os.Getenv("GOMCP_CALL_SOCKET") == "auto" && callSocket(ctx, "auto", log) == "" {
+			return errors.New("custom systemd settings require explicit configuration of both call units")
+		}
+		if o.auditOff() {
+			return errors.New("call-service needs the audit database")
+		}
+		store := newWorkerAudit(o.state, o.auditOutput, log)
+		defer store.close()
+		cfg.Audit = store
+		if _, err := tools.Register(nil, cfg); err != nil {
+			return err
+		}
+		client := newCallClient(ctx, cfg, o.state, "", level)
+		defer client.close()
+		return runCallService(ctx, client.cfg)
+	}
 	store, err := openAudit(ctx, o.state, o.auditOutput, log)
 	if err != nil {
 		return err
 	}
-	if store == nil && o.auditRequired {
-		return errors.New("--audit-required needs the audit log, which --audit-db turns off")
-	}
 	if store != nil {
 		defer store.Close()
 		cfg.Audit = store
-		if !o.defaultAuditDB() {
-			// A SQLite file given by --audit-dsn is gomcp's private
-			// state like the data directory (tools.Config.PrivatePaths).
-			cfg.PrivatePaths = store.Files()
-		}
 		if err := startRetention(ctx, store, o.auditRetain, log); err != nil {
 			return err
 		}
 	}
-	// On shutdown, cancel the tool calls in flight (killing the commands
-	// they run), and let each finish and be recorded before the audit
-	// store closes (this defer runs before store.Close). The 15s count from
-	// the signal and include the HTTP drain, and store.Close takes at most
-	// 3s more to store the results it could not store before, so the whole
-	// shutdown stays within the unit's TimeoutStopSec=20s.
+	// Drain local handlers and transport waiters before closing their audit
+	// connection. Accepted work has its own process and audit connection.
 	calls := tools.NewCalls()
 	cfg.Calls = calls
+	// The original execution process finishes an accepted call even if this
+	// transport dies. The audit record is the reconnecting client's receipt.
+	if store != nil {
+		socket := callSocket(ctx, os.Getenv("GOMCP_CALL_SOCKET"), log)
+		client := newCallClient(ctx, cfg, o.state, socket, level)
+		defer client.close()
+		cfg.Forward = client.run
+	}
 	defer context.AfterFunc(ctx, calls.Cancel)()
 	defer func() {
 		if !calls.Wait(15 * time.Second) {
@@ -397,7 +577,8 @@ func cmdServe(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	go tools.WatchJobs(ctx, cfg) // stops jobs past their time limit
+	go tools.WatchJobs(ctx, cfg)     // stops jobs past their time limit
+	go tools.WatchSessions(ctx, cfg) // closes idle sessions (stateful mode)
 
 	transport := "stdio"
 	if o.http != "" {
@@ -429,9 +610,19 @@ func cmdTools(args []string, stdout, stderr io.Writer) error {
 	if err := o.checkEnv(fs); err != nil {
 		return err
 	}
+	for _, w := range o.envWarnings(fs) {
+		fmt.Fprintln(stderr, "gomcp: warning:", w)
+	}
+	o.waitWarns = o.takeWaitTargets(givenFlags(fs))
+	for _, w := range o.waitWarns {
+		fmt.Fprintln(stderr, "gomcp: warning:", w)
+	}
 	cfg := o.toolsConfig(nil)
-	if err := tools.CheckWaitHosts(cfg.WaitHosts); err != nil {
+	if err := tools.CheckWaitRules(cfg.WaitMode, cfg.WaitTargets); err != nil {
 		return err
+	}
+	if w := waitTargetsUnused(cfg); w != "" {
+		fmt.Fprintln(stderr, "gomcp: warning:", w)
 	}
 	if !o.auditOff() {
 		cfg.Audit = listOnlyAudit{} // audit_log is listed as enabled
@@ -534,12 +725,23 @@ func envOr(key, def string) string {
 	return def
 }
 
-func envBool(key string) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+// envBool reads a boolean variable: 1, t, true, yes or on, or 0, f,
+// false, no or off, in any case; unset or empty is false. Another value is
+// an error.
+func envBool(key string) (bool, error) { return envBoolOr(key, false) }
+
+// envBoolOr is envBool with def for a variable that is unset or empty.
+func envBoolOr(key string, def bool) (bool, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	switch strings.ToLower(v) {
+	case "":
+		return def, nil
 	case "1", "t", "true", "yes", "on":
-		return true
+		return true, nil
+	case "0", "f", "false", "no", "off":
+		return false, nil
 	}
-	return false
+	return def, fmt.Errorf("%s=%q: use true or false", key, v)
 }
 
 func envInt(key string, def int) int {
@@ -547,4 +749,16 @@ func envInt(key string, def int) int {
 		return n
 	}
 	return def
+}
+
+// waitTargetsUnused warns about --wait-targets rules that nothing uses: with
+// --wait-mode local (the default) they are read but ignored, so an operator
+// who set them, without the mode, would otherwise watch waits fail with no
+// clue in the log.
+func waitTargetsUnused(cfg tools.Config) string {
+	if len(cfg.WaitTargets) == 0 || cfg.WaitMode != tools.WaitModeLocal {
+		return ""
+	}
+	return "--wait-targets is set but --wait-mode is local, so the rules are not used: " +
+		"set --wait-mode allow to reach them (or block to reach all but them)"
 }

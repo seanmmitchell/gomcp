@@ -36,6 +36,34 @@ func TestFIFOIsRefused(t *testing.T) {
 	}
 }
 
+func TestUnreadableArtifact(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires an unprivileged user")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "artifact")
+	if err := os.WriteFile(path, []byte("marker\n"), 0); err != nil {
+		t.Fatal(err)
+	}
+	cs := connect(t, Config{})
+	for _, tool := range []string{"read_file", "search_text", "wait_for"} {
+		args := map[string]any{"path": path}
+		if tool == "search_text" {
+			args["pattern"] = "marker"
+		} else if tool == "wait_for" {
+			args = map[string]any{"file": path, "pattern": "marker", "existing": true, "timeout": 1}
+		}
+		fails(t, cs, tool, args, "private, readable copy")
+	}
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	fails(t, cs, "list_directory", map[string]any{"path": dir}, "server runs as")
+	contains(t, ok(t, cs, "file_info", map[string]any{"path": dir}), "unreadable", "server runs as")
+	fails(t, cs, "wait_for", map[string]any{"file": path, "timeout": 1}, "server runs as")
+}
+
 func TestWriteFileSetuidBits(t *testing.T) {
 	cs := connect(t, Config{})
 	dir := t.TempDir()
@@ -419,5 +447,73 @@ func TestMadeByOpen(t *testing.T) {
 	}
 	if st, _ := os.Lstat(path); madeByOpen(was, st) {
 		t.Error("an empty file with a mode counts as made by the open")
+	}
+}
+
+// A file written with O_TRUNC on FUSE (see TestWriteFuseTruncates) keeps
+// its setuid and setgid bits too, which the open clears for a user other
+// than root.
+func TestWriteFuseTruncatesKeepsMode(t *testing.T) {
+	wasFuse, wasWriter := onFuse, writerOf
+	t.Cleanup(func() { onFuse, writerOf = wasFuse, wasWriter })
+	onFuse = func(string, *os.File) bool { return true }
+	writerOf = func(f *os.File) fileWriter { return refusingWriter{fileWriter: seekWriter{f}, err: syscall.EBADF} }
+	cs := connect(t, Config{})
+	for _, mode := range []fs.FileMode{0o755 | fs.ModeSetuid, 0o750 | fs.ModeSetgid} {
+		path := filepath.Join(t.TempDir(), "tool")
+		os.WriteFile(path, []byte("old\n"), 0o600)
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		for _, out := range []string{
+			ok(t, cs, "write_file", map[string]any{"path": path, "content": "new\n"}),
+			ok(t, cs, "edit_file", map[string]any{"path": path, "old_text": "new", "new_text": "edited"}),
+		} {
+			if strings.Contains(out, "could not be set again") {
+				t.Errorf("mode %v: %s", mode, out)
+			}
+		}
+		if got := readString(t, path); got != "edited\n" {
+			t.Errorf("mode %v: file = %q", mode, got)
+		}
+		if st, _ := os.Stat(path); st.Mode()&keptModeBits != mode {
+			t.Errorf("mode %v became %v", mode, st.Mode()&keptModeBits)
+		}
+	}
+}
+
+// On FUSE, write_file's mode is set before the O_TRUNC open empties the
+// file: a file system that refuses chmod (mountpoint-s3) then leaves the
+// file whole, and the error names the file by its path. A mode the file
+// has already is not set, and a mode without the owner's write bit does
+// not keep the owner from writing it.
+func TestWriteFuseTruncatesModeFirst(t *testing.T) {
+	wasFuse, wasWriter, wasChmod := onFuse, writerOf, chmodName
+	t.Cleanup(func() { onFuse, writerOf, chmodName = wasFuse, wasWriter, wasChmod })
+	onFuse = func(string, *os.File) bool { return true }
+	writerOf = func(f *os.File) fileWriter { return refusingWriter{fileWriter: seekWriter{f}, err: syscall.EBADF} }
+	cs := connect(t, Config{})
+	path := filepath.Join(t.TempDir(), "f")
+	os.WriteFile(path, []byte("old\n"), 0o640)
+	os.Chmod(path, 0o640)
+	chmodName = func(string, fs.FileMode) error { return syscall.EPERM }
+	fails(t, cs, "write_file", map[string]any{"path": path, "content": "new\n", "mode": "0600"}, "chmod "+path+": "+syscall.EPERM.Error())
+	if got := readString(t, path); got != "old\n" {
+		t.Errorf("a refused chmod left file = %q", got)
+	}
+	if st, _ := os.Stat(path); st.Mode() != 0o640 {
+		t.Errorf("mode %v", st.Mode())
+	}
+	ok(t, cs, "write_file", map[string]any{"path": path, "content": "same mode\n", "mode": "0640"})
+	if got := readString(t, path); got != "same mode\n" {
+		t.Errorf("file = %q", got)
+	}
+	chmodName = wasChmod
+	ok(t, cs, "write_file", map[string]any{"path": path, "content": "read-only\n", "mode": "0400"})
+	if got := readString(t, path); got != "read-only\n" {
+		t.Errorf("file = %q", got)
+	}
+	if st, _ := os.Stat(path); st.Mode() != 0o400 {
+		t.Errorf("mode %v, want 0400", st.Mode())
 	}
 }

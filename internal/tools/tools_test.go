@@ -23,6 +23,9 @@ func connect(t *testing.T, cfg Config) *mcp.ClientSession {
 	}
 	if cfg.TmuxSocket == "" {
 		cfg.TmuxSocket = fmt.Sprintf("gomcp-test-%d", time.Now().UnixNano())
+		if cfg.JobBackend != "pipe" {
+			killTmuxServer(t, cfg.TmuxSocket)
+		}
 	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "test"}, nil)
 	if _, err := Register(srv, cfg); err != nil {
@@ -100,7 +103,8 @@ func TestToolList(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	want := slices.Clone(Names)
+	// The session tools are for stateful mode (see TestSessionToolsPerMode).
+	want := slices.DeleteFunc(slices.Clone(Names), func(n string) bool { return strings.HasPrefix(n, "session_") })
 	slices.Sort(want)
 	if !slices.Equal(names, want) || len(names) != 20 {
 		t.Fatalf("tools = %v, want the 20 %v", names, want)
@@ -240,16 +244,55 @@ func TestBash(t *testing.T) {
 	}
 }
 
+// stubBashAsRoot makes the bash tool registered next behave as if gomcp
+// ran as root or not.
+func stubBashAsRoot(t *testing.T, root bool) {
+	old := bashAsRoot
+	bashAsRoot = func() bool { return root }
+	t.Cleanup(func() { bashAsRoot = old })
+}
+
 func TestBashTimeoutKillsGroup(t *testing.T) {
 	if runtime.GOOS == "windows" || !have("bash") {
 		t.Skip("needs bash and process groups")
 	}
-	cs := connect(t, Config{})
-	start := time.Now()
-	got := ok(t, cs, "bash", map[string]any{"command": "sleep 30 & sleep 30; echo never", "timeout": 1})
-	contains(t, got, "[killed after 1s timeout]")
-	if el := time.Since(start); el > 10*time.Second {
-		t.Fatalf("timeout took %s", el)
+	for _, root := range []bool{false, true} {
+		t.Run(fmt.Sprintf("root=%v", root), func(t *testing.T) {
+			stubBashAsRoot(t, root)
+			cs := connect(t, Config{})
+			start := time.Now()
+			got := ok(t, cs, "bash", map[string]any{"command": "sleep 30 & sleep 30; echo never", "timeout": 1})
+			contains(t, got, "[stopped after 1s timeout")
+			// Stopped, not killed: unless gomcp is root, a root process
+			// that sudo started may outlive the stop.
+			if note := strings.Contains(got, "root processes started with sudo may still be running"); note == root {
+				t.Errorf("the reply notes root processes: %v:\n%s", note, got)
+			}
+			if el := time.Since(start); el > 10*time.Second {
+				t.Fatalf("timeout took %s", el)
+			}
+		})
+	}
+}
+
+// The bash description says root processes may outlive a timeout only when
+// gomcp is not root: as root, its signals reach them too.
+func TestBashRootCaveat(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no signals on Windows")
+	}
+	for _, root := range []bool{false, true} {
+		t.Run(fmt.Sprintf("root=%v", root), func(t *testing.T) {
+			stubBashAsRoot(t, root)
+			desc := toolDescription(t, connect(t, Config{}), "bash")
+			contains(t, desc, "gets SIGTERM, then SIGKILL 2s later")
+			if caveat := strings.Contains(desc, "Root processes get neither"); caveat == root {
+				t.Errorf("the description has the root caveat: %v:\n%s", caveat, desc)
+			}
+			if advice := strings.Contains(desc, "sudo timeout -k"); advice && root {
+				t.Errorf("as root, the description advises sudo timeout:\n%s", desc)
+			}
+		})
 	}
 }
 
@@ -338,5 +381,5 @@ func TestInstructions(t *testing.T) {
 	got := Instructions(h, Config{Shell: []string{"bash", "-lc"}}, "Ollama is at 10.0.0.4.")
 	contains(t, got, "box (Kali GNU/Linux Rolling, amd64, 4 vCPU, 16GB RAM)", "passwordless sudo", "`bash -lc`", "/home/localadmin", "Ollama is at 10.0.0.4.")
 	contains(t, Instructions(h, Config{ReadOnly: true}, ""), "read-only", "wait_for")
-	contains(t, Instructions(h, Config{Audit: &memAudit{}}, ""), "background: true", "audit_log")
+	contains(t, Instructions(h, Config{Audit: &memAudit{}}, ""), "Prefer bash background: true", "background_on_timeout", "wait_for timeout leaves the job running", "audit_log")
 }

@@ -13,11 +13,12 @@ import (
 )
 
 type networkIn struct {
+	toolJobOptions
 	Sockets string `json:"sockets,omitempty" jsonschema:"which sockets to list: listening (default), all (with established connections) or none"`
 }
 
 func (r *registry) addNetwork() {
-	add(r, &mcp.Tool{
+	addJobTool(r, &mcp.Tool{
 		Name:  "network_info",
 		Title: "Network configuration",
 		Description: "Network view of this host: interfaces with their addresses, MAC and MTU, routes, DNS " +

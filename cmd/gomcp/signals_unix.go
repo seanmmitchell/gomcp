@@ -9,7 +9,7 @@ import (
 )
 
 // catchSignals returns the signals that start a graceful shutdown (tool
-// calls in flight are cancelled, waited for and recorded): Ctrl-C, TERM
+// transport waiters finish and accepted work can continue): Ctrl-C, TERM
 // and a hangup, as when the terminal or SSH session goes away. It also
 // catches SIGPIPE, and hangups after the first, for good: over stdio the
 // client may close stdin, stdout and stderr while calls run; a write to

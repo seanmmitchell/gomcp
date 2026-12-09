@@ -1,0 +1,9 @@
+[Unit]
+Description=Private socket for gomcp call execution
+
+[Socket]
+ListenStream=/run/gomcp-calls/worker.sock
+DirectoryMode=0755
+SocketMode=0600
+SocketUser=CHANGEME
+RemoveOnStop=yes

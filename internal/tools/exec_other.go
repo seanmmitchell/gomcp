@@ -62,3 +62,6 @@ func processStartID(int) (string, bool) { return "", false }
 func connRefused(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "connection refused")
 }
+
+// quoteArgs does nothing here (see the Windows version).
+func quoteArgs(*exec.Cmd) {}

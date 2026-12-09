@@ -22,9 +22,10 @@ import (
 type startAudit struct {
 	mu        sync.Mutex
 	recs      []CallRecord
-	beginErr  error // Begin fails with it
-	beginHang bool  // Begin waits until its context ends
-	finishErr error // Finish fails with it
+	beginErr  error  // Begin fails with it
+	beginHang bool   // Begin waits until its context ends
+	beginHook func() // Begin runs it first
+	finishErr error  // Finish fails with it
 	begun     int
 	local     bool            // no other host records into it (SharedAudit)
 	deadlines []time.Duration // the time Record had left, call by call
@@ -50,6 +51,9 @@ func (m *startAudit) Record(ctx context.Context, c CallRecord) error {
 }
 
 func (m *startAudit) Begin(ctx context.Context, c CallRecord) (int64, error) {
+	if m.beginHook != nil {
+		m.beginHook()
+	}
 	m.mu.Lock()
 	m.begun++
 	if m.beginHang {
@@ -72,7 +76,7 @@ func (m *startAudit) Finish(_ context.Context, id int64, c CallRecord) error {
 		return m.finishErr
 	}
 	r := &m.recs[id-1]
-	r.Duration, r.OK, r.Error, r.Output, r.State = c.Duration, c.OK, c.Error, c.Output, ""
+	r.Finished, r.Duration, r.OK, r.Error, r.Output, r.State = c.Finished, c.Duration, c.OK, c.Error, c.Output, ""
 	return nil
 }
 
@@ -84,6 +88,7 @@ func (m *startAudit) Query(_ context.Context, q AuditQuery) ([]CallRecord, error
 		c := m.recs[i]
 		switch {
 		case q.ID != 0 && c.ID != q.ID,
+			q.BeforeID > 0 && c.ID >= q.BeforeID,
 			q.Tool != "" && c.Tool != q.Tool,
 			q.Host != "" && c.Host != q.Host,
 			q.Failed && c.OK && c.State == "",
@@ -200,6 +205,114 @@ func jsonString(s string) string {
 	return string(b)
 }
 
+// lostAuditReply models a committed insert whose confirmation didn't arrive.
+type lostAuditReply struct{ memAudit }
+
+func (a *lostAuditReply) Record(ctx context.Context, c CallRecord) error {
+	a.memAudit.Record(ctx, c)
+	return errors.New("lost database reply")
+}
+
+func TestAuditRejectedCallLostReply(t *testing.T) {
+	store := &lostAuditReply{}
+	cs := connect(t, Config{Audit: store, AuditRequired: true})
+	_, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "missing_tool"})
+	if err == nil || !strings.Contains(err.Error(), "unknown tool") {
+		t.Fatalf("unknown tool changed its protocol error: %v", err)
+	}
+	if got := store.all(); len(got) != 1 || got[0].Error != "unknown tool" {
+		t.Errorf("records after ambiguous insert = %+v", got)
+	}
+}
+
+func TestAuditMCPRejectionAfterShutdown(t *testing.T) {
+	calls, audit := NewCalls(), &memAudit{}
+	var log bytes.Buffer
+	cs := connect(t, Config{Calls: calls, Audit: audit, Logger: slog.New(slog.NewTextHandler(&log, nil))})
+	calls.Cancel()
+	params := &mcp.CallToolParams{Name: "missing_tool"}
+	if _, err := cs.CallTool(t.Context(), params); err == nil || !strings.Contains(err.Error(), "unknown tool") {
+		t.Fatalf("unknown tool changed its protocol error: %v", err)
+	}
+	if got := audit.all(); len(got) != 0 {
+		t.Errorf("wrote a record after closing admission: %+v", got)
+	}
+	contains(t, log.String(), "tool call rejected", "missing_tool", "unknown tool")
+}
+
+func TestRejectedSessionAttribution(t *testing.T) {
+	cfg := statefulConfig(t)
+	store := &memAudit{}
+	cfg.Audit = store
+	cs := connect(t, cfg)
+	const session = "s0a1b2c3d4e5f"
+	for i, tc := range []struct{ args, want string }{
+		{`{"SESSION":"s111111111111"}`, ""},
+		{`{"session":"s0a1b2c3d4e5f","Session":"s111111111111"}`, session},
+		{`{"session":"s0a1b2c3d4e5f","sess\u0069on":"s111111111111","unknown":true}`, ""},
+	} {
+		if _, failed := callRaw(t, cs, "list_directory", tc.args); !failed {
+			t.Fatalf("bad arguments were accepted: %s", tc.args)
+		}
+		recs := store.all()
+		if len(recs) != i+1 {
+			t.Fatalf("after %d rejected calls, got %d audit records", i+1, len(recs))
+		}
+		if got := recs[i]; got.AgentSession != tc.want || got.Error != "invalid tool arguments" {
+			t.Errorf("args %s: recorded session %q, error %q; want %q and a schema rejection", tc.args, got.AgentSession, got.Error, tc.want)
+		}
+	}
+}
+
+// Exercise the SDK's two refusal paths over MCP. Accepted calls keep their
+// original audit owner, whether they run here or in a worker.
+func TestAuditMCPRejections(t *testing.T) {
+	cfg := statefulConfig(t)
+	cfg.Transport, cfg.Remote = "stdio", "local-client"
+	local, worker := &memAudit{}, &memAudit{}
+	var log bytes.Buffer
+	cfg.Logger = slog.New(slog.NewTextHandler(&log, nil))
+	cfg.Audit = worker
+	exec := NewExecutor(cfg)
+	cfg.Audit, cfg.Forward = local, exec.Run
+	cs := connect(t, cfg)
+
+	const secret = "sensitive-input-marker"
+	const session = "s0a1b2c3d4e5f"
+	params := &mcp.CallToolParams{Name: "missing_tool", Arguments: map[string]any{"session": session, "extra": secret}}
+	if _, err := cs.CallTool(t.Context(), params); err == nil || !strings.Contains(err.Error(), "unknown tool") {
+		t.Fatalf("unknown tool changed its protocol error: %v", err)
+	}
+	// A schema error is a tool-error result. The bad session value and
+	// any validation details may contain secrets.
+	if _, failed := call(t, cs, "list_directory", map[string]any{"session": secret, "extra": secret}); !failed {
+		t.Fatal("invalid arguments succeeded")
+	}
+	fails(t, cs, "list_directory", map[string]any{"session": session}, "no session")
+	ok(t, cs, "session_list", nil)
+	recs := local.all()
+	if len(recs) != 3 || recs[2].Tool != "session_list" || !recs[2].OK {
+		t.Fatalf("transport records = %+v", recs)
+	}
+	for i, want := range []struct{ tool, reason, session string }{
+		{"missing_tool", "unknown tool", session},
+		{"list_directory", "invalid tool arguments", ""},
+	} {
+		c := recs[i]
+		if c.Tool != want.tool || c.Error != want.reason || c.AgentSession != want.session ||
+			c.OK || c.Duration != 0 || c.Started.IsZero() || c.Finished.Before(c.Started) ||
+			c.Args != "" || c.Output != "" || c.Client != "client test" || c.Remote != cfg.Remote || c.Transport != cfg.Transport {
+			t.Errorf("rejected call = %+v", c)
+		}
+	}
+	if calls := worker.all(); len(calls) != 1 || calls[0].Tool != "list_directory" || calls[0].OK {
+		t.Errorf("worker records = %+v", calls)
+	}
+	if text := log.String(); strings.Contains(text, secret) || strings.Count(text, "tool call rejected") != 2 {
+		t.Errorf("unexpected rejection log: %s", text)
+	}
+}
+
 // A call is recorded when it starts, so a call that never ends (gomcp
 // killed during it) still leaves a record of what ran.
 func TestAuditRecordsCallStart(t *testing.T) {
@@ -230,7 +343,8 @@ func TestAuditRecordsCallStart(t *testing.T) {
 
 // With AuditRequired a call whose start cannot be recorded is refused;
 // without, it runs and is recorded whole when it ends. A failure to
-// complete a record is logged with the tool and its arguments.
+// record is logged as an error, with the tool and its arguments, so a log
+// that shows only errors keeps it.
 func TestAuditRequired(t *testing.T) {
 	dir := t.TempDir()
 	write := func(cfg Config, name string) (string, bool) {
@@ -247,7 +361,7 @@ func TestAuditRequired(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "required")); err == nil {
 		t.Error("the refused call ran")
 	}
-	if !strings.Contains(logs.String(), "recording the start of the call failed") || !strings.Contains(logs.String(), "required") {
+	if !strings.Contains(logs.String(), `level=ERROR msg="audit: recording the start of the call failed"`) || !strings.Contains(logs.String(), "required") {
 		t.Errorf("log:\n%s", logs.String())
 	}
 
@@ -266,9 +380,84 @@ func TestAuditRequired(t *testing.T) {
 	logs.Reset()
 	write(Config{Audit: a, Logger: slog.New(slog.NewTextHandler(&logs, nil))}, "unfinished")
 	l := logs.String()
-	if !strings.Contains(l, "level=WARN msg=\"audit: recording the call failed\" tool=write_file") ||
+	if !strings.Contains(l, `level=ERROR msg="audit: recording the call failed" tool=write_file`) ||
 		!strings.Contains(l, "unfinished") || !strings.Contains(l, "connection reset") {
 		t.Errorf("log after a failure to complete the record:\n%s", l)
+	}
+}
+
+// The recorded duration is the time the tool ran, not the time the store
+// took to record its start; the call's time is when it came in.
+func TestAuditDurationLeavesOutTheStore(t *testing.T) {
+	const slow = 700 * time.Millisecond
+	a := &startAudit{beginHook: func() { time.Sleep(slow) }}
+	cs := connect(t, Config{Audit: a})
+	before := time.Now()
+	ok(t, cs, "list_directory", map[string]any{"path": t.TempDir()})
+	recs := a.all()
+	if len(recs) != 1 || recs[0].State != "" || recs[0].Duration >= slow || recs[0].Started.Before(before.Add(-time.Second)) || !recs[0].Started.Before(before.Add(slow)) {
+		t.Fatalf("records %+v, want a call that started before its start was recorded and took less than %s (from %s)", recs, slow, before)
+	}
+	if recs[0].Finished.Before(before.Add(slow)) {
+		t.Fatalf("wall-clock completion %v omits the start delay", recs[0].Finished)
+	}
+}
+
+// A call cancelled while its start is being recorded (gomcp is shutting
+// down, or the client went away) does not run: write_file appends even
+// with its context cancelled. It is recorded as not run.
+func TestAuditCancelledWhileStarting(t *testing.T) {
+	calls := NewCalls()
+	recording, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	a := &startAudit{beginHook: func() {
+		once.Do(func() { close(recording) })
+		<-release
+	}}
+	cs := connect(t, Config{Audit: a, Calls: calls})
+	path := filepath.Join(t.TempDir(), "log.txt")
+	type result struct {
+		text  string
+		isErr bool
+		err   error
+	}
+	resc := make(chan result, 1)
+	go func() {
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "write_file",
+			Arguments: map[string]any{"path": path, "content": "late", "append": true}})
+		if err != nil {
+			resc <- result{err: err}
+			return
+		}
+		var b strings.Builder
+		for _, c := range res.Content {
+			if tc, ok := c.(*mcp.TextContent); ok {
+				b.WriteString(tc.Text)
+			}
+		}
+		resc <- result{text: b.String(), isErr: res.IsError}
+	}()
+	select {
+	case <-recording:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call's start was not recorded")
+	}
+	calls.Cancel()
+	close(release)
+	var r result
+	select {
+	case r = <-resc:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the client got no reply")
+	}
+	if r.err != nil || !r.isErr || !strings.Contains(r.text, "not run: gomcp is shutting down") {
+		t.Errorf("write_file cancelled while its start was recorded = %+v", r)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Error("write_file ran after shutdown began")
+	}
+	if recs := a.all(); len(recs) != 1 || recs[0].State != "" || recs[0].OK || recs[0].Duration != 0 || !strings.Contains(recs[0].Error, "not run") {
+		t.Errorf("records %+v, want one call recorded as not run", recs)
 	}
 }
 
@@ -306,6 +495,92 @@ func TestAuditRecordsBeforeLogging(t *testing.T) {
 	if len(seen) != 2 {
 		t.Errorf("log lines %q", seen)
 	}
+}
+
+func TestAuditLogPagination(t *testing.T) {
+	a := &startAudit{local: true}
+	add := func(tool, arg string) {
+		t.Helper()
+		if err := a.Record(t.Context(), CallRecord{Started: time.Now(), Tool: tool, Args: arg, OK: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("bash", "oldest-marker")
+	add("read_file", "unrelated")
+	add("bash", "second")
+	add("bash", "third")
+	cs := connect(t, Config{Audit: a})
+	page := ok(t, cs, "audit_log", map[string]any{"tool": "bash", "limit": 2})
+	contains(t, page, "third", "second", "before_id=3")
+	if strings.Contains(page, "unrelated") || strings.Contains(page, "oldest-marker") {
+		t.Fatal(page)
+	}
+	add("bash", "arrived-later")
+	page = ok(t, cs, "audit_log", map[string]any{"tool": "bash", "limit": 1, "before_id": 3})
+	contains(t, page, "oldest-marker")
+	if strings.Contains(page, "before_id") || strings.Contains(page, "arrived-later") || strings.Contains(page, "second") {
+		t.Fatal(page)
+	}
+	contains(t, ok(t, cs, "audit_log", map[string]any{"before_id": 1}), "no matching tool calls")
+	fails(t, cs, "audit_log", map[string]any{"before_id": 0}, "before_id")
+	fails(t, cs, "audit_log", map[string]any{"id": 1, "before_id": 4}, "before_id")
+}
+
+func TestAuditLogPaginationUnderOutputCap(t *testing.T) {
+	a := &startAudit{local: true}
+	for range 24 {
+		if err := a.Record(t.Context(), CallRecord{Started: time.Now(), Tool: "bash", Args: strings.Repeat("x", 100)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cs := connect(t, Config{Audit: a, MaxOutput: 700})
+	args := map[string]any{"tool": "bash"}
+	next := 24
+	for next > 0 {
+		page := ok(t, cs, "audit_log", args)
+		start := next
+		for _, line := range strings.Split(page, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			id, err := strconv.Atoi(fields[0])
+			if err != nil {
+				continue
+			}
+			if id != next {
+				t.Fatalf("missing or repeated ID %d:\n%s", next, page)
+			}
+			next--
+		}
+		if start == next || strings.Contains(page, "elided") {
+			t.Fatal(page)
+		}
+		if next > 0 {
+			contains(t, page, "before_id="+strconv.Itoa(next+1))
+			args["before_id"] = next + 1
+		} else if strings.Contains(page, "before_id") {
+			t.Fatal(page)
+		}
+	}
+}
+
+func TestAuditLogWideRow(t *testing.T) {
+	a := &startAudit{local: true}
+	for range 2 {
+		if err := a.Record(t.Context(), CallRecord{Started: time.Now(), Tool: "bash", Client: strings.Repeat("x", 256)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cs := connect(t, Config{Audit: a, MaxOutput: 120})
+	if page := ok(t, cs, "audit_log", map[string]any{"tool": "bash"}); page != "id=2 before_id=2" {
+		t.Fatalf("wide row with more matches: %s", page)
+	}
+	if page := ok(t, cs, "audit_log", map[string]any{"tool": "bash", "before_id": 2}); page != "id=1" {
+		t.Fatalf("final wide row: %s", page)
+	}
+	cs = connect(t, Config{Audit: a, MaxOutput: 8})
+	fails(t, cs, "audit_log", map[string]any{"tool": "bash"}, "max-output is too small")
 }
 
 // audit_log shows only this host's calls unless AuditAllHosts.
@@ -359,9 +634,11 @@ func toolDescription(t *testing.T, cs *mcp.ClientSession, name string) string {
 }
 
 // A server without bash (--read-only) withholds the output and errors of
-// every call and the arguments of the mutating tools: a full-access client
-// on the same host records there too, and its calls hold what this
-// server's clients may not read. contains would tell them match by match.
+// every call and the arguments of the mutating tools, wait_for and
+// audit_log: a full-access client on the same host records there too, and
+// its calls hold what this server's clients may not read (a password in a
+// url, the text it searched the log for). contains would tell them match
+// by match.
 func TestAuditLogWithheld(t *testing.T) {
 	host, _ := os.Hostname()
 	ctx := context.Background()
@@ -370,12 +647,14 @@ func TestAuditLogWithheld(t *testing.T) {
 	a.Record(ctx, CallRecord{Started: now, Host: host, Tool: "bash", Args: `{"command":"sudo cat /root/key"}`, OK: true, Output: "root-only-output"})
 	a.Record(ctx, CallRecord{Started: now, Host: host, Tool: "job_input", Args: `{"id":"1","text":"hunter2"}`, Error: "job 1: typed-secret"})
 	a.Record(ctx, CallRecord{Started: now, Host: host, Tool: "read_file", Args: `{"path":"/etc/hosts"}`, OK: true, Output: "127.0.0.1 localhost"})
-	secrets := []string{"sudo cat", "root-only-output", "hunter2", "typed-secret", "127.0.0.1 localhost"}
+	a.Record(ctx, CallRecord{Started: now, Host: host, Tool: "wait_for", Args: `{"url":"http://elastic:S3cretPw@127.0.0.1:9200/"}`, OK: true})
+	a.Record(ctx, CallRecord{Started: now, Host: host, Tool: "audit_log", Args: `{"contains":"pa55word"}`, OK: true})
+	secrets := []string{"sudo cat", "root-only-output", "hunter2", "typed-secret", "127.0.0.1 localhost", "S3cretPw", "pa55word"}
 
 	for _, cfg := range []Config{{Audit: a, ReadOnly: true}, {Audit: a, Disabled: []string{"bash"}}} {
 		cs := connect(t, cfg)
 		views := []string{ok(t, cs, "audit_log", nil)}
-		for id := 1; id <= 3; id++ {
+		for id := 1; id <= 5; id++ {
 			views = append(views, ok(t, cs, "audit_log", map[string]any{"id": id}))
 		}
 		for _, v := range views {
@@ -385,17 +664,17 @@ func TestAuditLogWithheld(t *testing.T) {
 				}
 			}
 		}
-		contains(t, views[0], "bash", "job_input", `{"path":"/etc/hosts"}`, withheld)
+		contains(t, views[0], "bash", "job_input", "wait_for", `{"path":"/etc/hosts"}`, withheld)
 		contains(t, views[1], "arguments: "+withheld, "output:\n  "+withheld)
 		contains(t, views[2], "error:     "+withheld)
 		fails(t, cs, "audit_log", map[string]any{"contains": "hunter"}, "not available")
-		contains(t, toolDescription(t, cs, "audit_log"), "withholds")
+		contains(t, toolDescription(t, cs, "audit_log"), "withholds", "edit_file, wait_for, audit_log (")
 	}
 
 	// With bash, or when the operator allows it, audit_log shows it all.
 	for _, cfg := range []Config{{Audit: a}, {Audit: a, ReadOnly: true, AuditLogDetails: true}} {
 		cs := connect(t, cfg)
-		contains(t, ok(t, cs, "audit_log", nil), "sudo cat", "hunter2")
+		contains(t, ok(t, cs, "audit_log", nil), "sudo cat", "hunter2", "S3cretPw", "pa55word")
 		contains(t, ok(t, cs, "audit_log", map[string]any{"id": 1}), "root-only-output")
 		contains(t, ok(t, cs, "audit_log", map[string]any{"contains": "hunter"}), "job_input")
 		contains(t, toolDescription(t, cs, "audit_log"), "arguments and output of every client")

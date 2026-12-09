@@ -3,8 +3,10 @@
 package privfs
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -15,7 +17,9 @@ func TestModes(t *testing.T) {
 		ok   bool
 	}{
 		{0o700, true},
-		{0o755, true}, // readable is fine: the files in it are 0600
+		// Readable is fine: gomcp creates the files in it 0600 (tmux job
+		// files that an older gomcp made keep their mode until pruned).
+		{0o755, true},
 		{0o770, false},
 		{0o777, false},
 		{os.ModeSticky | 0o777, false}, // like /tmp
@@ -198,6 +202,246 @@ func TestParentOwner(t *testing.T) {
 	}
 	wantErr(t, MkdirAll(filepath.Join(parent, "gomcp")), parent+" is owned by uid 65534")
 }
+
+// TestParentsSymlinkOwner: as root, a path through another user's symlink
+// is refused, also in a sticky directory and in a link's target: the
+// link's owner can still remove it there and put their own directory in
+// its place.
+func TestParentsSymlinkOwner(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to hand a symlink to another user")
+	}
+	base := safeBase(t)
+	real := filepath.Join(base, "real")
+	sticky := filepath.Join(base, "sticky")
+	for _, d := range []string{real, sticky} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 1775: Linux's fs.protected_symlinks guards only world-writable
+	// sticky directories, so the kernel still follows the link.
+	if err := os.Chmod(sticky, os.ModeSticky|0o775); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(sticky, "link")
+	symlink(t, real, link)
+	if err := os.Lchown(link, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(must(filepath.EvalSymlinks(sticky)), "link") + " is a symlink owned by uid 65534"
+	wantErr(t, MkdirAll(filepath.Join(link, "gomcp")), want)
+	own := filepath.Join(base, "own")
+	symlink(t, link, own)
+	wantErr(t, MkdirAll(filepath.Join(own, "gomcp")), want)
+
+	if err := os.Lchown(link, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := MkdirAll(filepath.Join(own, "gomcp")); err != nil {
+		t.Errorf("through root's own symlinks: %v", err)
+	}
+}
+
+// TestParentsLinkDir: the directory that holds a symlink in a link's
+// target is checked too, as whoever can write it can replace the link.
+func TestParentsLinkDir(t *testing.T) {
+	base := safeBase(t)
+	real := filepath.Join(base, "real")
+	open := filepath.Join(base, "open")
+	for _, d := range []string{real, open} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symlink(t, real, filepath.Join(open, "m"))
+	link := filepath.Join(base, "link")
+	symlink(t, filepath.Join(open, "m"), link)
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, MkdirAll(filepath.Join(link, "gomcp")), "chmod go-w "+must(filepath.EvalSymlinks(open)))
+	if err := os.Chmod(open, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := MkdirAll(filepath.Join(link, "gomcp")); err != nil {
+		t.Errorf("with the link's directory closed: %v", err)
+	}
+}
+
+// TestParentsLinkDirParents: the directories above one that holds a
+// symlink in a link's target, or that a ".." there leaves, are checked
+// too: whoever can write open below could rename sub away and put their
+// own sub, with their own m, in its place.
+func TestParentsLinkDirParents(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		target func(base string) string // what link points to
+		open   string                   // the directory that others can write
+	}{
+		{"absolute", func(base string) string { return filepath.Join(base, "open", "sub", "m") }, "open"},
+		{"relative", func(string) string { return "open/sub/m" }, "open"},
+		{"dotdot", func(string) string { return "s/a/../b/m" }, "s"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			base := safeBase(t)
+			real := filepath.Join(base, "real")
+			holder := filepath.Join(base, "open", "sub")
+			if c.open == "s" {
+				holder = filepath.Join(base, "s", "b")
+				if err := os.MkdirAll(filepath.Join(base, "s", "a"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, d := range []string{real, holder} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			symlink(t, real, filepath.Join(holder, "m"))
+			link := filepath.Join(base, "link")
+			symlink(t, c.target(base), link)
+			open := filepath.Join(base, c.open)
+			if err := os.Chmod(open, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			wantErr(t, MkdirAll(filepath.Join(link, "gomcp")), "chmod go-w "+must(filepath.EvalSymlinks(open)))
+			if err := os.Chmod(open, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := MkdirAll(filepath.Join(link, "gomcp")); err != nil {
+				t.Errorf("with %s closed: %v", c.open, err)
+			}
+		})
+	}
+}
+
+// TestParentsLinkDirAboveHome: a directory that holds a symlink on the way
+// to the home directory is checked, but not what is above it: like the
+// home directory's own parents, that is the system's.
+func TestParentsLinkDirAboveHome(t *testing.T) {
+	base := safeBase(t)
+	open, real := filepath.Join(base, "open"), filepath.Join(base, "real")
+	holder := filepath.Join(open, "h")
+	for _, d := range []string{holder, filepath.Join(real, "home")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symlink(t, real, filepath.Join(holder, "l"))
+	t.Setenv("HOME", filepath.Join(holder, "l", "home"))
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(open, 0o700)
+	if err := MkdirAll(filepath.Join(holder, "l", "home", ".local", "state", "gomcp")); err != nil {
+		t.Errorf("open above the home directory: %v", err)
+	}
+	if err := os.Chmod(holder, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, MkdirAll(filepath.Join(holder, "l", "home", "gomcp2")), "chmod go-w "+must(filepath.EvalSymlinks(holder)))
+}
+
+// TestParentsDotDot: as root, a link whose target goes into another
+// user's directory and back up with ".." is refused: in a sticky
+// directory that user can still put a symlink in its place, and the ".."
+// then leads elsewhere.
+func TestParentsDotDot(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root to hand a directory to another user")
+	}
+	base := safeBase(t)
+	sticky := filepath.Join(base, "sticky")
+	a, real := filepath.Join(sticky, "a"), filepath.Join(sticky, "real")
+	for _, d := range []string{sticky, a, real} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(sticky, os.ModeSticky|0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(a, 65534, 65534); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	symlink(t, a+"/../real", link)
+	wantErr(t, MkdirAll(filepath.Join(link, "gomcp")), must(filepath.EvalSymlinks(a))+" is owned by uid 65534")
+
+	if err := os.Chown(a, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := MkdirAll(filepath.Join(link, "gomcp")); err != nil {
+		t.Errorf("with a owned by root: %v", err)
+	}
+}
+
+// TestResolve: resolve finds what filepath.EvalSymlinks does.
+func TestResolve(t *testing.T) {
+	base := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(base, "a", "b", "c"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The targets are written out, as filepath.Join would clean away
+	// their "." and "..". A ".." after a link goes up from where the link
+	// leads: back is a/b/c, where cleaning "rel/./../b/c/." gives b/c.
+	symlink(t, "a/b", filepath.Join(base, "rel"))
+	symlink(t, filepath.Join(base, "a"), filepath.Join(base, "abs"))
+	symlink(t, "../../rel/c", filepath.Join(base, "a", "b", "up"))
+	symlink(t, "abs/b/up/./../c", filepath.Join(base, "chain"))
+	symlink(t, "rel/./../b/c/.", filepath.Join(base, "back"))
+	symlink(t, "loop", filepath.Join(base, "loop"))
+	for _, p := range []string{
+		filepath.Join(base, "a", "b", "c"),
+		filepath.Join(base, "rel", "c"),
+		filepath.Join(base, "abs", "b"),
+		filepath.Join(base, "a", "b", "up"),
+		filepath.Join(base, "chain"),
+		filepath.Join(base, "back"),
+		base,
+		"/",
+	} {
+		want := must(filepath.EvalSymlinks(p))
+		if got, _, err := resolve(p, os.Geteuid()); got != want || err != nil {
+			t.Errorf("resolve(%s) = %q, %v, want %q", p, got, err, want)
+		}
+	}
+	// The directories to check include base, which holds back and rel,
+	// and a/b, which the ".." leaves.
+	real := must(filepath.EvalSymlinks(base))
+	_, dirs, _ := resolve(filepath.Join(base, "back"), os.Geteuid())
+	for _, d := range []string{real, filepath.Join(real, "a", "b")} {
+		if !slices.Contains(dirs, d) {
+			t.Errorf("resolve(back) dirs = %q, want %s among them", dirs, d)
+		}
+	}
+	wantErr(t, errOf(resolve(filepath.Join(base, "loop"), os.Geteuid())), "too many levels")
+	wantErr(t, errOf(resolve(filepath.Join(base, "none"), os.Geteuid())), "no such file")
+}
+
+// TestResolveLinkOwner: resolve refuses a symlink owned by neither root
+// nor the given uid. As a normal user the test's own link stands in for
+// another user's, by passing a uid other than its owner's; as root that
+// does not work (root's links are always accepted), and
+// TestParentsSymlinkOwner covers it.
+func TestResolveLinkOwner(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root's own link is always accepted")
+	}
+	base := t.TempDir()
+	link := filepath.Join(base, "link")
+	symlink(t, base, link)
+	other := os.Geteuid() + 1
+	want := fmt.Sprintf("%s is a symlink owned by uid %d", filepath.Join(must(filepath.EvalSymlinks(base)), "link"), os.Geteuid())
+	wantErr(t, errOf(resolve(link, other)), want)
+	if _, _, err := resolve(link, os.Geteuid()); err != nil {
+		t.Errorf("resolve through the user's own link: %v", err)
+	}
+}
+
+// errOf returns the error of a call that returns two values and an error.
+func errOf[T, U any](_ T, _ U, err error) error { return err }
 
 func must[T any](v T, err error) T {
 	if err != nil {

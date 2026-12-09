@@ -15,8 +15,14 @@
 #
 # Re-running upgrades the binary and unit and keeps the token, the settings
 # in gomcp.env and the firewall, and sets the owner and mode of the token
-# and gomcp.env again. A firewall written by install.sh moves to
-# the port gomcp.env listens on; a hand-written gomcp.nft is kept as is.
+# and gomcp.env again. It warns when a group or others could read the kept
+# token, or its group is not root (as earlier installs left it, readable by
+# that group); remove /etc/gomcp/token before a run for a new one. A firewall
+# written by install.sh moves to the port gomcp.env listens on; a
+# hand-written gomcp.nft is kept as is.
+# A kept gomcp.env must give GOMCP_READ_ONLY, GOMCP_AUDIT_REQUIRED and
+# GOMCP_AUDIT_MIGRATE as plain true or false (no comment after the value),
+# or the upgraded gomcp does not start.
 # Without --allow, and with no earlier firewall, no firewall is installed.
 # Run from an extracted release archive or a checkout (after `make build`).
 set -eu
@@ -53,6 +59,32 @@ command -v systemctl >/dev/null || die "systemd is required"
 command -v tmux >/dev/null || echo "install.sh: note: tmux is not installed, so background jobs get no terminal to attach to (apt install tmux)" >&2
 [ -n "$user" ] || die "--user is required"
 id "$user" >/dev/null 2>&1 || die "no such user: $user"
+
+# daemon-reload preserves both a listening socket and a running worker.
+# Inspect their live owners before changing any files. An account change
+# needs a drained worker and a fresh socket inode owned by the new UID.
+uid="$(id -u "$user")"
+account_change() {
+	die "before installing as $user, let active calls and background jobs finish, then run 'systemctl stop gomcp.service gomcp-calls.socket gomcp-calls.service' and rerun install.sh ($1)"
+}
+for unit in gomcp-calls.socket gomcp-calls.service; do
+	state="$(systemctl is-active "$unit" || true)"
+	case "$state" in
+	inactive | failed | unknown) continue ;;
+	active)
+		case "$unit" in
+		*.socket) owner="$(stat -L -c %u /run/gomcp-calls/worker.sock 2>/dev/null || true)" ;;
+		*.service)
+			pid="$(systemctl show "$unit" -p MainPID --value)"
+			owner="$(ps -o euid= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+			;;
+		esac
+		[ "$owner" = "$uid" ] || account_change "$unit owner differs or cannot be verified"
+		;;
+	activating | deactivating | reloading) die "$unit is $state; retry when it settles" ;;
+	*) die "could not determine the state of $unit" ;;
+	esac
+done
 
 # Find the binary.
 if [ -z "$binary" ]; then
@@ -197,12 +229,24 @@ mv -f /usr/local/bin/gomcp.new /usr/local/bin/gomcp
 
 # A new token goes to a new file, so an existing empty file cannot lend it a
 # wider mode. The owner and mode are set again on every run, so they follow
-# a systemd upgrade, another --user, or a file made by hand.
+# a systemd upgrade, another --user, or a file made by hand. A kept token
+# that its group or others could read (earlier installs on systemd before
+# 247 gave it to the --user's group, mode 0640) may have been copied, and
+# narrowing the file does not take it back: that gets a warning. So does
+# one whose group is not root even at mode 0600 or 0400, as it was most
+# likely narrowed by hand after such an install; this installer gives the
+# token group root.
 if [ ! -s "$token_file" ]; then
 	echo "Creating the bearer token in $token_file"
 	rm -f "$token_file.new"
 	(umask 077 && /usr/local/bin/gomcp token >"$token_file.new")
 	mv -f "$token_file.new" "$token_file"
+else
+	tmode="$(stat -L -c %a "$token_file")"
+	tgroup="$(stat -L -c %g "$token_file")"
+	if [ $((0$tmode & 044)) -ne 0 ] || [ "$tgroup" -ne 0 ]; then
+		echo "install.sh: warning: $token_file was mode $tmode with group $tgroup, so its group or other users can read the token or may have read it before it was narrowed, and a copy of it still works. For a new one, remove $token_file, run install.sh again and give the clients the new token." >&2
+	fi
 fi
 if [ "${sdver:-0}" -lt 247 ]; then
 	echo "systemd ${sdver:-?} has no LoadCredential: making $token_file readable by $user only"
@@ -229,6 +273,13 @@ fi
 chown 0:0 "$env_file"
 chmod 0600 "$env_file"
 
+# The call socket is private to the service account. Its execution unit
+# is independent of the transport and keeps systemd's cgroup stop policy.
+sed "s|^SocketUser=.*|SocketUser=$user|" "$here/systemd/gomcp-calls.socket" >/etc/systemd/system/gomcp-calls.socket
+sed "s|^User=.*|User=$user|" "$here/systemd/gomcp-calls.service" >/etc/systemd/system/gomcp-calls.service
+if [ "${sdver:-0}" -lt 247 ]; then
+	sed -i 's|^LoadCredential=token:.*|Environment=GOMCP_TOKEN_FILE=/etc/gomcp/token|' /etc/systemd/system/gomcp-calls.service
+fi
 sed "s|^User=.*|User=$user|" "$unit_src" >/etc/systemd/system/gomcp.service.new
 if [ "${sdver:-0}" -lt 247 ]; then
 	sed -i -e 's|^LoadCredential=token:.*|Environment=GOMCP_TOKEN_FILE=/etc/gomcp/token|' \
@@ -254,6 +305,12 @@ elif [ "$firewall" -eq 1 ]; then
 fi
 mv -f /etc/systemd/system/gomcp.service.new /etc/systemd/system/gomcp.service
 
+# These public fragments must be readable even when the installer used umask 077.
+chmod 0644 /etc/systemd/system/gomcp.service /etc/systemd/system/gomcp-calls.service /etc/systemd/system/gomcp-calls.socket
+# Automatic cross-unit execution requires these exact units and no drop-ins.
+sha256sum /etc/systemd/system/gomcp.service /etc/systemd/system/gomcp-calls.service \
+	/etc/systemd/system/gomcp-calls.socket >/etc/gomcp/call-units.sha256
+chmod 0644 /etc/gomcp/call-units.sha256
 systemctl daemon-reload
 systemctl enable gomcp >/dev/null 2>&1
 systemctl restart gomcp

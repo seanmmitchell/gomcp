@@ -20,6 +20,7 @@ type result struct {
 	Output   string // combined stdout and stderr, clipped
 	ExitCode int
 	TimedOut bool
+	job      *jobMeta // a foreground command handed back as a running job
 }
 
 // runOpts tunes run.
@@ -28,6 +29,13 @@ type runOpts struct {
 	Timeout time.Duration
 	Max     int  // output cap in bytes
 	Sudo    bool // run as root through `sudo -n` (callers decide when; see run)
+	// Env, if set, is the command's whole environment (default: gomcp's).
+	Env []string
+	// QuoteArgs passes every argument in double quotes on Windows (see
+	// quoteArgs); elsewhere it does nothing.
+	QuoteArgs bool
+	// A managed session shell creates this file after sourcing its snapshot.
+	ready string
 }
 
 // killGrace is how long a command that is stopped (timeout or
@@ -85,9 +93,20 @@ func runCommand(ctx context.Context, o runOpts, name string, args ...string) (re
 
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = o.Dir
+	cmd.Env = o.Env
+	if o.QuoteArgs {
+		quoteArgs(cmd)
+	}
 	out := newCapWriter(o.Max)
 	cmd.Stdout, cmd.Stderr = out, out // one writer: exec serialises the writes
-	setProcessGroup(cmd)
+	stopCommand := stopProcessGroup
+	if _, job := ctx.Value(toolJobContextKey{}).(string); job {
+		// The native worker leads the job. Its helpers must receive a
+		// job-wide KILL even when the worker cannot forward the signal.
+		stopCommand = stopJobHelper
+	} else {
+		setProcessGroup(cmd)
+	}
 	// Cancel runs only when ctx ends before the command has exited, so it
 	// tells a real timeout from a command that exited in time but left a
 	// background child (nohup x &) holding the pipes past the deadline.
@@ -96,7 +115,7 @@ func runCommand(ctx context.Context, o runOpts, name string, args ...string) (re
 	cmd.Cancel = func() error {
 		cancelled.Store(true)
 		var err error
-		release, err = stopProcessGroup(cmd, killGrace)
+		release, err = stopCommand(cmd, killGrace)
 		return err
 	}
 	// A background child that inherited the pipes must not keep us waiting.
@@ -198,15 +217,24 @@ func timeoutFor(sec int, def, max time.Duration) time.Duration {
 	return min(d, max)
 }
 
+// errTimedOut is in the error output returns for a command that ran out of
+// time.
+var errTimedOut = errors.New("timed out")
+
 // output runs a helper command and returns its output, or an error that
-// includes the output when the command fails.
+// includes the output when the command fails. A command that ctx stopped
+// fails too, even if it exited 0: its output may be cut short (a tmux
+// client exits 0 on SIGTERM and prints nothing).
 func output(ctx context.Context, o runOpts, name string, args ...string) (string, error) {
 	res, err := run(ctx, o, name, args...)
 	if err != nil {
 		return "", err
 	}
 	if res.TimedOut {
-		return "", fmt.Errorf("%s timed out after %s", name, o.Timeout)
+		return "", fmt.Errorf("%s %w after %s", name, errTimedOut, o.Timeout)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("%s was stopped: %w", name, err)
 	}
 	if res.ExitCode != 0 {
 		return "", fmt.Errorf("%s exited with status %d: %s", name, res.ExitCode, strings.TrimSpace(res.Output))
@@ -242,9 +270,19 @@ func home() string {
 // directory). An empty path is the home directory. On Windows a rooted path
 // without a drive (/tmp/x, \Windows\...) is on the home directory's drive,
 // and a drive-relative one (D:foo) is resolved on its drive.
-func expandPath(p string) string {
+func expandPath(p string) string { return expandPathIn("", p) }
+
+// expandPathIn is expandPath with relative paths (and the empty path)
+// resolved against dir instead, a session's working directory; "" is the
+// home directory. ~ is the home directory in either case.
+func expandPathIn(dir, p string) string {
+	if dir == "" {
+		dir = home()
+	}
 	switch {
-	case p == "" || p == "~":
+	case p == "":
+		return dir
+	case p == "~":
 		return home()
 	case strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`):
 		return filepath.Join(home(), p[2:])
@@ -254,9 +292,9 @@ func expandPath(p string) string {
 			return abs
 		}
 	case os.IsPathSeparator(p[0]): // \foo (Windows only: elsewhere it is absolute)
-		return filepath.Join(filepath.VolumeName(home()), p)
+		return filepath.Join(filepath.VolumeName(dir), p)
 	default:
-		return filepath.Join(home(), p)
+		return filepath.Join(dir, p)
 	}
 	return filepath.Clean(p)
 }
@@ -264,8 +302,12 @@ func expandPath(p string) string {
 // filePath is expandPath for the file tools. On Windows it also refuses
 // network (UNC) and device paths, however they are written: opening one
 // connects to another host or to a named pipe (see checkLocalPath).
-func filePath(p string) (string, error) {
-	path := expandPath(p)
+func filePath(p string) (string, error) { return filePathIn("", p) }
+
+// filePathIn is filePath with relative paths resolved against dir (see
+// expandPathIn).
+func filePathIn(dir, p string) (string, error) {
+	path := expandPathIn(dir, p)
 	if err := checkLocalPath(path); err != nil {
 		return "", err
 	}
@@ -275,7 +317,8 @@ func filePath(p string) (string, error) {
 // pathErr adds a hint to permission errors: the tools run unprivileged.
 func pathErr(err error) error {
 	if errors.Is(err, os.ErrPermission) {
-		return fmt.Errorf("%w (the server runs as %s; use the bash tool with sudo for root-only paths)", err, currentUser())
+		return bashHint(fmt.Errorf("%w (the server runs as %s; choose a path accessible to this account)", err, currentUser()),
+			"for a root-only artifact, use bash with sudo to inspect it or make a private, readable copy")
 	}
 	return err
 }

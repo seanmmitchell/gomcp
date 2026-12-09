@@ -22,13 +22,14 @@ func TestTimeoutFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := o.toolsConfig(nil)
-	if cfg.DefaultTimeout != 15*time.Minute || cfg.MaxTimeout != 24*time.Hour ||
+	if cfg.BackgroundOnTimeout || cfg.DefaultTimeout != 15*time.Minute || cfg.MaxTimeout != 24*time.Hour ||
 		cfg.WaitTimeout != time.Minute || cfg.WaitMaxTimeout != 2*time.Hour ||
 		cfg.JobTimeout != 7*24*time.Hour || cfg.JobMaxTimeout >= 0 {
 		t.Errorf("defaults: %+v", cfg)
 	}
 
 	t.Setenv("GOMCP_TIMEOUT", "20m")
+	t.Setenv("GOMCP_BACKGROUND_ON_TIMEOUT", "true")
 	t.Setenv("GOMCP_WAIT_MAX_TIMEOUT", "3h")
 	t.Setenv("GOMCP_JOB_TIMEOUT", "none")
 	t.Setenv("GOMCP_JOB_MAX_TIMEOUT", "30d")
@@ -37,13 +38,16 @@ func TestTimeoutFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg = o.toolsConfig(nil)
-	if cfg.DefaultTimeout != 20*time.Minute || cfg.MaxTimeout != 48*time.Hour ||
+	if !cfg.BackgroundOnTimeout || cfg.DefaultTimeout != 20*time.Minute || cfg.MaxTimeout != 48*time.Hour ||
 		cfg.WaitTimeout != 90*time.Second || cfg.WaitMaxTimeout != 3*time.Hour ||
 		cfg.JobTimeout >= 0 || cfg.JobMaxTimeout != 30*24*time.Hour {
 		t.Errorf("from env and flags: %+v", cfg)
 	}
 	if o, err = parse("--job-timeout", "0", "--job-max-timeout", "none"); err != nil || o.jobTimeout >= 0 || o.jobMaxTimeout >= 0 {
 		t.Errorf("0 and none: %v %+v", err, o)
+	}
+	if o, err = parse("--background-on-timeout=false"); err != nil || o.toolsConfig(nil).BackgroundOnTimeout {
+		t.Errorf("flag did not override the handoff default: %v", err)
 	}
 
 	// Bad values: an error, from a flag or from the environment, unless

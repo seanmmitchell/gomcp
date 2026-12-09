@@ -125,8 +125,8 @@ func TestHandlerAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Tools) != len(tools.Names) {
-		t.Errorf("%d tools over HTTP, want %d", len(list.Tools), len(tools.Names))
+	if len(list.Tools) != len(tools.Names)-3 { // all but the session tools of stateful mode
+		t.Errorf("%d tools over HTTP, want %d", len(list.Tools), len(tools.Names)-3)
 	}
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "guest_health"})
 	if err != nil || res.IsError {
@@ -135,15 +135,21 @@ func TestHandlerAuth(t *testing.T) {
 	if text := res.Content[0].(*mcp.TextContent).Text; !strings.HasPrefix(text, "status:") {
 		t.Errorf("guest_health = %q", text)
 	}
-	// The audit record carries the real client address, not a spoofed one.
+	// Unknown tools can fail at protocol level, unlike an ordinary tool
+	// error. Both calls must have the transport's real client address.
+	if _, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "missing_tool"}); err == nil {
+		t.Fatal("unknown tool succeeded over HTTP")
+	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	if len(rec.recs) != 1 {
-		t.Fatalf("%d audit records, want 1", len(rec.recs))
+	if len(rec.recs) != 2 || rec.recs[0].Tool != "guest_health" ||
+		rec.recs[1].Tool != "missing_tool" || rec.recs[1].Error != "unknown tool" {
+		t.Fatalf("HTTP audit records = %+v", rec.recs)
 	}
-	r := rec.recs[0]
-	if r.Tool != "guest_health" || r.Transport != "http" || !strings.HasPrefix(r.Remote, "127.0.0.1:") {
-		t.Errorf("audit record = %+v", r)
+	for _, r := range rec.recs {
+		if r.Transport != "http" || !strings.HasPrefix(r.Remote, "127.0.0.1:") {
+			t.Errorf("audit record = %+v", r)
+		}
 	}
 }
 
@@ -280,11 +286,12 @@ func TestHTTPCallEndsWithRequest(t *testing.T) {
 			aborted := time.Now()
 			abort()
 
-			// The call stops at once, and is recorded as failed.
+			// The call stops at once, and is recorded as failed because the
+			// client closed the request, whatever the protocol version.
 			select {
 			case r := <-recs:
-				if r.Tool != "bash" || r.OK {
-					t.Errorf("audit record = %+v; want a failed bash call", r)
+				if r.Tool != "bash" || r.OK || !strings.HasPrefix(r.Error, "the client closed the request: ") {
+					t.Errorf("audit record = %+v; want a bash call stopped by the client", r)
 				}
 				if d := time.Since(aborted); d > 5*time.Second {
 					t.Errorf("the call ended %s after the request", d)
@@ -295,6 +302,93 @@ func TestHTTPCallEndsWithRequest(t *testing.T) {
 			// The command is gone.
 			if commandRunning(pid) {
 				t.Errorf("command %d still runs", pid)
+			}
+		})
+	}
+}
+
+// slowStart records the start of a call only when the test releases it.
+type slowStart struct {
+	notifier
+	starting, release chan struct{}
+}
+
+func (s slowStart) Begin(context.Context, tools.CallRecord) (int64, error) {
+	s.starting <- struct{}{}
+	<-s.release
+	return 1, nil
+}
+
+func (s slowStart) Finish(_ context.Context, _ int64, c tools.CallRecord) error {
+	s.notifier <- c
+	return nil
+}
+
+func TestHTTPCallAbortedWhileStarting(t *testing.T) {
+	// "" is the client's default, the newest protocol version.
+	for _, tc := range []struct{ name, version string }{{"2025-06-18", "2025-06-18"}, {"default", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := slowStart{notifier: make(notifier, 10), starting: make(chan struct{}, 1), release: make(chan struct{})}
+			h, err := Handler(newAuditedServer(t, a), HTTPOptions{Token: token})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gone := make(chan struct{}, 1) // a request ended before its handler returned
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer context.AfterFunc(r.Context(), func() {
+					select {
+					case gone <- struct{}{}:
+					default:
+					}
+				})()
+				h.ServeHTTP(w, r)
+			}))
+			defer ts.Close()
+			ctx := context.Background()
+			client := mcp.NewClient(&mcp.Implementation{Name: "c", Version: "test"}, nil)
+			cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+				Endpoint:   ts.URL + "/mcp",
+				HTTPClient: &http.Client{Transport: withToken{token, http.DefaultTransport}},
+			}, &mcp.ClientSessionOptions{ProtocolVersion: tc.version})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cs.Close()
+			// Begin must return before the closes, which wait for its
+			// request, also when the test fails.
+			var once sync.Once
+			release := func() { once.Do(func() { close(a.release) }) }
+			defer release()
+
+			// The client gives up while the call's start is being recorded:
+			// the call does not run once it is.
+			path := filepath.Join(t.TempDir(), "log.txt")
+			callCtx, abort := context.WithCancel(ctx)
+			defer abort()
+			go cs.CallTool(callCtx, &mcp.CallToolParams{Name: "write_file", Arguments: map[string]any{
+				"path": path, "content": "late", "append": true}})
+			select {
+			case <-a.starting:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the call did not start")
+			}
+			abort()
+			select {
+			case <-gone:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the request did not end")
+			}
+			release()
+			select {
+			case r := <-a.notifier:
+				if r.OK || r.Error != "not run: the client closed the request" {
+					t.Errorf("audit record = %+v; want a call not run", r)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the call was not recorded")
+			}
+			if _, err := os.Stat(path); err == nil {
+				t.Error("write_file ran after its request ended")
 			}
 		})
 	}

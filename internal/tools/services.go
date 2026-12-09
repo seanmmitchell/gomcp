@@ -21,12 +21,15 @@ var unitName = regexp.MustCompile(`^[A-Za-z0-9@_.:\\*?\[\]][A-Za-z0-9@_.:\\*?\[\
 var priority = regexp.MustCompile(`^(emerg|alert|crit|err|warning|notice|info|debug|[0-7])(\.\.(emerg|alert|crit|err|warning|notice|info|debug|[0-7]))?$`)
 
 type serviceIn struct {
+	toolJobOptions
 	Name  string `json:"name,omitempty" jsonschema:"service or unit name, e.g. ssh or nginx.service; empty lists services"`
 	State string `json:"state,omitempty" jsonschema:"when listing: unit states to include, comma-separated (default running,failed; all for every loaded service)"`
 	Lines int    `json:"lines,omitempty" jsonschema:"recent log lines to include with a single service (default 20)"`
 }
 
 type journalIn struct {
+	toolJobOptions
+	patternOptions
 	Unit     string `json:"unit,omitempty" jsonschema:"only this systemd unit, e.g. ssh or nginx.service"`
 	Lines    int    `json:"lines,omitempty" jsonschema:"most recent entries to return (default 100, max 10000)"`
 	Since    string `json:"since,omitempty" jsonschema:"start time as journalctl accepts it, e.g. '1 hour ago', today, '2026-12-01 10:00'"`
@@ -38,7 +41,7 @@ type journalIn struct {
 }
 
 func (r *registry) addServices() {
-	add(r, &mcp.Tool{
+	addJobTool(r, &mcp.Tool{
 		Name:  "service_status",
 		Title: "Service status",
 		Description: "Status of a systemd service (state, enablement, main PID, restarts, memory, recent log " +
@@ -46,7 +49,7 @@ func (r *registry) addServices() {
 			"`service` on hosts without systemd. Read-only: start, stop and restart through bash.",
 	}, false, r.serviceStatus)
 
-	add(r, &mcp.Tool{
+	addJobTool(r, &mcp.Tool{
 		Name:  "journal",
 		Title: "Read the system journal",
 		Description: "Read recent systemd journal entries (journalctl), optionally for one unit, a time " +
@@ -186,6 +189,7 @@ func (r *registry) journal(ctx context.Context, in journalIn) (string, error) {
 	if in.Priority != "" && !priority.MatchString(in.Priority) {
 		return "", fmt.Errorf("priority %q: use emerg, alert, crit, err, warning, notice, info, debug or 0-7", in.Priority)
 	}
+	in.Grep = in.expression(in.Grep, false)
 	if in.Grep != "" {
 		if _, err := regexp.Compile(in.Grep); err != nil {
 			return "", fmt.Errorf("bad grep pattern: %w", err)
