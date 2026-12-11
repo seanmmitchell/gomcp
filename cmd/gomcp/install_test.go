@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -51,6 +52,73 @@ esac`,
 			cmd.Dir = filepath.Join("..", "..", "deploy")
 			if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), tc.want) {
 				t.Fatalf("preflight: %s (%v), want %q", out, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestInstallAuditCredential(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("needs a POSIX shell")
+	}
+	installer, err := filepath.Abs(filepath.Join("..", "..", "deploy", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, err := os.ReadFile(installer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Run the installer against a private filesystem tree and the shipped templates.
+	scriptText := strings.NewReplacer("/etc/", "./etc/", "/usr/local/bin/", "./bin/").Replace(string(script))
+	for _, tc := range []struct {
+		name, version string
+		hasDSN, want  bool
+	}{
+		{"credential on upgrade", "247", true, true},
+		{"no credential file", "247", false, false},
+		{"legacy systemd", "246", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "install.sh"), []byte(scriptText), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("SYSTEMD_VERSION", tc.version)
+			t.Setenv("HAS_DSN", strconv.FormatBool(tc.hasDSN))
+			cmd := exec.Command(sh, "-c", `set -eu
+mkdir -p etc/gomcp etc/systemd/system bin
+printf '%s\n' 'GOMCP_HTTP=127.0.0.1:8765' 'GOMCP_AUDIT_DB=postgres' > etc/gomcp/gomcp.env
+if [ "$HAS_DSN" = true ]; then touch etc/gomcp/audit-dsn; fi
+printf '#!/bin/sh\necho test-token\n' > gomcp-fixture
+chmod +x gomcp-fixture
+id() { echo 0; }
+chown() { :; }
+sleep() { :; }
+systemctl() {
+	case "$1" in
+	--version) echo "systemd $SYSTEMD_VERSION";;
+	is-active) echo inactive;;
+	esac
+}
+if ! command -v sha256sum >/dev/null; then sha256sum() { shasum -a 256 "$@"; }; fi
+. ./install.sh
+sha256sum -c ./etc/gomcp/call-units.sha256
+`, filepath.ToSlash(installer), "--user", "serviceuser", "--binary", "./gomcp-fixture")
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("install and verify unit checksums: %v\n%s", err, out)
+			}
+			for _, unit := range []string{"gomcp.service", "gomcp-calls.service"} {
+				b, err := os.ReadFile(filepath.Join(dir, "etc", "systemd", "system", unit))
+				if err != nil {
+					t.Fatal(err)
+				}
+				hasCredential := strings.Contains(string(b), "\nLoadCredential=audit-dsn:/etc/gomcp/audit-dsn\n")
+				if hasCredential != tc.want {
+					t.Errorf("%s has audit credential = %t, want %t", unit, hasCredential, tc.want)
+				}
 			}
 		})
 	}

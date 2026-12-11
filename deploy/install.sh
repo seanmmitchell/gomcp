@@ -13,9 +13,11 @@
 #   --binary PATH     gomcp binary to install (default: gomcp next to this script, or in PATH)
 #   --force           overwrite an existing /etc/gomcp/gomcp.env
 #
-# Re-running upgrades the binary and unit and keeps the token, the settings
-# in gomcp.env and the firewall, and sets the owner and mode of the token
-# and gomcp.env again. It warns when a group or others could read the kept
+# Re-running upgrades the binary and replaces the installed units from the
+# templates. On systemd 247 and later, if /etc/gomcp/audit-dsn exists, both
+# services load it as the audit-dsn credential. The installer keeps the token,
+# the settings in gomcp.env and the firewall, and sets the owner and mode of
+# the token and gomcp.env again. It warns when a group or others could read the kept
 # token, or its group is not root (as earlier installs left it, readable by
 # that group); remove /etc/gomcp/token before a run for a new one. A firewall
 # written by install.sh moves to the port gomcp.env listens on; a
@@ -276,15 +278,14 @@ chmod 0600 "$env_file"
 # The call socket is private to the service account. Its execution unit
 # is independent of the transport and keeps systemd's cgroup stop policy.
 sed "s|^SocketUser=.*|SocketUser=$user|" "$here/systemd/gomcp-calls.socket" >/etc/systemd/system/gomcp-calls.socket
-sed "s|^User=.*|User=$user|" "$here/systemd/gomcp-calls.service" >/etc/systemd/system/gomcp-calls.service
+credential_rule=''
 if [ "${sdver:-0}" -lt 247 ]; then
-	sed -i 's|^LoadCredential=token:.*|Environment=GOMCP_TOKEN_FILE=/etc/gomcp/token|' /etc/systemd/system/gomcp-calls.service
+	credential_rule='s|^LoadCredential=token:.*|Environment=GOMCP_TOKEN_FILE=/etc/gomcp/token|'
+elif [ -f /etc/gomcp/audit-dsn ]; then
+	credential_rule='s|^#LoadCredential=audit-dsn:|LoadCredential=audit-dsn:|'
 fi
-sed "s|^User=.*|User=$user|" "$unit_src" >/etc/systemd/system/gomcp.service.new
-if [ "${sdver:-0}" -lt 247 ]; then
-	sed -i -e 's|^LoadCredential=token:.*|Environment=GOMCP_TOKEN_FILE=/etc/gomcp/token|' \
-		/etc/systemd/system/gomcp.service.new
-fi
+sed -e "s|^User=.*|User=$user|" -e "$credential_rule" "$here/systemd/gomcp-calls.service" >/etc/systemd/system/gomcp-calls.service
+sed -e "s|^User=.*|User=$user|" -e "$credential_rule" "$unit_src" >/etc/systemd/system/gomcp.service.new
 dropin=/etc/systemd/system/nftables.service.d/gomcp.conf
 if [ "$nofw" -eq 1 ]; then
 	if [ -f "$nft_file" ]; then
