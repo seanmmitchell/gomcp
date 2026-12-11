@@ -21,7 +21,7 @@ func limitSessionCalls(s *mcp.Server, limit int, next http.Handler) http.Handler
 		return next
 	}
 	limits := &sessionCallLimits{max: limit, active: make(map[string]int)}
-	s.AddReceivingMiddleware(limits.trackCompletion)
+	s.AddReceivingMiddleware(limits.guardDispatch)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.Body == nil {
 			next.ServeHTTP(w, r)
@@ -39,7 +39,11 @@ func limitSessionCalls(s *mcp.Server, limit int, next http.Handler) http.Handler
 		defer func() { limits.releaseRemaining(body.calls) }()
 		r = r.WithContext(context.WithValue(r.Context(), limits, body))
 		r.Body = body
-		next.ServeHTTP(admissionWriter{w, body}, r)
+		response := &admissionWriter{ResponseWriter: w, body: body}
+		next.ServeHTTP(response, r)
+		if body.denied && !response.protocolError {
+			http.Error(w, errSessionCapacity.Error(), http.StatusTooManyRequests)
+		}
 	})
 }
 
@@ -61,9 +65,6 @@ type admissionBody struct {
 
 func (b *admissionBody) Read(p []byte) (int, error) {
 	if b.done {
-		if b.denied {
-			return 0, errSessionCapacity
-		}
 		return 0, io.EOF
 	}
 	n, err := b.ReadCloser.Read(p)
@@ -88,7 +89,6 @@ func (b *admissionBody) Read(p []byte) (int, error) {
 				b.calls = calls
 			} else {
 				b.denied = true
-				err = errSessionCapacity
 			}
 		}
 	}
@@ -101,21 +101,54 @@ func (b *admissionBody) Close() error {
 	return b.closeErr
 }
 
-// The SDK reports body read errors as HTTP 400. A capacity refusal has its
-// own status. Unwrap keeps ResponseController operations available for SSE.
+// A request over quota still goes through the SDK's transport validation.
+// Its receiving middleware blocks dispatch. Forward a transport error intact,
+// or discard the SDK's response stream so ServeHTTP can send a single 429.
 type admissionWriter struct {
 	http.ResponseWriter
-	body *admissionBody
+	body          *admissionBody
+	headers       http.Header
+	protocolError bool
 }
 
-func (w admissionWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *admissionWriter) Header() http.Header {
+	if !w.body.denied {
+		return w.ResponseWriter.Header()
+	}
+	if w.headers == nil {
+		w.headers = make(http.Header)
+	}
+	return w.headers
+}
 
-func (w admissionWriter) WriteHeader(status int) {
-	if status == http.StatusBadRequest && w.body.denied {
-		status = http.StatusTooManyRequests
+func (w *admissionWriter) WriteHeader(status int) {
+	if w.body.denied {
+		if status < http.StatusBadRequest {
+			return
+		}
+		w.protocolError = true
+		for key, values := range w.headers {
+			w.ResponseWriter.Header()[key] = values
+		}
 	}
 	w.ResponseWriter.WriteHeader(status)
 }
+
+func (w *admissionWriter) Write(data []byte) (int, error) {
+	if w.body.denied && !w.protocolError {
+		return len(data), nil
+	}
+	return w.ResponseWriter.Write(data)
+}
+
+func (w *admissionWriter) FlushError() error {
+	if w.body.denied && !w.protocolError {
+		return nil
+	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *admissionWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // Each HTTP handler has its own counters. Its pointer also keys the reservation
 // in the request context, so other transports and handlers sharing an MCP
@@ -140,9 +173,14 @@ func (l *sessionCallLimits) reserve(calls map[string]int) bool {
 	return true
 }
 
-func (l *sessionCallLimits) trackCompletion(next mcp.MethodHandler) mcp.MethodHandler {
+func (l *sessionCallLimits) guardDispatch(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 		body, _ := ctx.Value(l).(*admissionBody)
+		if body != nil && body.denied {
+			// This applies to every member of a denied batch, including
+			// methods that do not themselves consume a session slot.
+			return nil, errSessionCapacity
+		}
 		// A single-call request releases its slot as ServeHTTP returns. Only
 		// batches need to identify a member before its siblings finish.
 		if body == nil || !body.batch || body.calls == nil || method != "tools/call" {

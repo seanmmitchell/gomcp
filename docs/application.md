@@ -19,7 +19,8 @@ The HTTP listener accepts up to 400 open TCP connections per process, including 
 in TLS negotiation, uploads and idle keep-alives. At capacity it closes each new socket
 before dispatching a request. In stateful mode, up to 40 concurrent HTTP tool calls can
 use the same GoMCP session ID. Excess calls for that ID receive HTTP 429 and may be
-retried when an active call finishes. Other sessions have their own allowance.
+retried when an active call finishes. MCP transport validation errors retain their original
+status and diagnostic even when the session is at capacity. Other sessions have their own allowance.
 A supported JSON-RPC batch reserves one slot per session-scoped tool call. If a session
 would exceed its limit, the whole HTTP batch receives 429 before any call starts.
 Each completed call releases its slot even while another call in the batch is running.

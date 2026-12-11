@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -8,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	wirejson "github.com/segmentio/encoding/json"
 )
 
 // Compare admission with decoding the same batch one message at a time using
@@ -17,6 +20,10 @@ func TestAdmissionParserMatchesSDK(t *testing.T) {
 	call := sessionTestCall(2, "second")
 	for _, tc := range []struct{ name, message string }{
 		{"ordinary call", call},
+		{"numeric tool name", strings.Replace(call, `"name":"echo"`, `"name":42`, 1)},
+		{"numeric metadata", strings.Replace(call, `"name":"echo"`, `"name":"echo","_meta":42`, 1)},
+		{"uppercase name ignored", strings.Replace(call, `"name":"echo"`, `"name":"echo","NAME":42`, 1)},
+		{"uppercase metadata ignored", strings.Replace(call, `"name":"echo"`, `"name":"echo","_META":42`, 1)},
 		{"escaped argument key", strings.Replace(call, `"arguments"`, `"argum\u0065nts"`, 1)},
 		{"uppercase argument key", strings.Replace(call, `"arguments"`, `"ARGUMENTS"`, 1)},
 		{"uppercase session", strings.Replace(call, `"session"`, `"SESSION"`, 1)},
@@ -38,11 +45,14 @@ func TestAdmissionParserMatchesSDK(t *testing.T) {
 			if err != nil {
 				want = nil
 			} else if req, ok := msg.(*jsonrpc.Request); ok && req.IsCall() && req.Method == "tools/call" {
-				var params map[string]json.RawMessage
+				// Decode the SDK parameter type with the SDK's field matching.
+				dec := wirejson.NewDecoder(bytes.NewReader(req.Params))
+				dec.DontMatchCaseInsensitiveStructFields()
+				var params mcp.CallToolParamsRaw
 				var args struct {
 					Session string `json:"session"`
 				}
-				if json.Unmarshal(req.Params, &params) == nil && json.Unmarshal(params["arguments"], &args) == nil && args.Session != "" {
+				if dec.Decode(&params) == nil && json.Unmarshal(params.Arguments, &args) == nil && args.Session != "" {
 					want[args.Session]++
 				}
 			}

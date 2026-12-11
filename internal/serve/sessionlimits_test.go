@@ -31,59 +31,23 @@ func sessionTestRequest(body string) *http.Request {
 
 func TestSessionCallAdmission(t *testing.T) {
 	const a, b = "s000000000001", "s000000000002"
-	entered := make(chan struct{})
-	h := limitSessionCalls(newServer(t), 2, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, err := io.Copy(io.Discard, r.Body); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		r.Body.Close()
-		if r.Header.Get("Hold") != "" {
-			close(entered)
-			<-r.Context().Done()
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	// Fill both slots for session a. Requests for unrelated sessions can proceed.
-	first := sessionTestRequest("[" + sessionTestCall(1, a) + "," + sessionTestCall(2, a) + "]").WithContext(ctx)
-	first.Header.Set("Hold", "1")
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		h.ServeHTTP(httptest.NewRecorder(), first)
-	}()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("first call did not start")
+	limits := &sessionCallLimits{max: 2, active: make(map[string]int)}
+	twoA := map[string]int{a: 2}
+	if !limits.reserve(twoA) {
+		t.Fatal("two calls should fit")
 	}
-
-	check := func(body string, want int) {
-		t.Helper()
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, sessionTestRequest(body))
-		if w.Code != want {
-			t.Errorf("status %d, want %d for %s", w.Code, want, body)
-		}
+	if limits.reserve(map[string]int{a: 1}) || limits.reserve(map[string]int{a: 1, b: 1}) {
+		t.Fatal("over-capacity reservation accepted")
 	}
-	batch := func(calls ...string) string { return "[" + strings.Join(calls, ",") + "]" }
-	twoA := batch(sessionTestCall(2, a), sessionTestCall(3, a))
-	check(sessionTestCall(2, a), http.StatusTooManyRequests)
-	check(twoA, http.StatusTooManyRequests)
-	check(batch(sessionTestCall(1, b), sessionTestCall(2, a), sessionTestCall(3, a)), http.StatusTooManyRequests)
-	check(batch(sessionTestCall(1, b), sessionTestCall(2, b)), http.StatusOK)
-	check(sessionTestCall(1, ""), http.StatusOK)
-	check(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, http.StatusOK)
-
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("cancelled call did not end")
+	twoB := map[string]int{b: 2}
+	if !limits.reserve(twoB) {
+		t.Fatal("rejected batch consumed slots for an unrelated session")
 	}
-	check(twoA, http.StatusOK)
+	limits.releaseRemaining(twoA)
+	limits.releaseRemaining(twoB)
+	if !limits.reserve(map[string]int{a: 2}) {
+		t.Fatal("slots still occupied after request cleanup")
+	}
 }
 
 func TestHandlerSessionCallAdmission(t *testing.T) {
@@ -309,6 +273,15 @@ func TestSessionLimitPreservesSDKHeaderErrors(t *testing.T) {
 	const session = "s000000000001"
 	started, release := make(chan struct{}), make(chan struct{})
 	s := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "v1"}, nil)
+	var handled atomic.Int32
+	s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "tools/call" || method == "ping" {
+				handled.Add(1)
+			}
+			return next(ctx, method, req)
+		}
+	})
 	type input struct {
 		Session string `json:"session"`
 	}
@@ -338,26 +311,79 @@ func TestSessionLimitPreservesSDKHeaderErrors(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("first tool call did not occupy the only slot")
 	}
-	for _, tc := range []struct{ header, value string }{
-		{"Accept", "text/plain"},
-		{"Mcp-Protocol-Version", "2024-01-01"},
+	call := sessionTestCall(2, session)
+	const currentVersion = "2026-07-28"
+	withMeta := func(version string) string {
+		meta := fmt.Sprintf(`"_meta":{%q:%q,%q:{"name":"client","version":"1"},%q:{}},"name":`,
+			mcp.MetaKeyProtocolVersion, version, mcp.MetaKeyClientInfo, mcp.MetaKeyClientCapabilities)
+		return strings.Replace(call, `"name":`, meta, 1)
+	}
+	// This batch has a sessionless tool, an administrative method and a
+	// call in a different session before the member that exhausts capacity.
+	batch := "[" + strings.Join([]string{
+		sessionTestCall(3, ""), `{"jsonrpc":"2.0","id":4,"method":"ping"}`,
+		sessionTestCall(5, "s000000000002"), call,
+	}, ",") + "]"
+	badBatch := "[" + call + `,{"jsonrpc":"2.0","id":3,"method":"unknown/method"}]`
+	for _, tc := range []struct {
+		name, body, version, header, value string
+		sdkStatus                          int
+		beforeRead                         bool
+	}{
+		{"invalid Accept", call, "", "Accept", "text/plain", 400, true},
+		{"unsupported version", call, "2024-01-01", "", "", 400, true},
+		{"version metadata mismatch", withMeta("2025-06-18"), currentVersion, "", "", 400, false},
+		{"method header mismatch", withMeta(currentVersion), currentVersion, "Mcp-Method", "ping", 400, false},
+		{"last event ID on POST", call, "2025-03-26", "Last-Event-ID", "1", 400, false},
+		{"unknown method in batch", badBatch, "2025-03-26", "", "", 400, false},
+		{"valid legacy call", call, "2025-03-26", "", "", 200, false},
+		{"valid current call", withMeta(currentVersion), currentVersion, "", "", 200, false},
+		{"mixed batch", batch, "2025-03-26", "", "", 200, false},
 	} {
-		t.Run(tc.header, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			send := func(h http.Handler) *httptest.ResponseRecorder {
-				req := sessionTestRequest(sessionTestCall(2, session))
-				req.Header.Set(tc.header, tc.value)
+				req := sessionTestRequest(tc.body)
+				req.Header.Set("Mcp-Protocol-Version", tc.version)
+				if tc.version == currentVersion {
+					req.Header.Set("Mcp-Method", "tools/call")
+					req.Header.Set("Mcp-Name", "echo")
+				}
+				if tc.header != "" {
+					req.Header.Set(tc.header, tc.value)
+				}
 				body := &countedSessionBody{Reader: req.Body}
 				req.Body = body
 				w := httptest.NewRecorder()
 				h.ServeHTTP(w, req)
-				if body.reads != 0 {
-					t.Errorf("body was read %d times before rejecting %s", body.reads, tc.header)
+				if tc.beforeRead && body.reads != 0 {
+					t.Errorf("body was read %d times before header rejection", body.reads)
 				}
 				return w
 			}
 			want := send(sdk)
+			if want.Code != tc.sdkStatus {
+				t.Fatalf("SDK returned HTTP %d, want %d: %s", want.Code, tc.sdkStatus, want.Body)
+			}
+			before := handled.Load()
 			got := send(limited)
-			if want.Code != http.StatusBadRequest || got.Code != want.Code || got.Body.String() != want.Body.String() {
+			if handled.Load() != before {
+				t.Errorf("limited handler dispatched %d rejected batch members", handled.Load()-before)
+			}
+			if want.Code == http.StatusOK {
+				const refused = "too many concurrent calls for this session\n"
+				headers := got.Result().Header
+				if got.Code != http.StatusTooManyRequests || got.Body.String() != refused || headers.Get("Content-Type") != "text/plain; charset=utf-8" {
+					t.Errorf("expected one plain-text 429; got HTTP %d, %s, %q", got.Code, headers.Get("Content-Type"), got.Body)
+				}
+				for _, key := range []string{"Cache-Control", "Connection", "X-Accel-Buffering"} {
+					if value := headers.Get(key); value != "" {
+						t.Errorf("429 includes stream header %s=%q", key, value)
+					}
+				}
+				if got.Flushed {
+					t.Error("429 flushed the rejected response stream")
+				}
+			} else if got.Code != want.Code || got.Body.String() != want.Body.String() || got.Header().Get("Content-Type") != want.Header().Get("Content-Type") {
 				t.Errorf("limited HTTP %d %q; SDK HTTP %d %q", got.Code, got.Body, want.Code, want.Body)
 			}
 		})
