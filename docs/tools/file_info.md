@@ -16,7 +16,7 @@ Inspect metadata for a single filesystem path. Available in stateless and statef
 ## Result and behavior
 
 Reports type, size, mode, modification time and owner when available. For a link it reports the
-target and resolution status. For a readable regular file it classifies empty, binary or text
+target and resolution status. Metadata fields display control characters as escapes such as `\n` and `\t`. For a readable regular file it classifies empty, binary or text
 content and counts lines for text files up to 256 MiB. For a directory, `entries` gives
 the count. If the service account can inspect the directory's metadata but cannot list
 its contents, `entries` reports `unreadable` and the underlying error.

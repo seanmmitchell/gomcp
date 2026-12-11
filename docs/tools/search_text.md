@@ -21,7 +21,8 @@ Find matching lines in a file or across a directory tree. Available in stateless
 
 ## Result and behavior
 
-Returns `path:line: text` matches with 1-based line numbers and a summary. By default the
+Returns `path:line: text` matches with 1-based line numbers and a summary. The path displays control
+characters as escapes such as `\n` and `\t`. By default the
 search is case-sensitive. Recursive searches skip binary files, files over 32 MiB, special
 files and protected paths. An explicitly requested file over 32 MiB produces an error.
 If the service account lacks permission to open a named file, the call returns the permission

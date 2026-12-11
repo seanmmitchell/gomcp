@@ -477,23 +477,23 @@ func (r *registry) listDirectory(ctx context.Context, in listIn) (string, error)
 			break
 		}
 		shown++
+		name := escape(e.Name(), false)
 		info, err := e.Info()
 		if err != nil {
-			fmt.Fprintf(&b, "?          %8s  %16s  %s\n", "?", "?", e.Name())
+			fmt.Fprintf(&b, "?          %8s  %16s  %s\n", "?", "?", name)
 			continue
 		}
-		name := e.Name()
 		switch {
 		case info.IsDir():
 			name += "/"
 		case info.Mode()&fs.ModeSymlink != 0:
 			if t, err := os.Readlink(filepath.Join(path, e.Name())); err == nil {
-				name += " -> " + t
+				name += " -> " + escape(t, false)
 			}
 		}
 		fmt.Fprintf(&b, "%s %8s  %s  %s\n", info.Mode().String(), humanSize(info.Size()), info.ModTime().Format("2006-01-02 15:04"), name)
 	}
-	header := fmt.Sprintf("%s: %d entries", path, len(entries))
+	header := fmt.Sprintf("%s: %d entries", escape(path, false), len(entries))
 	if hidden > 0 {
 		header += fmt.Sprintf(" (%d hidden not shown; set all to include them)", hidden)
 	}
@@ -517,7 +517,7 @@ func (r *registry) fileInfo(ctx context.Context, in infoIn) (string, error) {
 		return "", pathErr(err)
 	}
 	var b strings.Builder
-	field := func(k, v string) { fmt.Fprintf(&b, "%-9s %s\n", k+":", v) }
+	field := func(k, v string) { fmt.Fprintf(&b, "%-9s %s\n", k+":", escape(v, false)) }
 	// A regular file is opened before its type is shown, and what the
 	// open file is shown: on Windows, Stat calls a named pipe a file, and
 	// elsewhere a pipe can take the place of a file after the Stat.

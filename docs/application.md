@@ -49,6 +49,10 @@ when required by the stateful schema. The default output budget is 100,000 bytes
 retain the beginning and end with an omission marker between them, so the returned text can
 exceed the budget. Individual tools document their limits and cursors.
 
+Directory listings, file metadata and search result paths display control characters as escapes
+such as `\n` for a newline and `\t` for a tab. The job list uses the same convention for
+working directories and commands.
+
 ## Access and tool availability
 
 The server runs tools with the host account's permissions. The shell can exercise that account's

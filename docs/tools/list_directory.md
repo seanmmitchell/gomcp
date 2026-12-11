@@ -19,7 +19,8 @@ List the direct children of a directory. Available in stateless and stateful mod
 
 Entries are sorted by name and show mode, size, modification time and name. Directories have a
 trailing slash and symlinks can show their target. The header gives the entry count and notes
-hidden or limited results. The listing skips protected state when file-access policy requires it.
+hidden or limited results. The header path, entry names and symlink targets display control
+characters as escapes such as `\n` and `\t`. The listing skips protected state when file-access policy requires it.
 
 A missing path, an unreadable directory or a path that cannot be listed returns an error.
 Use [find_files](find_files.md) for a recursive search.
