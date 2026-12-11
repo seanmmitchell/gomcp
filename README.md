@@ -22,7 +22,7 @@ the shell and file tools work, while host inspection depends on the utilities av
 To install the latest tagged release with Go, run
 `go install github.com/seanmmitchell/gomcp/cmd/gomcp@latest`. This README describes the
 code in its checkout. If you installed a release, use the README at its tag and run
-`gomcp tools` to see its tool set. To build this checkout, use Go 1.26 or later and run
+`gomcp tools` to see its tool set. To build this checkout, use Go 1.27.5 or later and run
 `make build`. The binary is `bin/gomcp`.
 
 ## Connect a client
