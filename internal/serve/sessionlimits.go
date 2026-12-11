@@ -246,11 +246,9 @@ func requestSessionCalls(data []byte, version string) map[string]int {
 		if params == nil {
 			continue
 		}
-		// SDK parameter names are case-sensitive. The session argument itself
-		// is read by tools.sessionArg using encoding/json's field matching.
-		var p struct {
-			Arguments json.RawMessage `json:"arguments"`
-		}
+		// The SDK decodes these parameters before receiving middleware runs.
+		// Reserve only calls that can reach it and release their own slot.
+		var p mcp.CallToolParamsRaw
 		var args struct {
 			Session string `json:"session"`
 		}

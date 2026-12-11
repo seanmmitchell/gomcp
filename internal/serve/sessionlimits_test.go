@@ -198,12 +198,20 @@ func TestSessionAdmissionBody(t *testing.T) {
 }
 
 func TestSessionBatchReleasesCompletedCall(t *testing.T) {
-	for _, name := range []string{"echo", "unknown_tool"} {
-		t.Run(name, func(t *testing.T) { testSessionBatchCompletion(t, name) })
+	for _, tc := range []struct {
+		name, fields string
+		wantError    bool
+	}{
+		{"echo", `"name":"echo"`, false},
+		{"unknown tool", `"name":"unknown_tool"`, true},
+		{"invalid tool name type", `"name":3`, true},
+		{"invalid metadata type", `"name":"echo","_meta":3`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testSessionBatchCompletion(t, tc.fields, tc.wantError) })
 	}
 }
 
-func testSessionBatchCompletion(t *testing.T, fastName string) {
+func testSessionBatchCompletion(t *testing.T, fastFields string, wantError bool) {
 	t.Helper()
 	const fast, held = "s000000000001", "s000000000002"
 	release := make(chan struct{})
@@ -234,7 +242,7 @@ func testSessionBatchCompletion(t *testing.T, fastName string) {
 
 	// An SSE response carries each completed call even while the rest of
 	// the batch is running. Wait for the fast member's response first.
-	firstCall := strings.Replace(sessionTestCall(1, fast), `"echo"`, fmt.Sprintf("%q", fastName), 1)
+	firstCall := strings.Replace(sessionTestCall(1, fast), `"name":"echo"`, fastFields, 1)
 	body := "[" + firstCall + "," + sessionTestCall(2, held) + "]"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", strings.NewReader(body))
 	if err != nil {
@@ -256,8 +264,8 @@ func testSessionBatchCompletion(t *testing.T, fastName string) {
 		t.Fatalf("missing result for fast call: %q (error %v)", scanner.Text(), scanner.Err())
 	}
 
-	if fastName == "unknown_tool" && !strings.Contains(scanner.Text(), `"error"`) {
-		t.Fatalf("expected an SDK error for the unknown tool, got %q", scanner.Text())
+	if strings.Contains(scanner.Text(), `"error"`) != wantError {
+		t.Fatalf("expected SDK error = %t, got %q", wantError, scanner.Text())
 	}
 	w := httptest.NewRecorder()
 	other.ServeHTTP(w, sessionTestRequest(sessionTestCall(3, held)).WithContext(ctx))
