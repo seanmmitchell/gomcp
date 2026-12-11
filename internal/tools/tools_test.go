@@ -231,7 +231,14 @@ func TestFileListingEscapes(t *testing.T) {
 		list := ok(t, cs, "list_directory", map[string]any{"path": dir})
 		contains(t, list, "  link -> "+shownName+"\n")
 		info := ok(t, cs, "file_info", map[string]any{"path": link})
-		contains(t, info, "target:   "+shownName+"\n", shownPath+"\n")
+		// Resolving the link can expand a short Windows temp path or follow
+		// a symlink in the temp directory itself.
+		resolvedBase, err := filepath.EvalSymlinks(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shownResolved := filepath.Join(resolvedBase, "dir"+shown+"end", shownName)
+		contains(t, info, "target:   "+shownName+"\n", "resolves: "+shownResolved+"\n")
 	})
 }
 
