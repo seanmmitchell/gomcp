@@ -199,9 +199,12 @@ func TestAllowedHostsWithPort(t *testing.T) {
 
 // Request uploads have a deadline. A tool may take much longer to respond.
 func TestHTTPServerTimeouts(t *testing.T) {
-	srv := newHTTPServer(http.NotFoundHandler())
-	if srv.ReadTimeout != time.Minute {
-		t.Errorf("ReadTimeout = %v, want 1m", srv.ReadTimeout)
+	srv := newHTTPServer(http.NotFoundHandler(), 0)
+	if srv.ReadTimeout != 5*time.Minute {
+		t.Errorf("ReadTimeout = %v, want 5m", srv.ReadTimeout)
+	}
+	if got := newHTTPServer(http.NotFoundHandler(), 3*time.Second).ReadTimeout; got != 3*time.Second {
+		t.Errorf("configured ReadTimeout = %v, want 3s", got)
 	}
 	if srv.WriteTimeout != 0 {
 		t.Errorf("WriteTimeout = %v, want no response deadline", srv.WriteTimeout)
@@ -217,14 +220,24 @@ func TestHTTPShutdown(t *testing.T) {
 	ln.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- HTTP(ctx, newServer(t), HTTPOptions{Addr: addr, Token: token}) }()
+	go func() { done <- HTTP(ctx, newServer(t), HTTPOptions{Addr: addr, Token: token, MaxConnections: 1}) }()
 
+	// Keep the health check connection idle and verify that it uses the
+	// listener's only slot before shutting down.
+	client := &http.Client{Transport: &http.Transport{}, Timeout: 5 * time.Second}
+	defer client.CloseIdleConnections()
+	url := "http://" + addr + "/healthz"
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		res, err := http.Get("http://" + addr + "/healthz")
+		res, err := client.Get(url)
 		if err == nil {
+			_, err = io.Copy(io.Discard, res.Body)
 			res.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -232,6 +245,12 @@ func TestHTTPShutdown(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	other := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
+	if res, err := other.Get(url); err == nil {
+		res.Body.Close()
+		t.Fatal("second HTTP connection accepted while the first was idle")
+	}
+	client.CloseIdleConnections()
 	cancel()
 	select {
 	case err := <-done:

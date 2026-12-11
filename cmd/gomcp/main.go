@@ -125,6 +125,8 @@ type options struct {
 	backgroundOnTimeout                                        bool
 	auditRequired, auditAllHosts, auditLogDetails              bool
 	maxOutput                                                  int
+	httpReadTimeout                                            time.Duration
+	httpMaxConnections, httpMaxConnectionsPerSession           int
 	defaultTimeout, maxTimeout                                 time.Duration
 	waitTimeout, waitMaxTimeout                                time.Duration
 	jobTimeout, jobMaxTimeout                                  time.Duration
@@ -176,7 +178,21 @@ func (f durationFlag) Set(s string) error {
 	return nil
 }
 
-// checkEnv fails on a bad GOMCP_* duration or boolean whose flag was not
+// positiveIntFlag accepts a decimal connection limit.
+type positiveIntFlag int
+
+func (f *positiveIntFlag) Set(s string) error {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || n <= 0 {
+		return fmt.Errorf("want a positive integer, got %q", s)
+	}
+	*f = positiveIntFlag(n)
+	return nil
+}
+
+func (f *positiveIntFlag) String() string { return strconv.Itoa(int(*f)) }
+
+// checkEnv fails on a bad GOMCP_* setting whose flag was not
 // given on the command line, which would replace it.
 func (s *state) checkEnv(fs *flag.FlagSet) error {
 	set := map[string]bool{}
@@ -210,7 +226,7 @@ type state struct {
 	auditDB, auditDSN, auditDSNFile, auditRetain string
 	auditOutput                                  int
 	auditMigrate                                 bool
-	// envErrs are bad GOMCP_* duration and boolean values, by flag name:
+	// envErrs are bad GOMCP_* values, by flag name:
 	// an error unless the flag is given on the command line (see checkEnv).
 	// envWarns are bad booleans that are only warned about (envWarnings).
 	envErrs  map[string]error
@@ -290,18 +306,27 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	boolean(&o.auditAllHosts, "audit-log-all-hosts", "GOMCP_AUDIT_LOG_ALL_HOSTS", false, "let audit_log show the calls of every host sharing the audit database, not only this host's")
 	boolean(&o.auditLogDetails, "audit-log-details", "GOMCP_AUDIT_LOG_DETAILS", false, "let audit_log show the output, errors and arguments of every call on a server without bash (--read-only), which withholds them by default, and let its file tools open the data directory and audit database")
 	fs.IntVar(&o.maxOutput, "max-output", envInt("GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
-	// Durations take days too (7d). A bad GOMCP_* value is an error (checkEnv).
-	dur := func(p *time.Duration, flagName, env string, def time.Duration, none bool, help string) {
-		*p = def
-		f := durationFlag{p: p, none: none}
-		if v, ok := os.LookupEnv(env); ok && strings.TrimSpace(v) != "" {
+	// Keep the default on a bad environment value so an explicit flag can override it.
+	envFlag := func(f flag.Value, flagName, env, help string) {
+		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
 			if err := f.Set(v); err != nil {
-				*p = def
 				o.envErrs[flagName] = fmt.Errorf("%s: %w", env, err)
 			}
 		}
 		fs.Var(f, flagName, help+" ("+env+")")
 	}
+	positiveInt := func(p *int, flagName, env string, def int, help string) {
+		*p = def
+		envFlag((*positiveIntFlag)(p), flagName, env, help)
+	}
+	positiveInt(&o.httpMaxConnections, "http-max-connections", "GOMCP_HTTP_MAX_CONNECTIONS", serve.DefaultHTTPMaxConnections, "maximum simultaneous TCP connections to the HTTP listener")
+	positiveInt(&o.httpMaxConnectionsPerSession, "http-max-connections-per-session", "GOMCP_HTTP_MAX_CONNECTIONS_PER_SESSION", serve.DefaultHTTPMaxConnectionsPerSession, "maximum concurrent HTTP tool calls per gomcp session in stateful mode; excess calls receive HTTP 429")
+	// Durations take days too (7d).
+	dur := func(p *time.Duration, flagName, env string, def time.Duration, none bool, help string) {
+		*p = def
+		envFlag(durationFlag{p: p, none: none}, flagName, env, help)
+	}
+	dur(&o.httpReadTimeout, "http-read-timeout", "GOMCP_HTTP_READ_TIMEOUT", serve.DefaultHTTPReadTimeout, false, "time allowed to read an entire HTTP request, including its body")
 	dur(&o.defaultTimeout, "timeout", "GOMCP_TIMEOUT", 15*time.Minute, false, "default bash timeout")
 	boolean(&o.backgroundOnTimeout, "background-on-timeout", "GOMCP_BACKGROUND_ON_TIMEOUT", false, "by default continue eligible foreground Bash and native tool calls as jobs when their timeout expires")
 	dur(&o.maxTimeout, "max-timeout", "GOMCP_MAX_TIMEOUT", 24*time.Hour, false, "longest bash timeout a call may ask for")
@@ -589,12 +614,16 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 		return serve.Stdio(ctx, srv)
 	}
 	return serve.HTTP(ctx, srv, serve.HTTPOptions{
-		Addr:         o.http,
-		Token:        token,
-		AllowedHosts: splitList(o.allowedHosts),
-		TLSCert:      o.tlsCert,
-		TLSKey:       o.tlsKey,
-		Logger:       log,
+		Addr:                     o.http,
+		Token:                    token,
+		AllowedHosts:             splitList(o.allowedHosts),
+		ReadTimeout:              o.httpReadTimeout,
+		MaxConnections:           o.httpMaxConnections,
+		MaxConnectionsPerSession: o.httpMaxConnectionsPerSession,
+		Stateful:                 cfg.Mode == tools.ModeStateful,
+		TLSCert:                  o.tlsCert,
+		TLSKey:                   o.tlsKey,
+		Logger:                   log,
 	})
 }
 

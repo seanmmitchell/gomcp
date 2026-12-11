@@ -480,7 +480,8 @@ underscores and add `GOMCP_`. For example, `--wait-timeout 30s` is `GOMCP_WAIT_T
 
 | To configure | Flags | Default behavior |
 | --- | --- | --- |
-| Transport and authentication | `--http`, `--token-file`, `--token`, `--allowed-hosts`, `--tls-cert`, `--tls-key` | Stdio. HTTP requires a bearer token for `/mcp`. The request read timeout is one minute. Requests to `/mcp` over loopback also need a loopback Host header. |
+| Transport and authentication | `--http`, `--token-file`, `--token`, `--allowed-hosts`, `--tls-cert`, `--tls-key` | Stdio. HTTP requires a bearer token for `/mcp`. Requests to `/mcp` over loopback also need a loopback Host header. |
+| HTTP limits | `--http-read-timeout`, `--http-max-connections`, `--http-max-connections-per-session` | Request read timeout `5m`. Up to 400 open TCP connections per listener. In stateful mode, up to 40 concurrent HTTP tool calls per GoMCP session ID. Additional calls for that session receive HTTP 429. |
 | Available tools | `--read-only`, `--disable`, `--sudo`, `--wait-mode`, `--wait-targets` | Shell enabled. Inspection helpers run as the service user. Network waits target this host. |
 | Foreground commands | `--shell`, `--timeout`, `--max-timeout`, `--background-on-timeout` | Uses `bash -lc` when available. Foreground timeout is 15 minutes, capped at 24 hours. Handoff is opt-in. |
 | Waits | `--wait-timeout`, `--wait-max-timeout` | Wait up to 1 minute, capped at 2 hours. |

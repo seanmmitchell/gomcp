@@ -9,11 +9,28 @@ account running gomcp determines which files, processes and services its clients
 | Entry point | Observable behavior |
 | --- | --- |
 | `gomcp` or `gomcp serve` | Serves MCP on stdin and stdout by default. Diagnostics go to stderr. An SSH client can launch one instance per connection. |
-| `gomcp serve --http <address>` | Serves stateless streamable HTTP at `/mcp`. Requests need `Authorization: Bearer <token>`. The bearer check returns HTTP 401 for missing or incorrect credentials. On connections to a loopback address, the MCP SDK also requires a loopback Host header and returns HTTP 403 otherwise. The HTTP server configures a 10-second header timeout and a one-minute request read timeout. Tool execution has a separate deadline. TLS requires both `--tls-cert` and `--tls-key`. |
+| `gomcp serve --http <address>` | Serves stateless streamable HTTP at `/mcp`. Requests need `Authorization: Bearer <token>`. The bearer check returns HTTP 401 for missing or incorrect credentials. On connections to a loopback address, the MCP SDK also requires a loopback Host header and returns HTTP 403 otherwise. The HTTP server configures a 10-second header timeout and a five-minute request read timeout by default. Tool execution has a separate deadline. TLS requires both `--tls-cert` and `--tls-key`. |
 | `GET /healthz` | On the HTTP listener, returns `ok` followed by a newline without bearer authentication. A configured Host allow-list applies before authentication on both endpoints. It compares hostnames case-insensitively, ignores ports and returns HTTP 403 for a disallowed host. |
 | `gomcp tools` | Lists tool names and whether the supplied configuration enables them. |
 | `gomcp audit` and `gomcp audit migrate` | Query recorded calls or create and upgrade the audit schema with the configured database credentials. |
 | `gomcp token` and `gomcp version` | Print a random 256-bit bearer token or the build version. |
+
+The HTTP listener accepts up to 400 open TCP connections per process, including connections
+in TLS negotiation, uploads and idle keep-alives. At capacity it closes each new socket
+before dispatching a request. In stateful mode, up to 40 concurrent HTTP tool calls can
+use the same GoMCP session ID. Excess calls for that ID receive HTTP 429 and may be
+retried when an active request finishes. Other sessions have their own allowance.
+A supported JSON-RPC batch reserves one slot per session-scoped tool call. If a session
+would exceed its limit, the whole HTTP batch receives 429 before any call starts.
+Sessionless requests and stdio calls do not consume this per-session allowance.
+
+| HTTP setting | Environment variable | Default |
+| --- | --- | --- |
+| `--http-read-timeout` | `GOMCP_HTTP_READ_TIMEOUT` | `5m` |
+| `--http-max-connections` | `GOMCP_HTTP_MAX_CONNECTIONS` | `400` |
+| `--http-max-connections-per-session` | `GOMCP_HTTP_MAX_CONNECTIONS_PER_SESSION` | `40` |
+
+All three HTTP settings require positive values.
 
 Serve flags override their corresponding `GOMCP_*` variables. `gomcp serve -h` lists the flags,
 environment equivalents and defaults. Linux provides the full set of host inspections. Other
