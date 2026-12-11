@@ -457,7 +457,7 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 			if matches == maxResults {
 				return errEnough
 			}
-			line := strings.ToValidUTF8(strings.TrimRight(text, "\r\n"), "ï¿½")
+			line := strings.ToValidUTF8(strings.TrimRight(text, "\r\n"), "\uFFFD")
 			entry := fmt.Sprintf("%s:%d: %s\n", displayPath, n, clipLine(line, 300))
 			if b.Len()+len(entry) > budget && matches > 0 {
 				full = true

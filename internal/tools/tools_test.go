@@ -204,7 +204,7 @@ func TestFileListingEscapes(t *testing.T) {
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, name), []byte("one\tmatch\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("one\t\xffmatch\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cs := connect(t, Config{})
@@ -216,7 +216,7 @@ func TestFileListingEscapes(t *testing.T) {
 	found := ok(t, cs, "find_files", map[string]any{"path": base, "name": name})
 	contains(t, found, shownPath+"\n[1 found]")
 	matched := ok(t, cs, "search_text", map[string]any{"path": dir, "pattern": "match"})
-	contains(t, matched, shownPath+":1: one\tmatch\n")
+	contains(t, matched, shownPath+":1: one\t\ufffdmatch\n")
 	info := ok(t, cs, "file_info", map[string]any{"path": filepath.Join(dir, name)})
 	contains(t, info, shownPath+"\n")
 
