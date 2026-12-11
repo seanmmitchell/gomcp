@@ -87,7 +87,7 @@ func Handler(s *mcp.Server, o HTTPOptions) (http.Handler, error) {
 		if limit == 0 {
 			limit = DefaultHTTPMaxConnectionsPerSession
 		}
-		calls = limitSessionCalls(limit, calls)
+		calls = limitSessionCalls(s, limit, calls)
 	}
 	mux.Handle("/mcp", bearer(o.Token, o.Logger, calls))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -151,7 +151,7 @@ func newHTTPServer(h http.Handler, readTimeout time.Duration) *http.Server {
 	}
 	return &http.Server{
 		Handler:           h,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: min(10*time.Second, readTimeout),
 		ReadTimeout:       readTimeout,
 		IdleTimeout:       2 * time.Minute,
 		// No write timeout: a bash call may run for up to a day (--max-timeout).

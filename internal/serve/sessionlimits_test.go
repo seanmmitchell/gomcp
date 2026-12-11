@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -30,7 +32,12 @@ func sessionTestRequest(body string) *http.Request {
 func TestSessionCallAdmission(t *testing.T) {
 	const a, b = "s000000000001", "s000000000002"
 	entered := make(chan struct{})
-	h := limitSessionCalls(2, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := limitSessionCalls(newServer(t), 2, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		r.Body.Close()
 		if r.Header.Get("Hold") != "" {
 			close(entered)
 			<-r.Context().Done()
@@ -143,7 +150,12 @@ func TestSessionLimitPreservesLoopbackHostCheck(t *testing.T) {
 
 type countedSessionBody struct {
 	io.Reader
-	closed int
+	reads, closed int
+}
+
+func (b *countedSessionBody) Read(p []byte) (int, error) {
+	b.reads++
+	return b.Reader.Read(p)
 }
 
 func (b *countedSessionBody) Close() error {
@@ -152,17 +164,15 @@ func (b *countedSessionBody) Close() error {
 }
 
 func TestSessionAdmissionBody(t *testing.T) {
-	h := limitSessionCalls(1, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n, err := io.Copy(io.Discard, r.Body)
-		if err != nil || n != mcp.DefaultMaxRequestBodyBytes {
-			t.Errorf("downstream read %d bytes: %v", n, err)
-		}
-		r.Body.Close()
-	}))
+	h, err := Handler(newServer(t), HTTPOptions{Token: token, Stateful: true, MaxConnectionsPerSession: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const list = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
 	for _, n := range []int{mcp.DefaultMaxRequestBodyBytes, mcp.DefaultMaxRequestBodyBytes + 1} {
 		req := sessionTestRequest("")
 		req.ContentLength = -1
-		body := &countedSessionBody{Reader: strings.NewReader(strings.Repeat(" ", n))}
+		body := &countedSessionBody{Reader: strings.NewReader(list + strings.Repeat(" ", n-len(list)))}
 		req.Body = body
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
@@ -170,8 +180,178 @@ func TestSessionAdmissionBody(t *testing.T) {
 		if n > mcp.DefaultMaxRequestBodyBytes {
 			want = http.StatusRequestEntityTooLarge
 		}
+		if want == http.StatusOK && !strings.Contains(w.Body.String(), `"tools":`) {
+			t.Error("exact-limit request did not return the tool catalog")
+		}
 		if w.Code != want || body.closed != 1 {
 			t.Errorf("%d bytes: HTTP %d, %d closes; want %d and one close", n, w.Code, body.closed, want)
 		}
+	}
+	body := &countedSessionBody{Reader: iotest.ErrReader(io.ErrUnexpectedEOF)}
+	req := sessionTestRequest("")
+	req.Body = body
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest || body.closed != 1 {
+		t.Errorf("body read error: HTTP %d, %d closes; want 400 and one close", w.Code, body.closed)
+	}
+}
+
+func TestSessionBatchReleasesCompletedCall(t *testing.T) {
+	for _, name := range []string{"echo", "unknown_tool"} {
+		t.Run(name, func(t *testing.T) { testSessionBatchCompletion(t, name) })
+	}
+}
+
+func testSessionBatchCompletion(t *testing.T, fastName string) {
+	t.Helper()
+	const fast, held = "s000000000001", "s000000000002"
+	release := make(chan struct{})
+	s := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "v1"}, nil)
+	type input struct {
+		Session string `json:"session"`
+	}
+	mcp.AddTool(s, &mcp.Tool{Name: "echo"}, func(_ context.Context, req *mcp.CallToolRequest, in input) (*mcp.CallToolResult, any, error) {
+		if in.Session == held && req.GetID().Raw() == int64(2) {
+			<-release
+		}
+		return &mcp.CallToolResult{}, nil, nil
+	})
+	h, err := Handler(s, HTTPOptions{Token: token, Stateful: true, MaxConnectionsPerSession: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two HTTP handlers on the same SDK server have independent limits.
+	other, err := Handler(s, HTTPOptions{Token: token, Stateful: true, MaxConnectionsPerSession: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+	defer close(release)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// An SSE response carries each completed call even while the rest of
+	// the batch is running. Wait for the fast member's response first.
+	firstCall := strings.Replace(sessionTestCall(1, fast), `"echo"`, fmt.Sprintf("%q", fastName), 1)
+	body := "[" + firstCall + "," + sessionTestCall(2, held) + "]"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header = sessionTestRequest("").Header
+	res, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("batch status = %d", res.StatusCode)
+	}
+	scanner := bufio.NewScanner(res.Body)
+	for scanner.Scan() && !strings.HasPrefix(scanner.Text(), "data:") {
+	}
+	if !strings.Contains(scanner.Text(), `"id":1`) {
+		t.Fatalf("missing result for fast call: %q (error %v)", scanner.Text(), scanner.Err())
+	}
+
+	if fastName == "unknown_tool" && !strings.Contains(scanner.Text(), `"error"`) {
+		t.Fatalf("expected an SDK error for the unknown tool, got %q", scanner.Text())
+	}
+	w := httptest.NewRecorder()
+	other.ServeHTTP(w, sessionTestRequest(sessionTestCall(3, held)).WithContext(ctx))
+	if w.Code != http.StatusOK {
+		t.Errorf("independent handler: HTTP %d, want 200", w.Code)
+	}
+	for session, want := range map[string]int{fast: http.StatusOK, held: http.StatusTooManyRequests} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, sessionTestRequest(sessionTestCall(3, session)).WithContext(ctx))
+		if w.Code != want {
+			t.Errorf("session %s: HTTP %d, want %d", session, w.Code, want)
+		}
+	}
+}
+
+func TestSessionCompletionAfterRequestEnd(t *testing.T) {
+	const session = "s000000000001"
+	limits := &sessionCallLimits{max: 1, active: make(map[string]int)}
+	ended := map[string]int{session: 1}
+	if !limits.reserve(ended) {
+		t.Fatal("first reservation refused")
+	}
+	limits.releaseRemaining(ended)
+	current := map[string]int{session: 1}
+	if !limits.reserve(current) {
+		t.Fatal("request cleanup left its slot occupied")
+	}
+	// A cancelled call can return after another request has taken its slot.
+	limits.releaseCompleted(ended, session)
+	if limits.reserve(map[string]int{session: 1}) {
+		t.Fatal("late completion freed the current request's slot")
+	}
+	limits.releaseCompleted(current, session)
+	limits.releaseRemaining(current)
+	if len(limits.active) != 0 {
+		t.Fatalf("completed session counts: %v", limits.active)
+	}
+}
+
+func TestSessionLimitPreservesSDKHeaderErrors(t *testing.T) {
+	const session = "s000000000001"
+	started, release := make(chan struct{}), make(chan struct{})
+	s := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "v1"}, nil)
+	type input struct {
+		Session string `json:"session"`
+	}
+	mcp.AddTool(s, &mcp.Tool{Name: "echo"}, func(_ context.Context, req *mcp.CallToolRequest, _ input) (*mcp.CallToolResult, any, error) {
+		if req.GetID().Raw() == int64(1) {
+			close(started)
+			<-release
+		}
+		return &mcp.CallToolResult{}, nil, nil
+	})
+	limited, err := Handler(s, HTTPOptions{Token: token, Stateful: true, MaxConnectionsPerSession: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdk := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{Stateless: true})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		limited.ServeHTTP(httptest.NewRecorder(), sessionTestRequest(sessionTestCall(1, session)))
+	}()
+	defer func() {
+		close(release)
+		<-done
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first tool call did not occupy the only slot")
+	}
+	for _, tc := range []struct{ header, value string }{
+		{"Accept", "text/plain"},
+		{"Mcp-Protocol-Version", "2024-01-01"},
+	} {
+		t.Run(tc.header, func(t *testing.T) {
+			send := func(h http.Handler) *httptest.ResponseRecorder {
+				req := sessionTestRequest(sessionTestCall(2, session))
+				req.Header.Set(tc.header, tc.value)
+				body := &countedSessionBody{Reader: req.Body}
+				req.Body = body
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				if body.reads != 0 {
+					t.Errorf("body was read %d times before rejecting %s", body.reads, tc.header)
+				}
+				return w
+			}
+			want := send(sdk)
+			got := send(limited)
+			if want.Code != http.StatusBadRequest || got.Code != want.Code || got.Body.String() != want.Body.String() {
+				t.Errorf("limited HTTP %d %q; SDK HTTP %d %q", got.Code, got.Body, want.Code, want.Body)
+			}
+		})
 	}
 }

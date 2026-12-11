@@ -199,15 +199,52 @@ func TestAllowedHostsWithPort(t *testing.T) {
 
 // Request uploads have a deadline. A tool may take much longer to respond.
 func TestHTTPServerTimeouts(t *testing.T) {
-	srv := newHTTPServer(http.NotFoundHandler(), 0)
-	if srv.ReadTimeout != 5*time.Minute {
-		t.Errorf("ReadTimeout = %v, want 5m", srv.ReadTimeout)
+	for _, tc := range []struct {
+		timeout, wantRead, wantHeader time.Duration
+	}{
+		{0, 5 * time.Minute, 10 * time.Second},
+		{3 * time.Second, 3 * time.Second, 3 * time.Second},
+		{30 * time.Second, 30 * time.Second, 10 * time.Second},
+	} {
+		srv := newHTTPServer(http.NotFoundHandler(), tc.timeout)
+		if srv.ReadTimeout != tc.wantRead || srv.ReadHeaderTimeout != tc.wantHeader || srv.WriteTimeout != 0 {
+			t.Errorf("configured %v: read %v, header %v, write %v; want %v, %v, 0", tc.timeout,
+				srv.ReadTimeout, srv.ReadHeaderTimeout, srv.WriteTimeout, tc.wantRead, tc.wantHeader)
+		}
 	}
-	if got := newHTTPServer(http.NotFoundHandler(), 3*time.Second).ReadTimeout; got != 3*time.Second {
-		t.Errorf("configured ReadTimeout = %v, want 3s", got)
-	}
-	if srv.WriteTimeout != 0 {
-		t.Errorf("WriteTimeout = %v, want no response deadline", srv.WriteTimeout)
+}
+
+func TestHTTPResponseAfterReadTimeout(t *testing.T) {
+	for _, proto := range []int{1, 2} {
+		t.Run("HTTP"+strconv.Itoa(proto), func(t *testing.T) {
+			const readTimeout = 500 * time.Millisecond
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				if err != nil || string(b) != "request" {
+					http.Error(w, "incomplete body", http.StatusBadRequest)
+					return
+				}
+				// Simulate work continuing after the request upload is complete.
+				time.Sleep(2 * readTimeout)
+				io.WriteString(w, "finished")
+			})
+			ts := httptest.NewUnstartedServer(handler)
+			ts.Config = newHTTPServer(handler, readTimeout)
+			ts.EnableHTTP2 = proto == 2
+			ts.StartTLS()
+			defer ts.Close()
+			client := ts.Client()
+			client.Timeout = 10 * time.Second
+			res, err := client.Post(ts.URL, "text/plain", strings.NewReader("request"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			b, err := io.ReadAll(res.Body)
+			if err != nil || res.ProtoMajor != proto || res.StatusCode != http.StatusOK || string(b) != "finished" {
+				t.Fatalf("got %s %s, body %q, error %v", res.Proto, res.Status, b, err)
+			}
+		})
 	}
 }
 
