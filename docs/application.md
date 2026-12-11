@@ -20,6 +20,10 @@ environment equivalents and defaults. Linux provides the full set of host inspec
 platforms advertise the configured tools but may return a partial report, use a fallback helper,
 or report an unsupported operation. [Installation and configuration](../README.md#configuration)
 
+On systemd 247 and later, `deploy/install.sh` enables the `audit-dsn` credential in both the
+transport and call-worker units when `/etc/gomcp/audit-dsn` exists. It regenerates these units
+from the shipped templates on installation and upgrade.
+
 ## Discovery and invocation
 
 1. Initialize the MCP connection. The server reports its identity, capabilities and instructions.
