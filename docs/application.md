@@ -20,6 +20,10 @@ environment equivalents and defaults. Linux provides the full set of host inspec
 platforms advertise the configured tools but may return a partial report, use a fallback helper,
 or report an unsupported operation. [Installation and configuration](../README.md#configuration)
 
+On systemd 247 and later, `deploy/install.sh` enables the `audit-dsn` credential in both the
+transport and call-worker units when `/etc/gomcp/audit-dsn` exists. It regenerates these units
+from the shipped templates on installation and upgrade.
+
 ## Discovery and invocation
 
 1. Initialize the MCP connection. The server reports its identity, capabilities and instructions.
@@ -44,6 +48,10 @@ For tools available in both modes, examples use stateless arguments. Add the ope
 when required by the stateful schema. The default output budget is 100,000 bytes. Clipping can
 retain the beginning and end with an omission marker between them, so the returned text can
 exceed the budget. Individual tools document their limits and cursors.
+
+Directory listings, file metadata and search result paths display control characters as escapes
+such as `\n` for a newline and `\t` for a tab. The job list uses the same convention for
+working directories and commands.
 
 ## Access and tool availability
 

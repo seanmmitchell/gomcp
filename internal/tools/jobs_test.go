@@ -71,6 +71,19 @@ func TestCleanTerminal(t *testing.T) {
 	}
 }
 
+func TestJobListEscapesFields(t *testing.T) {
+	m := newJobManager(t.TempDir(), "", "pipe", nil)
+	j := jobMeta{ID: 1, Backend: "pipe", Started: time.Now(), Cwd: "dir\none\r", Command: "cmd\ttwo\n\x1b"}
+	if err := m.save(j); err != nil {
+		t.Fatal(err)
+	}
+	list, err := (&registry{jobs: m}).jobList(t.Context(), jobListIn{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, list, `dir\none\r`, `cmd\ttwo\n\x1b`)
+}
+
 func TestCleanJobTitle(t *testing.T) {
 	title := cleanJobTitle("  Build\timage\n\x1b" + strings.Repeat("界", 100))
 	if !strings.HasPrefix(title, `Build image \x1b`) || !utf8.ValidString(title) || len(title) >= 150 {

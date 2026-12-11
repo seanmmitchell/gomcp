@@ -22,7 +22,7 @@ the shell and file tools work, while host inspection depends on the utilities av
 To install the latest tagged release with Go, run
 `go install github.com/seanmmitchell/gomcp/cmd/gomcp@latest`. This README describes the
 code in its checkout. If you installed a release, use the README at its tag and run
-`gomcp tools` to see its tool set. To build this checkout, use Go 1.26 or later and run
+`gomcp tools` to see its tool set. To build this checkout, use Go 1.27.5 or later and run
 `make build`. The binary is `bin/gomcp`.
 
 ## Connect a client
@@ -527,8 +527,8 @@ Let active calls and jobs finish before restarting the worker to apply changes.
   jobs and audit history.
 - **Upgrade.** Rerun `sudo ./deploy/install.sh --user <service-account>` from the new release.
   It restarts the transport and preserves a running worker. Once its calls and jobs finish,
-  restart `gomcp-calls.service` to load the upgraded worker binary. The installer retains the
-  token, environment file and firewall. `--force` replaces the environment file,
+  restart `gomcp-calls.service` to load the upgraded worker binary. The installer replaces the
+  installed units from the release templates and retains the token, environment file and firewall. `--force` replaces the environment file,
   `--allow` replaces the allow-list and `--no-firewall` removes the firewall.
   An installer-managed firewall follows the configured
   port. If the installer warns that an older token may have been readable by others, remove
@@ -541,7 +541,10 @@ Let active calls and jobs finish before restarting the worker to apply changes.
   `sudo systemctl stop gomcp.service gomcp-calls.socket gomcp-calls.service` before reinstalling
   with `--user`.
 - **Credentials.** On systemd 247 and later, `LoadCredential` supplies the token from a root-only
-  file. On older systemd the installer gives the service user ownership and mode 0400.
+  file. To use PostgreSQL auditing, set `GOMCP_AUDIT_DB=postgres` and put the DSN in a root-only
+  `/etc/gomcp/audit-dsn`. When this file exists, the installer enables its credential in both
+  services on each run. On older systemd the installer gives the service user ownership of the
+  token file and sets its mode to 0400.
   The environment file is root-only (0600).
 - **Custom units.** By default a modified unit keeps its worker in the transport's control group.
   To use the separate worker, give both units matching OS restrictions, credentials, tool and audit
@@ -558,9 +561,10 @@ make dist     # build release archives and SHA256SUMS
 make help
 ```
 
-Open pull requests against `dev`. CI tests Linux, macOS and Windows and cross-builds the release
-platforms. Releases come from version tags on `main`. See the [release guide](docs/releasing.md)
-for branch rules and the release process.
+Open pull requests against `dev`. [CONTRIBUTING.md](CONTRIBUTING.md) covers review before
+pushing and screenshots, and [LLM.md](LLM.md) is the guide for coding agents. CI tests Linux,
+macOS and Windows and cross-builds the release platforms. Releases come from version tags on
+`main`. See the [release guide](docs/releasing.md) for branch rules and the release process.
 
 ## License
 

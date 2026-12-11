@@ -148,25 +148,91 @@ func setStartupLimits(job windows.Handle, flags uint32) error {
 }
 
 func stopStartupGroup(job windows.Handle) error {
-	if err := windows.TerminateJobObject(job, 1); err != nil {
-		return err
-	}
-	// Termination is asynchronous. Wait until even the last helper has
-	// exited before returning ownership of the snapshot and workspace.
-	var pids struct {
-		assigned, listed uint32
-		first            uintptr
-	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		err := windows.QueryInformationJobObject(job, windows.JobObjectBasicProcessIdList, uintptr(unsafe.Pointer(&pids)), uint32(unsafe.Sizeof(pids)), nil)
-		if err == nil && pids.assigned == 0 {
-			return nil
+	// Termination is asynchronous, and Windows drops a process from the
+	// job's list when it reports its exit, before it has closed its
+	// handles: a helper that is no longer listed can still hold the log,
+	// the snapshot or the workspace open. A process handle is signalled
+	// only once they are closed, so hold one for every listed process
+	// before terminating it, and wait on them all before returning
+	// ownership. Terminate on every pass, for a process started during
+	// the last one.
+	held := map[uint32]windows.Handle{}
+	defer func() {
+		for _, h := range held {
+			windows.CloseHandle(h)
 		}
-		if err != nil && !errors.Is(err, windows.ERROR_MORE_DATA) {
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pids, err := jobProcesses(job)
+		if err != nil {
+			return err
+		}
+		for _, pid := range pids {
+			if _, ok := held[pid]; !ok {
+				if h, ok := openJobProcess(job, pid); ok {
+					held[pid] = h
+				}
+			}
+		}
+		if len(pids) == 0 {
+			break
+		}
+		if err := windows.TerminateJobObject(job, 1); err != nil {
 			return err
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("Windows still reports %d processes in the startup group", pids.assigned)
+			return fmt.Errorf("Windows still reports %d processes in the startup group", len(pids))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, h := range held {
+		left := uint32(max(time.Until(deadline), 0) / time.Millisecond)
+		if ev, err := windows.WaitForSingleObject(h, left); err != nil {
+			return err
+		} else if ev != windows.WAIT_OBJECT_0 {
+			return errors.New("a process of the startup group is still closing its handles")
 		}
 	}
+	return nil
+}
+
+// jobProcesses lists the processes of job that have not reported their exit.
+func jobProcesses(job windows.Handle) ([]uint32, error) {
+	// JOBOBJECT_BASIC_PROCESS_ID_LIST: two DWORD counts, then the ids.
+	const head = 8 / unsafe.Sizeof(uintptr(0))
+	for n := uintptr(32); ; n *= 2 {
+		buf := make([]uintptr, head+n)
+		err := windows.QueryInformationJobObject(job, windows.JobObjectBasicProcessIdList,
+			uintptr(unsafe.Pointer(&buf[0])), uint32(uintptr(len(buf))*unsafe.Sizeof(buf[0])), nil)
+		if errors.Is(err, windows.ERROR_MORE_DATA) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		listed := *(*uint32)(unsafe.Add(unsafe.Pointer(&buf[0]), 4)) // NumberOfProcessIdsInList
+		pids := make([]uint32, listed)
+		for i := range pids {
+			pids[i] = uint32(buf[head+uintptr(i)])
+		}
+		return pids, nil
+	}
+}
+
+var procIsProcessInJob = windows.NewLazySystemDLL("kernel32.dll").NewProc("IsProcessInJob")
+
+// openJobProcess opens pid to wait for it, unless it is no longer a process
+// of job: one that ended since it was listed may have passed its pid on.
+func openJobProcess(job windows.Handle, pid uint32) (windows.Handle, bool) {
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return 0, false // ended, and its handles are closed
+	}
+	var in int32
+	if r, _, _ := procIsProcessInJob.Call(uintptr(h), uintptr(job), uintptr(unsafe.Pointer(&in))); r != 0 && in == 0 {
+		windows.CloseHandle(h)
+		return 0, false
+	}
+	return h, true
 }

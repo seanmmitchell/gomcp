@@ -20,7 +20,8 @@ Find entries below a directory by name, type or depth. Available in stateless an
 
 ## Result and behavior
 
-Returns matching paths in traversal order and a summary. The starting directory itself is
+Returns one path per line in traversal order, followed by a summary. Paths display control
+characters as escapes such as `\n` and `\t`. The starting directory itself is
 excluded. A symlink supplied as the starting directory is followed. Below it, symlinks can
 match as entries and the walk skips their targets. The walk also skips
 pseudo-filesystems such as `/proc`, `/sys` and `/dev` when encountered below the start.
