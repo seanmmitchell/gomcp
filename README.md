@@ -527,8 +527,8 @@ Let active calls and jobs finish before restarting the worker to apply changes.
   jobs and audit history.
 - **Upgrade.** Rerun `sudo ./deploy/install.sh --user <service-account>` from the new release.
   It restarts the transport and preserves a running worker. Once its calls and jobs finish,
-  restart `gomcp-calls.service` to load the upgraded worker binary. The installer retains the
-  token, environment file and firewall. `--force` replaces the environment file,
+  restart `gomcp-calls.service` to load the upgraded worker binary. The installer replaces the
+  installed units from the release templates and retains the token, environment file and firewall. `--force` replaces the environment file,
   `--allow` replaces the allow-list and `--no-firewall` removes the firewall.
   An installer-managed firewall follows the configured
   port. If the installer warns that an older token may have been readable by others, remove
@@ -541,7 +541,10 @@ Let active calls and jobs finish before restarting the worker to apply changes.
   `sudo systemctl stop gomcp.service gomcp-calls.socket gomcp-calls.service` before reinstalling
   with `--user`.
 - **Credentials.** On systemd 247 and later, `LoadCredential` supplies the token from a root-only
-  file. On older systemd the installer gives the service user ownership and mode 0400.
+  file. To use PostgreSQL auditing, set `GOMCP_AUDIT_DB=postgres` and put the DSN in a root-only
+  `/etc/gomcp/audit-dsn`. When this file exists, the installer enables its credential in both
+  services on each run. On older systemd the installer gives the service user ownership of the
+  token file and sets its mode to 0400.
   The environment file is root-only (0600).
 - **Custom units.** By default a modified unit keeps its worker in the transport's control group.
   To use the separate worker, give both units matching OS restrictions, credentials, tool and audit
