@@ -192,6 +192,49 @@ func TestFileTools(t *testing.T) {
 	contains(t, ok(t, cs, "list_directory", map[string]any{"path": dir, "all": true}), ".hidden")
 }
 
+func TestFileListingEscapes(t *testing.T) {
+	chars, shown := "\u2028", `\u2028`
+	if runtime.GOOS != "windows" {
+		chars += "\n\t\r\x1b"
+		shown += `\n\t\r\x1b`
+	}
+	base := t.TempDir()
+	dir := filepath.Join(base, "dir"+chars+"end")
+	name := "file" + chars + "end"
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("one\tmatch\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cs := connect(t, Config{})
+	shownDir := filepath.Join(base, "dir"+shown+"end")
+	shownName := "file" + shown + "end"
+	shownPath := filepath.Join(shownDir, shownName)
+	list := ok(t, cs, "list_directory", map[string]any{"path": dir})
+	contains(t, list, shownDir+": 1 entries", "  "+shownName+"\n")
+	found := ok(t, cs, "find_files", map[string]any{"path": base, "name": name})
+	contains(t, found, shownPath+"\n[1 found]")
+	matched := ok(t, cs, "search_text", map[string]any{"path": dir, "pattern": "match"})
+	contains(t, matched, shownPath+":1: one\tmatch\n")
+	info := ok(t, cs, "file_info", map[string]any{"path": filepath.Join(dir, name)})
+	contains(t, info, shownPath+"\n")
+
+	t.Run("symlink", func(t *testing.T) {
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink(name, link); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("cannot create symlink: %v", err)
+			}
+			t.Fatal(err)
+		}
+		list := ok(t, cs, "list_directory", map[string]any{"path": dir})
+		contains(t, list, "  link -> "+shownName+"\n")
+		info := ok(t, cs, "file_info", map[string]any{"path": link})
+		contains(t, info, "target:   "+shownName+"\n", shownPath+"\n")
+	})
+}
+
 func TestSearchTools(t *testing.T) {
 	cs := connect(t, Config{})
 	dir := t.TempDir()

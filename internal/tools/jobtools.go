@@ -210,7 +210,7 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 		if titles {
 			fmt.Fprintf(tw, "\t%s", orDash(j.Title))
 		}
-		fmt.Fprintf(tw, "\t%s\t%s\n", j.Cwd, clipLine(strings.ReplaceAll(j.Command, "\n", " "), 100))
+		fmt.Fprintf(tw, "\t%s\t%s\n", escape(j.Cwd, false), clipLine(escape(j.Command, false), 100))
 	}
 	tw.Flush()
 	if attached {

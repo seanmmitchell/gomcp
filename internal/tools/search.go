@@ -327,13 +327,14 @@ func (r *registry) findFiles(ctx context.Context, in findIn) (string, error) {
 				return nil
 			}
 		}
-		entry := path + "\n"
-		if d.IsDir() {
-			entry = path + string(filepath.Separator) + "\n"
-		}
 		if found == limit {
 			return errEnough
 		}
+		entry := escape(path, false)
+		if d.IsDir() {
+			entry += string(filepath.Separator)
+		}
+		entry += "\n"
 		if b.Len()+len(entry) > budget && found > 0 {
 			full = true
 			return errEnough
@@ -446,6 +447,7 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 			}
 			return n, line, err
 		})
+		displayPath := escape(path, false)
 		hit := false
 		for n := 1; sc.Scan(); n++ {
 			text := sc.Text()
@@ -455,8 +457,8 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 			if matches == maxResults {
 				return errEnough
 			}
-			line := strings.ToValidUTF8(strings.TrimRight(text, "\r\n"), "�")
-			entry := fmt.Sprintf("%s:%d: %s\n", path, n, clipLine(line, 300))
+			line := strings.ToValidUTF8(strings.TrimRight(text, "\r\n"), "ï¿½")
+			entry := fmt.Sprintf("%s:%d: %s\n", displayPath, n, clipLine(line, 300))
 			if b.Len()+len(entry) > budget && matches > 0 {
 				full = true
 				return errEnough

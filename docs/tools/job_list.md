@@ -11,7 +11,8 @@ Find jobs and the IDs needed to read or control them. Available when `bash` and 
 ## Result and behavior
 
 Lists jobs in the shared data directory across clients and sessions. The table includes ID,
-state, age, time limit, working directory and command. A running job shows the time left,
+state, age, time limit, working directory and command. The working directory and command
+display control characters as escapes such as `\n` and `\t`. A running job shows the time left,
 `due` or `none`. A finished job shows the configured duration or `none` and can show its exit
 code. A title column appears when at least one listed job has a saved launch title.
 The table includes a session column when relevant and an attach command for tmux jobs
