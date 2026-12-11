@@ -7,12 +7,25 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// Match the SDK's loopback Host check before admission reads the request body.
+func isLoopbackHost(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = strings.Trim(addr, "[]")
+	}
+	ip, _ := netip.ParseAddr(host)
+	return ip.IsLoopback() || strings.EqualFold(host, "localhost")
+}
 
 // limitSessionCalls reserves one slot for each tools/call carrying a gomcp
 // session argument. Install it inside bearer authentication in stateful mode.
@@ -26,6 +39,11 @@ func limitSessionCalls(limit int, next http.Handler) http.Handler {
 		media, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if r.Method != http.MethodPost || r.Body == nil || mediaErr != nil || media != "application/json" {
 			next.ServeHTTP(w, r)
+			return
+		}
+		local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+		if local != nil && isLoopbackHost(local.String()) && !isLoopbackHost(r.Host) {
+			http.Error(w, fmt.Sprintf("Forbidden: invalid Host header %q", r.Host), http.StatusForbidden)
 			return
 		}
 		// Enforce the SDK's bound before making a replayable copy, including

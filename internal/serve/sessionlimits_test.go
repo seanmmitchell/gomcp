@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -121,6 +122,22 @@ func TestHandlerSessionCallAdmission(t *testing.T) {
 				t.Errorf("HTTP %d, %d calls; want %d, %d: %s", w.Code, calls.Load(), tc.status, tc.calls, w.Body)
 			}
 		})
+	}
+}
+
+func TestSessionLimitPreservesLoopbackHostCheck(t *testing.T) {
+	h, err := Handler(newServer(t), HTTPOptions{Token: token, Stateful: true, MaxConnectionsPerSession: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const session = "s000000000001"
+	req := sessionTestRequest("[" + sessionTestCall(1, session) + "," + sessionTestCall(2, session) + "]")
+	req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}))
+	req.Host = "example.com"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("HTTP %d for a non-loopback Host, want 403", w.Code)
 	}
 }
 
