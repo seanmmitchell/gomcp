@@ -197,6 +197,17 @@ func TestAllowedHostsWithPort(t *testing.T) {
 	}
 }
 
+// Request uploads have a deadline. A tool may take much longer to respond.
+func TestHTTPServerTimeouts(t *testing.T) {
+	srv := newHTTPServer(http.NotFoundHandler())
+	if srv.ReadTimeout != time.Minute {
+		t.Errorf("ReadTimeout = %v, want 1m", srv.ReadTimeout)
+	}
+	if srv.WriteTimeout != 0 {
+		t.Errorf("WriteTimeout = %v, want no response deadline", srv.WriteTimeout)
+	}
+}
+
 func TestHTTPShutdown(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

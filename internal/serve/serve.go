@@ -90,12 +90,7 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{
-		Handler:           h,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       2 * time.Minute,
-		// No write timeout: a bash call may run for up to a day (--max-timeout).
-	}
+	srv := newHTTPServer(h)
 	scheme := "http"
 	if o.TLSCert != "" {
 		scheme = "https"
@@ -126,6 +121,16 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 		return err
 	}
 	return nil
+}
+
+func newHTTPServer(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       time.Minute,
+		IdleTimeout:       2 * time.Minute,
+		// No write timeout: a bash call may run for up to a day (--max-timeout).
+	}
 }
 
 // bearer rejects requests without "Authorization: Bearer <token>".
