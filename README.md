@@ -546,7 +546,11 @@ corresponding `token` or `audit-dsn` credential from systemd. For `gomcp audit` 
 Edit `/etc/gomcp/gomcp.env` to configure an installed service. Unix release archives include
 the [example environment file](https://github.com/seanmmitchell/gomcp/blob/dev/deploy/systemd/gomcp.env.example)
 and [systemd units](https://github.com/seanmmitchell/gomcp/tree/dev/deploy/systemd) under `deploy/systemd/`.
-Let active calls and jobs finish before restarting the worker to apply changes.
+**Upgrading from a release without `--bash-yield-after`?** Let active calls and jobs
+finish before running the installer. It restarts the transport and keeps a running
+worker. Immediately after installation, run `sudo systemctl try-restart gomcp-calls.service`
+to update that worker. Until both versions agree on the new setting, forwarded calls
+including `job_list` and `job_kill` fail with `call worker configuration differs from the MCP server`.
 
 <details>
 <summary>Shared hosts, upgrades and custom units</summary>
@@ -556,9 +560,8 @@ Let active calls and jobs finish before restarting the worker to apply changes.
   no configured data directory, set `GOMCP_DATA_DIR=/var/lib/gomcp` as well. The stock units
   create `/var/lib/gomcp`. On an existing install, keep the data directory that contains the
   jobs and audit history.
-- **Upgrade.** Rerun `sudo ./deploy/install.sh --user <service-account>` from the new release.
-  It restarts the transport and preserves a running worker. Once its calls and jobs finish,
-  restart `gomcp-calls.service` to load the upgraded worker binary. The installer replaces the
+- **Upgrade.** Let calls and jobs finish, rerun `sudo ./deploy/install.sh --user <service-account>`
+  from the new release, then restart any running worker as described above. The installer replaces the
   installed units from the release templates and retains the token, environment file and firewall. `--force` replaces the environment file,
   `--allow` replaces the allow-list and `--no-firewall` removes the firewall.
   An installer-managed firewall follows the configured

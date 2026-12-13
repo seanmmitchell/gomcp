@@ -22,7 +22,11 @@ or report an unsupported operation. [Installation and configuration](../README.m
 
 On systemd 247 and later, `deploy/install.sh` enables the `audit-dsn` credential in both the
 transport and call-worker units when `/etc/gomcp/audit-dsn` exists. It regenerates these units
-from the shipped templates on installation and upgrade.
+from the shipped templates on installation and upgrade. The transport and execution
+worker must agree on tool settings. A worker from before `--bash-yield-after` rejects
+forwarded calls from the updated transport even with default settings. Follow the
+[systemd upgrade steps](../README.md#systemd-installation-and-upgrades) to let jobs
+finish and update both services together.
 
 ## Discovery and invocation
 
