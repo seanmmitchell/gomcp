@@ -995,7 +995,7 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	if n := o.ReplyLimit; n > 0 && len(header) > n/2 && len(reply) > n {
 		var shown bool
 		reply, shown = compactOutput(j.ID, st, matched, waitExpired, body, n)
-		if !shown && len(data) > 0 {
+		if !shown {
 			// A status-only reply must leave the bytes for a plain poll.
 			return reply, ctx.Err()
 		}

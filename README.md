@@ -284,7 +284,7 @@ A quick build returns its output and exit code. After 10 seconds, a build still 
 returns a job ID. The same process keeps running with its original 10-minute limit, measured
 from launch. If you cancel the Bash call before handoff, gomcp stops the command.
 
-During that initial wait, gomcp keeps output in memory up to the foreground output
+During the wait for automatic handoff, gomcp keeps output in memory up to the foreground output
 budget. Only a handoff creates a visible job and starts its log. The log includes
 the buffered output, with an omission marker if the middle was clipped, and
 subsequent output. Use `background: true` to log everything from launch.
@@ -345,6 +345,10 @@ Pass `{"command":"make build","timeout":60,"background_on_timeout":true}` to `ba
 finishes within a minute, you get its output and exit code. Otherwise you get a job ID for the
 same build and its expiry. A job handed off this way keeps its original closed stdin. Start an
 interactive job with `background: true` so it can receive input.
+
+When an extension is granted without early handoff, gomcp starts the log and checks
+retention at launch. The command can appear in `job_list` during the foreground wait.
+If it finishes inline, gomcp reads the log at shell exit and removes the job record.
 
 | Effective foreground timeout | Extra time after handoff |
 | --- | --- |

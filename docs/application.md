@@ -114,13 +114,15 @@ maximum, `--max-output` is at least 23 bytes, and `job_list`, `job_output` and
 buffer. A handoff creates the job, copies the buffered output into its log and
 starts retention cleanup. Output beyond the initial budget has its middle elided
 before handoff. A short output budget can reduce the reply to the job ID.
-An explicit boolean keeps
-the call in the foreground until completion or its execution timeout. Native tools keep
-their own wait and handoff policies.
+An explicit boolean keeps the call in the foreground until completion or its
+execution timeout. When an extension is granted without early handoff, gomcp
+checks retention and opens a visible job log at launch. An inline result reads
+that log at shell exit and removes the record. Native tools keep their own wait
+and handoff policies.
 
 Cancelling a foreground Bash call before handoff stops the command. Stop and the
-execution deadline still apply while gomcp collects the last output from children
-of an exited shell, even when the timeout is too short for handoff. After handoff,
+execution deadline still apply while an automatic handoff or hard-stop call collects
+the last output from children of an exited shell. After handoff,
 cancelling a pending read leaves the job and its read position intact. An expired output
 wait reports the job's observed state separately from the wait. Use `job_kill` to stop a job.
 

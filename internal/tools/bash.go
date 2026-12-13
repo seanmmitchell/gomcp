@@ -117,14 +117,14 @@ func (r *registry) addBash() {
 		}
 		if j := res.job; j != nil {
 			if handoff.yieldAfter > 0 {
-				msg := fmt.Sprintf("%s[still running after %s as background %s, expires at %s. Use job_output to read it or job_kill to stop it.]", before, FormatDuration(handoff.yieldAfter), j.label(), j.Deadline.Format(time.RFC3339))
+				msg := fmt.Sprintf("%s[still running after %s as background %s, expires at %s. Use job_output to read it or job_kill to stop it.]", before, FormatDuration(handoff.yieldAfter), j.label(), j.Deadline.Format(time.RFC3339Nano))
 				// The usual head/tail clip could discard the only handle.
 				if len(msg) > r.cfg.MaxOutput {
 					return fmt.Sprintf("job %d", j.ID), nil
 				}
 				return msg, nil
 			}
-			return fmt.Sprintf("%s[foreground timeout %s; continuing as background %s, expires at %s. Use job_output to read it or job_kill to stop it.]", before, timeout, j.label(), j.Deadline.Format(time.RFC3339)), nil
+			return fmt.Sprintf("%s[foreground timeout %s; continuing as background %s, expires at %s. Use job_output to read it or job_kill to stop it.]", before, timeout, j.label(), j.Deadline.Format(time.RFC3339Nano)), nil
 		}
 		out := before + res.Output
 		if out != "" && !strings.HasSuffix(out, "\n") {

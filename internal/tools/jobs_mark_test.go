@@ -87,11 +87,28 @@ func TestCompactJobReads(t *testing.T) {
 	}
 	write(".log", "OK\n")
 	write(".exit", "127")
+	// A match at the end of the log can leave room for just the status.
+	// Even with an explicit offset it must not consume unseen bytes.
+	contains(t, ok(t, cs, "job_output", map[string]any{"id": j.ID, "offset": 3, "wait_for": "^$"}), "exited 127", "matched")
 	for _, args := range []map[string]any{{"id": j.ID}, {"id": j.ID, "offset": 0}} {
 		contains(t, ok(t, cs, "job_output", args), "exited 127", "OK")
 	}
 	write(".logerr", "short write")
 	contains(t, ok(t, cs, "job_output", map[string]any{"id": j.ID, "offset": 0, "wait_for": "OK"}), "output incomplete", "OK")
+}
+
+func TestCompactInputWait(t *testing.T) {
+	needShell(t)
+	cfg := Config{MaxOutput: 64, DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, JobBackend: "pipe"}
+	cs := connect(t, cfg)
+	out := ok(t, cs, "bash", map[string]any{
+		"command": "echo READY; read value; echo IMPORTANT; sleep 10",
+		"title":   strings.Repeat("x", 90), "background": true,
+	})
+	id := jobID(t, out)
+	defer call(t, cs, "job_kill", map[string]any{"id": id, "signal": "KILL"})
+	read := ok(t, cs, "job_input", map[string]any{"id": id, "input": "hello", "wait": 1, "wait_for": "absent"})
+	contains(t, read, "running", "wait expired", "IMPORTANT")
 }
 
 func TestCompactWaitKeepsUnread(t *testing.T) {

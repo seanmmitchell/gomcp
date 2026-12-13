@@ -71,10 +71,9 @@ func startSessionPipe(cmd *exec.Cmd, log *os.File) (startedPipe, error) {
 }
 
 func (m *jobManager) startManagedPipe(ctx context.Context, cmd *exec.Cmd, log *os.File) (startedPipe, error) {
-	// Both stateful and stateless MSYS shells can reparent descendants.
-	// Native workers need their request pipe and other shells may have
-	// a custom environment. Keep those on the ordinary exec path.
-	if cmd.Stdin != nil || cmd.Env != nil || !posixShell(m.shell) {
+	// Native tool workers read a private request from stdin. All foreground
+	// shells, including cmd and PowerShell, need group ownership through EOF.
+	if cmd.Stdin != nil {
 		return startManagedCommand(cmd)
 	}
 	if err := ctx.Err(); err != nil {
@@ -127,7 +126,7 @@ func startWindowsSession(cmd *exec.Cmd, log *os.File, foreground context.Context
 		writer.Close()
 		return startedPipe{}, err
 	}
-	proc, err := createSessionProcess(exe, line, dir, input, log, job)
+	proc, err := createSessionProcess(cmd, exe, line, dir, input, log, job)
 	if err != nil {
 		windows.CloseHandle(job)
 		writer.Close()
@@ -205,7 +204,7 @@ func releaseSessionProcess(job windows.Handle, ready string) error {
 	return errors.Join(err, f.Close())
 }
 
-func createSessionProcess(exe, line, dir *uint16, input, log *os.File, job windows.Handle) (windows.ProcessInformation, error) {
+func createSessionProcess(cmd *exec.Cmd, exe, line, dir *uint16, input, log *os.File, job windows.Handle) (windows.ProcessInformation, error) {
 	var proc windows.ProcessInformation
 	if err := setStartupLimits(job, windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE); err != nil {
 		return proc, err
@@ -216,8 +215,7 @@ func createSessionProcess(exe, line, dir *uint16, input, log *os.File, job windo
 	}
 	defer attrs.Delete()
 	// Only these two handles may be inherited, including during concurrent
-	// launches. The session wrapper inherits gomcp's environment and sources
-	// the saved exports itself, as it does on Unix.
+	// launches.
 	var handles [2]windows.Handle
 	self := windows.CurrentProcess()
 	for i, f := range []*os.File{input, log} {
@@ -237,7 +235,23 @@ func createSessionProcess(exe, line, dir *uint16, input, log *os.File, job windo
 	si.Cb = uint32(unsafe.Sizeof(si))
 	si.Flags = windows.STARTF_USESTDHANDLES
 	si.StdInput, si.StdOutput, si.StdErr = handles[0], handles[1], handles[1]
-	err = windows.CreateProcess(exe, line, nil, nil, true, windows.EXTENDED_STARTUPINFO_PRESENT, nil, dir, &si.StartupInfo, &proc)
+	// The POSIX wrapper restores session variables itself. Other shells
+	// receive them in the same environment exec.Cmd would supply, encoded
+	// as NUL-terminated UTF-16 entries followed by a final NUL.
+	var env *uint16
+	if cmd.Env != nil {
+		var block []uint16
+		for _, entry := range cmd.Environ() {
+			value, err := windows.UTF16FromString(entry)
+			if err != nil {
+				return proc, err
+			}
+			block = append(block, value...)
+		}
+		block = append(block, 0, 0)
+		env = &block[0]
+	}
+	err = windows.CreateProcess(exe, line, nil, nil, true, windows.EXTENDED_STARTUPINFO_PRESENT|windows.CREATE_UNICODE_ENVIRONMENT, env, dir, &si.StartupInfo, &proc)
 	return proc, err
 }
 

@@ -21,7 +21,9 @@ whose pane ownership can be verified. An empty inventory returns `no background 
 If the table exceeds the server output budget, the response lists as many complete
 job IDs and states as fit, newest first. The last row can contain just the ID
 if there is no room for its state.
-An ordinary Bash command first appears here when it hands off.
+An automatic early Bash handoff first appears here when the job is published.
+An extension that waits for the foreground timeout can appear from launch,
+even when the command later finishes inline.
 
 The listing checks for overdue jobs before reading their state. An unknown state means gomcp
 could not establish what happened to the job. Use [job_output](job_output.md) for retained output.

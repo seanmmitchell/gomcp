@@ -156,7 +156,7 @@ func (r *registry) jobInput(ctx context.Context, in jobInputIn) (string, error) 
 	if err := r.jobs.input(ctx, j, in.Input, enter, in.Keys); err != nil {
 		return "", err
 	}
-	return r.jobs.output(ctx, j, outputOpts{Offset: &from, Wait: r.waitDuration(in.Wait, 2), Until: until, Max: r.cfg.MaxOutput})
+	return r.jobs.output(ctx, j, outputOpts{Offset: &from, Wait: r.waitDuration(in.Wait, 2), Until: until, Max: r.cfg.MaxOutput, ReplyLimit: r.cfg.MaxOutput})
 }
 
 func (r *registry) jobKill(ctx context.Context, in jobKillIn) (string, error) {

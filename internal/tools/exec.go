@@ -210,7 +210,7 @@ func timeoutFor(sec int, def, max time.Duration) time.Duration {
 	d := def
 	if sec > 0 {
 		d = max
-		if int64(sec) < int64(max/time.Second) {
+		if int64(sec) <= int64(max/time.Second) {
 			d = time.Duration(sec) * time.Second
 		}
 	}

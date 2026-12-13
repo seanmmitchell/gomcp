@@ -23,8 +23,9 @@ end of the log observed before input is sent. Earlier unread bytes can therefore
 skipped. When the previous cursor is known, the reply identifies the gap and the offset
 to request with `job_output`. The reply uses the same
 terminal cleanup and regex matching as [job_output](job_output.md#result-and-behavior).
-If the header says `output wait expired`, check for a later reply with `job_output`
-before sending input again.
+If the header says `output wait expired` or `wait expired`, check for a later reply
+with `job_output` before sending input again. Compact replies can omit the title,
+offsets and gap notice to make room for status and output.
 For a prompt such as `build> `, set `match_lead_and_tail_whitespace` to `true` when the
 trailing space is part of the prompt you need to see.
 

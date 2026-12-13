@@ -22,7 +22,8 @@ a shell that cannot be started produces a tool error. Foreground stdin is closed
 
 By default a command still running after 10 seconds returns its job ID and expiry.
 The same process continues with its existing deadline and closed stdin.
-During the initial wait, the command stays private and uses a bounded output buffer.
+With automatic early handoff or a hard stop, the command stays private during
+the initial wait and uses a bounded output buffer.
 On handoff, the job log starts with that buffer, including an omission marker if
 the output exceeded `--max-output`. Subsequent output goes directly to the log.
 Use `background: true` to capture a full log from launch. A command that finishes
@@ -37,8 +38,16 @@ the wait with `--bash-yield-after` or disable it with `none`. If the normal repl
 be clipped, early handoff returns only `job <id>`. Output budgets below 23 bytes
 disable early handoff to reserve space for any job ID. A stateful shell that is
 still restoring its session must finish that step before handoff.
-If the deadline expires during startup, the timeout message includes any extension
-the server granted.
+If the deadline expires during startup on this path, the timeout message includes
+any extension the server granted.
+
+An extension that waits for the foreground timeout uses a different path. This
+applies to `background_on_timeout: true` or to a server-granted extension when
+early handoff is unavailable. It checks retention and creates a job log at launch,
+so the command can appear in `job_list` before its call returns. An inline result
+removes that record and includes only output written by shell exit. Use `wait`
+in the shell for child writers. If session startup exceeds the extended deadline,
+the call can return `context deadline exceeded`.
 
 Cancelling the original Bash call before handoff stops the command. Once handed off,
 find it with `job_list`, read it with `job_output` and stop it with `job_kill`.
