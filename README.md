@@ -287,7 +287,8 @@ from launch. If you cancel the Bash call before handoff, gomcp stops the command
 During the wait for automatic handoff, gomcp keeps output in memory up to the foreground output
 budget. Only a handoff creates a visible job and starts its log. The log includes
 the buffered output, with an omission marker if the middle was clipped, and
-subsequent output. Use `background: true` to log everything from launch.
+subsequent output. Pattern waits skip the marker and any lines cut by it.
+Use `background: true` to log everything from launch.
 
 Use `job_output` with the returned ID. A reply showing `running` and `output wait expired`
 means the read reached its limit. Cancelling a pending read also leaves the job running
@@ -296,6 +297,9 @@ stop the work. Check `audit_log` for the original call before retrying.
 If the table would be clipped, `job_list` shows the newest IDs first in a compact
 list. Short `job_output` replies prioritize job state and read timeouts over titles.
 If only the status fits, the next poll can still read the pending output.
+If the shell exits while children in its group still hold the output pipe,
+an automatic job can show `running (draining output)`. Its deadline and
+`job_kill` still apply during that wait.
 
 Set `--bash-yield-after` or `GOMCP_BASH_YIELD_AFTER` to change the initial wait, or use
 `none` to disable early handoff. It requires `job_list`, `job_output` and `job_kill`,
@@ -386,6 +390,11 @@ original HTTP request while the transport is running.
    For a background job, use `job_list` and `job_output`.
 3. Check the receipt before retrying. gomcp never replays a command. If the execution process
    died, the unfinished receipt remains. `--audit-db off` disables receipt-based recovery.
+
+With `--audit-db off`, a shell-enabled server uses a private worker so a handed-off
+command can keep writing its log after a stdio disconnect. Reconnect with the
+same data directory and use `job_list`. Disconnecting before handoff cancels
+the unaudited foreground call.
 
 The stock systemd units keep the worker in `gomcp-calls.service`. Restarting `gomcp.service`
 preserves accepted work and pipe-job input. Standalone and stdio servers use a private child

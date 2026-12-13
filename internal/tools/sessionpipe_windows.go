@@ -35,13 +35,29 @@ const groupPrefix = `Global\gomcp-`
 
 var openJobObject = windows.NewLazySystemDLL("kernel32.dll").NewProc("OpenJobObjectW")
 
-// A reconnected caller can still target the whole MSYS group. Verify that
-// the process identified by the job record is a member before stopping it.
+// The reaper retains the private, randomly named job object during drain.
+// A peer can reopen that object even after its original leader has gone.
+func drainIdentity(_ context.Context, j jobMeta) []byte {
+	return []byte(j.WindowsGroup)
+}
+
+func signalDrain(j jobMeta, proof []byte, _ string) error {
+	if j.WindowsGroup == "" || j.WindowsGroup != string(proof) {
+		return errors.New("cannot verify the draining Windows job")
+	}
+	return stopNamedGroup(j.WindowsGroup, 0)
+}
+
+// While the shell is still live, verify membership before stopping it.
 func signalJobGroup(j jobMeta, pid int, sig string) error {
 	if j.WindowsGroup == "" {
 		return signalGroup(pid, sig)
 	}
-	name, err := windows.UTF16PtrFromString(groupPrefix + j.WindowsGroup)
+	return stopNamedGroup(j.WindowsGroup, pid)
+}
+
+func stopNamedGroup(group string, pid int) error {
+	name, err := windows.UTF16PtrFromString(groupPrefix + group)
 	if err != nil {
 		return err
 	}
@@ -56,7 +72,7 @@ func signalJobGroup(j jobMeta, pid int, sig string) error {
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(pids, uint32(pid)) {
+	if len(pids) == 0 || pid != 0 && !slices.Contains(pids, uint32(pid)) {
 		return errors.New("shell no longer belongs to the recorded Windows job")
 	}
 	return stopStartupGroup(job)

@@ -45,17 +45,19 @@ import (
 //	<id>.exit  exit code  <id>.read the read mark: the end of the output
 //	                                the last read returned
 //	<id>.expired  the time limit, once the job was stopped for passing it
+//	<id>.drain   group identity while inherited writers still own the pipe
 //	next       the next job id
 
 // jobMeta is a job's <id>.json.
 type jobMeta struct {
-	ID           int    `json:"id"`
-	Title        string `json:"title,omitempty"`
-	Command      string `json:"command"`
-	Cwd          string `json:"cwd"`
-	Backend      string `json:"backend"`                 // tmux or pipe
-	WindowsGroup string `json:"windows_group,omitempty"` // Windows job object for a managed shell
-	Session      string `json:"session,omitempty"`
+	ID           int        `json:"id"`
+	Title        string     `json:"title,omitempty"`
+	Command      string     `json:"command"`
+	Cwd          string     `json:"cwd"`
+	Backend      string     `json:"backend"`                 // tmux or pipe
+	WindowsGroup string     `json:"windows_group,omitempty"` // Windows job object for a managed shell
+	Gap          *outputGap `json:"output_gap,omitempty"`
+	Session      string     `json:"session,omitempty"`
 	// Pane is the tmux pane the job's command runs in (e.g. %3). A person
 	// may split the window or open more; the job is this pane, not the
 	// active one. Empty in jobs started by older versions.
@@ -329,8 +331,12 @@ func (m *jobManager) allocate(session string) (int, error) {
 }
 
 func (m *jobManager) save(j jobMeta) error {
+	return m.saveContext(context.Background(), j)
+}
+
+func (m *jobManager) saveContext(ctx context.Context, j jobMeta) error {
 	b, _ := json.MarshalIndent(j, "", "  ")
-	if err := writeAtomic(m.path(j.ID, ".json"), b); err != nil {
+	if err := writeAtomicContext(ctx, m.path(j.ID, ".json"), b); err != nil {
 		return err
 	}
 	_ = os.Remove(m.path(j.ID, ".launch"))
@@ -632,6 +638,7 @@ type jobState struct {
 	// (touching no process) and refuses a tmux job.
 	Unknown    bool
 	publishing bool   // owner is recording the exit code; retain the files
+	draining   bool   // the owner is still collecting inherited output
 	Exit       *int   // set when the exit code is known
 	PID        int    // the process group to signal while Running
 	Text       string // e.g. "running", "exited 0", "killed"
@@ -692,6 +699,9 @@ func (m *jobManager) endState(ctx context.Context, j jobMeta) jobState {
 			_ = lock.Close()
 			if !locked && err == nil {
 				st = jobState{Unknown: true, publishing: true, Text: "finishing (recording exit code)"}
+				if _, err := os.Stat(m.path(j.ID, ".drain")); err == nil {
+					st = jobState{Running: true, draining: true, Text: "running (draining output)"}
+				}
 			}
 		}
 		// The job may have recorded its exit code and ended after the
@@ -944,7 +954,7 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 		if size != lastSize {
 			lastSize, lastGrown = size, now
 		}
-		if o.Until != nil && o.Until.MatchString(cleanTerminal(data)) {
+		if o.Until != nil && matchesJobWindow(o.Until, data, size-int64(len(data)), j.Gap) {
 			matched = true
 		}
 		quiet := o.Until == nil && len(data) > 0 && now.Sub(lastGrown) >= settle
@@ -1303,7 +1313,18 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 	}
 	msg := ""
 	if st.Running {
-		sent, err := m.signal(ctx, j, st.PID, sig)
+		var sent bool
+		var err error
+		if st.draining {
+			var proof []byte
+			proof, err = os.ReadFile(m.path(j.ID, ".drain"))
+			if err == nil {
+				err = signalDrain(j, proof, sig)
+				sent = err == nil
+			}
+		} else {
+			sent, err = m.signal(ctx, j, st.PID, sig)
+		}
 		if err != nil {
 			return "", fmt.Errorf("signalling job %d: %w", j.ID, err)
 		}
@@ -1428,7 +1449,7 @@ func (m *jobManager) removeFiles(id int) {
 	// Not while advanceMark writes the read mark, which it would leave behind.
 	m.marks.Lock()
 	defer m.marks.Unlock()
-	for _, ext := range []string{".log", ".logerr", ".exit", ".read", ".expired", ".ready", ".launch", ".reap"} {
+	for _, ext := range []string{".log", ".logerr", ".exit", ".read", ".expired", ".ready", ".launch", ".reap", ".drain"} {
 		_ = os.Remove(m.path(id, ext))
 	}
 	// writeAtomic's temporary files, left by a gomcp that died mid-write.
@@ -1627,7 +1648,9 @@ func (m *jobManager) expire(ctx context.Context) []jobMeta {
 			continue
 		}
 		st := m.endState(ctx, j)
-		if !st.Running || st.Unknown {
+		// A draining pipe has a live reaper enforcing its original deadline.
+		// Its shell PID can no longer be used as a signal target.
+		if !st.Running || st.Unknown || st.draining {
 			continue
 		}
 		// Marked first, so whoever sees the job end learns why. The marker

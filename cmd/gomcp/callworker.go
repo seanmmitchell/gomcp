@@ -330,19 +330,22 @@ func runCallWorker(ctx context.Context, input io.Reader, output io.Writer) error
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
 	settings := state{dataDir: cfg.Config.DataDir, auditDB: cfg.AuditDB, auditDSN: cfg.AuditDSN}
-	if settings.auditOff() {
-		return enc.Encode(workerReply{Error: "call recovery needs an audit database"})
+	cfg.Config.Logger = log
+	var store *workerAudit
+	if !settings.auditOff() {
+		store = newWorkerAudit(settings, cfg.AuditOutput, log)
+		defer store.close()
+		cfg.Config.Audit = store
+	} else if cfg.Config.AuditRequired {
+		return enc.Encode(workerReply{Error: "required auditing needs an audit database"})
 	}
-	store := newWorkerAudit(settings, cfg.AuditOutput, log)
-	defer store.close()
-	cfg.Config.Audit, cfg.Config.Logger = store, log
 	executor := tools.NewExecutor(cfg.Config)
 	watch, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go tools.WatchJobs(watch, cfg.Config)
 	err := serveCalls(ctx, cfg, executor, dec, enc)
 	executor.DrainJobs(ctx)
-	if store.db != nil {
+	if store != nil && store.db != nil {
 		store.db.WaitForResults(ctx)
 	}
 	return err
@@ -364,13 +367,22 @@ func serveCalls(ctx context.Context, cfg workerConfig, executor *tools.Executor,
 		return err
 	}
 	var wg sync.WaitGroup
-	defer wg.Wait() // EOF loses the reply channel, not accepted work.
+	defer wg.Wait()
 	var mu, write sync.Mutex
 	active := make(map[uint64]context.CancelCauseFunc)
 	var last uint64
 	for {
 		var f workerFrame
 		if err := dec.Decode(&f); err != nil {
+			// Without audit receipts, disconnect still cancels foreground
+			// calls. Published jobs have detached their process contexts.
+			if cfg.Config.Audit == nil {
+				mu.Lock()
+				for _, cancel := range active {
+					cancel(context.Canceled)
+				}
+				mu.Unlock()
+			}
 			if errors.Is(err, io.EOF) {
 				return nil
 			}

@@ -261,11 +261,11 @@ func foregroundLog(f *os.File, maxBytes int) (string, error) {
 	}
 	out := newCapWriter(maxBytes)
 	size := info.Size()
-	head := min(size, int64(out.half))
+	head := min(size, int64(out.headMax))
 	if _, err := io.Copy(out, io.NewSectionReader(f, 0, head)); err != nil {
 		return "", err
 	}
-	tail := min(size-head, int64(out.half))
+	tail := min(size-head, int64(out.tailMax))
 	if _, err := io.Copy(out, io.NewSectionReader(f, size-tail, tail)); err != nil {
 		return "", err
 	}

@@ -537,10 +537,13 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	// connection. Accepted work has its own process and audit connection.
 	calls := tools.NewCalls()
 	cfg.Calls = calls
-	// The original execution process finishes an accepted call even if this
-	// transport dies. The audit record is the reconnecting client's receipt.
-	if store != nil {
-		socket := callSocket(ctx, os.Getenv("GOMCP_CALL_SOCKET"), log)
+	// Handed-off pipes need an owner after the transport exits, even when
+	// there is no audit store. Only audited calls use the shared service.
+	if store != nil || jobsEnabled(cfg) {
+		socket := ""
+		if store != nil {
+			socket = callSocket(ctx, os.Getenv("GOMCP_CALL_SOCKET"), log)
+		}
 		client := newCallClient(ctx, cfg, o.state, socket, level)
 		defer client.close()
 		cfg.Forward = client.run

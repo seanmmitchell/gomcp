@@ -67,7 +67,7 @@ sudo. A client that can reach a shell-enabled server can act as that OS user.
 | --- | --- |
 | `--read-only` | Removes `bash`, `job_*`, `write_file`, `edit_file` and `session_close`. Read-only tools advertise `readOnlyHint`. |
 | `--disable <names>` | Omits named tools. Disabling `bash` also removes all four job tools. Stateful mode requires its session-management tools and rejects attempts to disable them individually with this flag. |
-| `--audit-db off` | Removes `audit_log` and runs tool handlers in the transport process. There are no audit receipts for reconnecting clients. |
+| `--audit-db off` | Removes `audit_log` and disables receipts. With Bash enabled, a private worker owns jobs across stdio disconnects. |
 | `--wait-mode`, `--wait-targets` | Port and URL waits default to this host (`local`). Use `allow` to add destinations, `block` to exclude addresses or ranges, or `open` to permit any destination. The policy also applies on redirects. [Network policy](tools/wait_for.md#network-policy) |
 
 The HTTP token grants access to all tools exposed by that instance. Sessions and job IDs are
@@ -125,6 +125,8 @@ execution deadline still apply while an automatic handoff or hard-stop call coll
 the last output from children of an exited shell. After handoff,
 cancelling a pending read leaves the job and its read position intact. An expired output
 wait reports the job's observed state separately from the wait. Use `job_kill` to stop a job.
+An automatic job continues collecting output after the shell exits while children
+hold the pipe open. Its execution deadline still applies.
 
 Shell and native tool calls can supply a short `title` when starting a job or handing one
 off. Full launch replies, the [job list](tools/job_list.md) and output headers show the saved title.
@@ -142,6 +144,8 @@ active call. With auditing enabled, a call accepted by the worker can finish aft
 restarts or the stdio client disconnects. `guest_health`, `audit_log` and `session_list` run in
 the transport itself. Reconnect to the same state and audit store to inspect the receipt before
 retrying. gomcp never replays an interrupted command.
+With auditing off, a stdio disconnect cancels foreground work. Published jobs
+remain accessible through `job_list` using the same data directory.
 
 ## Storage and audit
 

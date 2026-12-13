@@ -27,6 +27,8 @@ also works for jobs created before titles were supported.
 Stream results include job state, the requested byte range, the next offset and terminal-cleaned
 output. Each poll reads at most the newest `4 × max_bytes` raw bytes in the range. The regex
 runs on that window before display clipping. CRLF becomes LF during terminal cleanup.
+If Bash clipped output before handoff, pattern matching skips the omission
+marker and the lines it cut. A match cannot span the gap.
 Use `(?m)^ready$` to match line boundaries in the window. A stream read normally moves
 the shared cursor to the observed end, including skipped bytes. A cancelled poll leaves
 the cursor alone. Concurrent reads can overlap. To track a reader's own position, pass

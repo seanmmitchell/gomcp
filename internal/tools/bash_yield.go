@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -30,11 +31,36 @@ func (w *shellOutput) Write(b []byte) (int, error) {
 	return w.buf.Write(b)
 }
 
-func (w *shellOutput) promote(log *os.File) error {
+// outputGap describes the lines interrupted by foreground elision, including
+// the display marker itself. Offsets refer to the retained log. A suffix
+// cut mid-line remains unsearchable through its next newline.
+type outputGap struct {
+	Start   int64 `json:"start"`
+	End     int64 `json:"end"`
+	Partial bool  `json:"partial,omitempty"`
+}
+
+func (w *shellOutput) promote(log *os.File, j *jobMeta) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	// Keep raw bytes across the switch, even in the middle of UTF-8.
-	if _, err := io.WriteString(log, w.buf.raw()); err != nil {
+	b := w.buf
+	raw := b.raw()
+	if len(b.tail) > b.tailMax {
+		// Do not infer gaps by searching command output for marker text.
+		tailStart := len(b.tail) - len(b.head)
+		gap := &outputGap{Start: int64(bytes.LastIndexByte(b.head, '\n') + 1), End: int64(len(raw) - len(b.head))}
+		if b.tail[tailStart-1] != '\n' {
+			n := bytes.IndexByte(b.tail[tailStart:], '\n')
+			if n < 0 {
+				gap.End, gap.Partial = int64(len(raw)), true
+			} else {
+				gap.End += int64(n + 1)
+			}
+		}
+		j.Gap = gap
+	}
+	if _, err := io.WriteString(log, raw); err != nil {
 		return err
 	}
 	w.buf, w.log = nil, log
@@ -55,7 +81,7 @@ type yieldingShell struct {
 	copied       chan error
 }
 
-func (s *yieldingShell) drain(ctx context.Context) error {
+func (s *yieldingShell) drain(ctx context.Context, owner *jobManager) error {
 	<-s.exited
 	// Disarm process-group cancellation before releasing the timer on
 	// normal completion. Intentionally detached children may still exist.
@@ -63,7 +89,26 @@ func (s *yieldingShell) drain(ctx context.Context) error {
 	if s.releaseGroup != nil {
 		defer s.releaseGroup()
 	}
-	// Match runCommand's WaitDelay for descendants that keep stdout open.
+	defer func() { s.result.TimedOut = s.processCtx.Err() == context.DeadlineExceeded }()
+	// Foreground calls bound the final read just like runCommand. A published
+	// job has already returned its handle. Keep its output and process group
+	// until EOF or the job deadline, even if the shell itself has exited.
+	if owner != nil {
+		select {
+		case err := <-s.copied:
+			return err
+		default:
+		}
+		release := owner.recordDrain(s.processCtx, s.job)
+		defer release()
+		select {
+		case err := <-s.copied:
+			return err
+		case <-s.processCtx.Done():
+			// Allow a final grace period after termination in case a
+			// writer outside the process group still holds the pipe.
+		}
+	}
 	timer := time.AfterFunc(killGrace+time.Second, func() { s.reader.Close() })
 	defer timer.Stop()
 	var err error
@@ -73,8 +118,10 @@ func (s *yieldingShell) drain(ctx context.Context) error {
 		s.stop()
 		err = <-s.copied
 	}
-	s.result.TimedOut = s.processCtx.Err() == context.DeadlineExceeded
 	if errors.Is(err, os.ErrClosed) {
+		if owner != nil {
+			return errors.New("output pipe still open after job termination")
+		}
 		return nil
 	}
 	return err
@@ -144,19 +191,33 @@ func (h managedCommand) runForeground(ctx context.Context, o runOpts, name strin
 	if err != nil || ctx.Err() != nil {
 		stop()
 	}
-	err = errors.Join(err, s.drain(ctx))
+	err = errors.Join(err, s.drain(ctx, nil))
 	s.result.Output = s.output.buf.String()
 	return s.result, err
+}
+
+// A peer may signal inherited writers while the reaper holds .reap. If
+// ownership cannot be established, keep the conservative finishing state.
+func (m *jobManager) recordDrain(ctx context.Context, j jobMeta) func() {
+	path := m.path(j.ID, ".drain")
+	if proof := drainIdentity(ctx, j); len(proof) != 0 && writeAtomicContext(ctx, path, proof) == nil {
+		return func() { _ = os.Remove(path) }
+	}
+	return func() {}
 }
 
 // Reserve an ID only after the initial wait. The log and reaper must both
 // be ready before the metadata becomes visible to another client.
 func (m *jobManager) publishShell(ctx context.Context, s *yieldingShell) (result, error) {
+	// Reservation, copying and registry locks can all delay publication.
+	// Keep Stop connected to the process while the publisher is blocked.
+	unlink := context.AfterFunc(ctx, s.stop)
+	defer unlink()
 	j := &s.job
 	id, err := m.allocate(j.AgentSession)
 	if err != nil {
 		s.stop()
-		return result{}, errors.Join(err, s.drain(ctx))
+		return result{}, errors.Join(err, s.drain(ctx, nil))
 	}
 	j.ID = id
 	publishing := flock.New(m.path(id, ".reap"))
@@ -165,14 +226,14 @@ func (m *jobManager) publishShell(ctx context.Context, s *yieldingShell) (result
 		err = publishing.Lock()
 	}
 	if err == nil {
-		err = s.output.promote(log)
+		err = s.output.promote(log, j)
 	}
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err != nil {
 		s.stop()
-		err = errors.Join(err, s.drain(ctx))
+		err = errors.Join(err, s.drain(ctx, nil))
 		if log != nil {
 			log.Close()
 		}
@@ -182,7 +243,7 @@ func (m *jobManager) publishShell(ctx context.Context, s *yieldingShell) (result
 	}
 	done := make(chan struct{})
 	m.trackPipe(j, startedPipe{exited: s.exited, published: func() { _ = publishing.Close() }, wait: func() int {
-		if err := errors.Join(s.drain(context.Background()), log.Close()); err != nil {
+		if err := errors.Join(s.drain(context.Background(), m), log.Close()); err != nil {
 			_ = os.WriteFile(m.path(id, ".logerr"), []byte(err.Error()), 0600)
 		}
 		if s.result.TimedOut {
@@ -190,7 +251,10 @@ func (m *jobManager) publishShell(ctx context.Context, s *yieldingShell) (result
 		}
 		return s.result.ExitCode
 	}}, done)
-	if err := m.save(*j); err != nil {
+	// The metadata rename is the handoff. A stop during a delayed write
+	// or a Windows rename retry still belongs to the foreground call.
+	unlink() // saveContext checks cancellation up to the rename itself
+	if err := m.saveContext(ctx, *j); err != nil {
 		s.stop()
 		<-done
 		m.removeFiles(id)
