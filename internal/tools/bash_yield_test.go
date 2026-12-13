@@ -140,10 +140,15 @@ func TestBashYieldDeadline(t *testing.T) {
 	cs := connect(t, Config{Shell: []string{"bash", "-c"}})
 	contains(t, ok(t, cs, "bash", map[string]any{"command": "echo fast; exit 3"}), "fast", "[exit code 3]")
 	contains(t, ok(t, cs, "job_list", nil), "no background jobs")
+	start := time.Now()
 	out := ok(t, cs, "bash", map[string]any{"command": "echo started; sleep 30", "timeout": 17})
+	elapsed := time.Since(start)
 	contains(t, out, "still running after 15s as background job", "expires at", "job_output", "job_kill")
 	id := jobID(t, out)
 	defer call(t, cs, "job_kill", map[string]any{"id": id, "signal": "KILL"})
+	if elapsed < 15*time.Second {
+		t.Fatalf("default handoff returned after %s, want at least 15s", elapsed)
+	}
 	final := ok(t, cs, "job_output", map[string]any{"id": id, "wait": 8, "wait_for": "never"})
 	contains(t, final, "started", "stopped at its time limit of 17s")
 	if strings.Contains(final, "output wait expired") {
