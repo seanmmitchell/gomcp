@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -17,15 +18,29 @@ import (
 // finish just after the shell. Only a real handoff switches the destination
 // from bounded foreground output to a persistent log.
 type shellOutput struct {
-	mu  sync.Mutex
-	buf *capWriter
-	log *os.File
+	mu      sync.Mutex
+	buf     *capWriter
+	log     *os.File
+	partial int64 // current offset while the clipped suffix still lacks an LF
 }
 
 func (w *shellOutput) Write(b []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.log != nil {
+		if w.partial > 0 {
+			if i := bytes.IndexByte(b, '\n'); i >= 0 {
+				// Publish the boundary before the newline becomes visible.
+				// A reader may resume anywhere inside this line, including
+				// well beyond the initial buffer. Missing proof makes it
+				// skip the first fragment of its window conservatively.
+				end := w.partial + int64(i+1)
+				_ = writeAtomic(w.log.Name()+".gap", []byte(strconv.FormatInt(end, 10)))
+				w.partial = 0
+			} else {
+				w.partial += int64(len(b))
+			}
+		}
 		return w.log.Write(b)
 	}
 	return w.buf.Write(b)
@@ -54,6 +69,7 @@ func (w *shellOutput) promote(log *os.File, j *jobMeta) error {
 			n := bytes.IndexByte(b.tail[tailStart:], '\n')
 			if n < 0 {
 				gap.End, gap.Partial = int64(len(raw)), true
+				w.partial = gap.End
 			} else {
 				gap.End += int64(n + 1)
 			}
@@ -139,6 +155,29 @@ func (h managedCommand) runForeground(ctx context.Context, o runOpts, name strin
 	deadline := start.Add(h.limit)
 	// The hard limit follows the process, even with no running expiry sweep.
 	processCtx, stop := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	// Keep Stop connected through launch, registration and metadata I/O.
+	// Only the rename itself competes with Stop for ownership. A failed
+	// rename leaves Stop active during the retry delay.
+	var handoff sync.Mutex
+	published := false
+	unlink := context.AfterFunc(ctx, func() {
+		handoff.Lock()
+		defer handoff.Unlock()
+		if !published {
+			stop()
+		}
+	})
+	defer unlink()
+	publish := func(from, to string) error {
+		handoff.Lock()
+		defer handoff.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := os.Rename(from, to)
+		published = err == nil
+		return err
+	}
 	p, err := h.start(processCtx, o, nil, writer, name, args...)
 	writer.Close()
 	if err != nil {
@@ -184,7 +223,7 @@ func (h managedCommand) runForeground(ctx context.Context, o runOpts, name strin
 		case <-s.exited:
 		default:
 			if err == nil && ctx.Err() == nil {
-				return h.jobs.publishShell(ctx, s)
+				return h.jobs.publishShell(ctx, s, publish)
 			}
 		}
 	}
@@ -208,11 +247,7 @@ func (m *jobManager) recordDrain(ctx context.Context, j jobMeta) func() {
 
 // Reserve an ID only after the initial wait. The log and reaper must both
 // be ready before the metadata becomes visible to another client.
-func (m *jobManager) publishShell(ctx context.Context, s *yieldingShell) (result, error) {
-	// Reservation, copying and registry locks can all delay publication.
-	// Keep Stop connected to the process while the publisher is blocked.
-	unlink := context.AfterFunc(ctx, s.stop)
-	defer unlink()
+func (m *jobManager) publishShell(ctx context.Context, s *yieldingShell, publish func(string, string) error) (result, error) {
 	j := &s.job
 	id, err := m.allocate(j.AgentSession)
 	if err != nil {
@@ -251,10 +286,7 @@ func (m *jobManager) publishShell(ctx context.Context, s *yieldingShell) (result
 		}
 		return s.result.ExitCode
 	}}, done)
-	// The metadata rename is the handoff. A stop during a delayed write
-	// or a Windows rename retry still belongs to the foreground call.
-	unlink() // saveContext checks cancellation up to the rename itself
-	if err := m.saveContext(ctx, *j); err != nil {
+	if err := m.saveWith(ctx, *j, publish); err != nil {
 		s.stop()
 		<-done
 		m.removeFiles(id)

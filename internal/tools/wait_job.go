@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -200,8 +201,8 @@ func (t *jobLogWait) check(ctx context.Context, final bool) (bool, string, error
 
 // Search the two intact spans separately. Matching across a gap, including
 // matching the newlines in the omission notice, can manufacture a prompt.
-func matchesJobWindow(re *regexp.Regexp, data []byte, offset int64, gap *outputGap) bool {
-	if gap == nil || offset+int64(len(data)) <= gap.Start || offset > gap.End || offset == gap.End && !gap.Partial {
+func matchesJobWindow(re *regexp.Regexp, data []byte, offset int64, path string, gap *outputGap) bool {
+	if gap == nil || offset+int64(len(data)) <= gap.Start || gap.pastCut(path, offset) {
 		return re.MatchString(cleanTerminal(data))
 	}
 	if offset < gap.Start && re.MatchString(cleanTerminal(data[:gap.Start-offset])) {
@@ -210,7 +211,7 @@ func matchesJobWindow(re *regexp.Regexp, data []byte, offset int64, gap *outputG
 	if gap.End-offset >= int64(len(data)) {
 		return false
 	}
-	data = data[gap.End-offset:]
+	data = data[max(0, gap.End-offset):]
 	if gap.Partial {
 		i := bytes.IndexByte(data, '\n')
 		if i < 0 {
@@ -219,4 +220,21 @@ func matchesJobWindow(re *regexp.Regexp, data []byte, offset int64, gap *outputG
 		data = data[i+1:]
 	}
 	return len(data) > 0 && re.MatchString(cleanTerminal(data))
+}
+
+// When the cut line continued after handoff, the writer records its first
+// newline separately. This keeps even a late offset read bounded.
+func (g *outputGap) pastCut(path string, offset int64) bool {
+	if !g.Partial {
+		return offset >= g.End
+	}
+	if offset <= g.End {
+		return false
+	}
+	b, err := os.ReadFile(path + ".gap")
+	if err != nil {
+		return false
+	}
+	end, err := strconv.ParseInt(string(b), 10, 64)
+	return err == nil && end > g.End && offset >= end
 }

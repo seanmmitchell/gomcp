@@ -117,6 +117,10 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 
 	start := time.Now().UTC()
 	processCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+	// Waiting for a process identity or the registry lock must not delay
+	// cancellation. Detach only when the job is ready to take over.
+	unlink := context.AfterFunc(ctx, stop)
+	defer unlink()
 	p, err := h.start(processCtx, o, input, log, name, args...)
 	if err != nil {
 		stop()
@@ -139,7 +143,7 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 		stop()
 		return exitCode
 	}}, done)
-	if err := m.save(j); err != nil {
+	if err := m.saveWith(ctx, j, os.Rename); err != nil {
 		stop()
 		<-done
 		return result{}, fmt.Errorf("recording foreground job: %w", err)
@@ -168,7 +172,7 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 			handoff = h.background
 		default:
 		}
-		if handoff && ctx.Err() == nil {
+		if handoff && unlink() && ctx.Err() == nil {
 			keep = true
 			return result{job: &j}, nil
 		}

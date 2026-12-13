@@ -6,32 +6,73 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
-// Delay publication after allocation and log promotion, before the job is visible.
+// Pause the publisher after the temporary file is created, before rename.
+type delayedPublication struct {
+	context.Context
+	pattern          string
+	once             sync.Once
+	writing, release chan struct{}
+}
+
+func (d *delayedPublication) Err() error {
+	if files, _ := filepath.Glob(d.pattern); len(files) != 0 {
+		d.once.Do(func() {
+			close(d.writing)
+			<-d.release
+		})
+	}
+	return d.Context.Err()
+}
+
 func TestBashCancelAtPublication(t *testing.T) {
 	needShell(t)
+	for _, mode := range []string{"automatic", "explicit", "saving"} {
+		t.Run(mode, func(t *testing.T) {
+			testCancelAtPublication(t, mode)
+		})
+	}
+}
+
+func testCancelAtPublication(t *testing.T, mode string) {
 	cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, BashYieldAfter: 300 * time.Millisecond}
 	e := NewExecutor(cfg)
 	m := e.r.jobs
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	dir := t.TempDir()
-	in := Invocation{Tool: "bash", Arguments: mustJSON(t, map[string]any{"command": "echo ready; sleep 1; echo late > finished", "cwd": dir})}
+	args := map[string]any{"command": "echo ready; sleep 1; echo late > finished", "cwd": dir, "timeout": 10}
+	if mode == "explicit" {
+		args["background_on_timeout"] = true
+	}
+	in := Invocation{Tool: "bash", Arguments: mustJSON(t, args)}
 	done := make(chan error, 1)
-	m.mu.Lock()
-	go func() { _, err := e.Run(ctx, in); done <- err }()
 	func() {
-		defer m.mu.Unlock()
-		waitFileHas(t, m.path(1, ".log"), "ready")
+		if mode == "saving" {
+			d := &delayedPublication{Context: ctx, pattern: m.path(1, ".json.*.tmp"), writing: make(chan struct{}), release: make(chan struct{})}
+			defer close(d.release)
+			go func() { _, err := e.Run(d, in); done <- err }()
+			select {
+			case <-d.writing:
+			case <-time.After(5 * time.Second):
+				t.Fatal("did not reach metadata write")
+			}
+		} else {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			go func() { _, err := e.Run(ctx, in); done <- err }()
+			waitFileHas(t, m.path(1, ".log"), "ready")
+		}
 		if len(m.list()) != 0 {
 			t.Fatal("job visible before publication")
 		}
 		cancel()
 		// Stay blocked past the child's scheduled write. Stop must reach
-		// the process even while the publisher is stuck on this lock.
+		// the process even while the publisher is stuck.
 		time.Sleep(1200 * time.Millisecond)
 	}()
 	if err := <-done; !errors.Is(err, context.Canceled) {
@@ -131,6 +172,56 @@ func TestBashHandoffLogGap(t *testing.T) {
 		contains(t, ok(t, cs, "wait_for", map[string]any{"job": id, "existing": true, "pattern": pattern, "timeout": 2}), "matched:")
 		contains(t, ok(t, cs, "job_output", map[string]any{"id": id, "offset": 0, "wait_for": "(?m)" + pattern}), "wait_for matched")
 	}
+}
+
+// A read mark or a small search window can start past the original gap,
+// still in the line that was split at handoff.
+func TestBashHandoffLogGapResume(t *testing.T) {
+	cfg := Config{DataDir: t.TempDir(), MaxOutput: 512}
+	cs := connect(t, cfg)
+	m := newRegistry(nil, cfg).jobs
+	id, err := m.allocate("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := jobMeta{ID: id, Backend: "pipe", Started: time.Now()}
+	w := shellOutput{buf: newCapWriter(cfg.MaxOutput)}
+	write := func(s string) {
+		t.Helper()
+		if _, err := w.Write([]byte(s)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(strings.Repeat("x", 900))
+	log, err := openManagedLog(m.path(id, ".log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	if err := w.promote(log, &j); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.save(j); err != nil {
+		t.Fatal(err)
+	}
+	write("NOT-")
+	ok(t, cs, "job_output", map[string]any{"id": id})
+	write("READY\nOK\n")
+	check := func(pattern string, want bool, args map[string]any) {
+		t.Helper()
+		args["id"], args["wait_for"] = id, "(?m)^"+pattern+"$"
+		out := ok(t, cs, "job_output", args)
+		if strings.Contains(out, "wait_for matched") != want {
+			t.Errorf("unexpected match result for %q: %s", pattern, out)
+		}
+	}
+	check("READY", false, map[string]any{})
+	check("READY", false, map[string]any{"offset": j.Gap.End + 4})
+	// The newest 4*max_bytes window starts inside READY.
+	check("EADY", false, map[string]any{"offset": 0, "max_bytes": 2})
+	check("OK", true, map[string]any{"offset": j.Gap.End + 10})
+	write("READY\n")
+	check("READY", true, map[string]any{})
 }
 
 func TestBashHandoffRawBytes(t *testing.T) {

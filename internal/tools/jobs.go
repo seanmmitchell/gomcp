@@ -46,6 +46,7 @@ import (
 //	                                the last read returned
 //	<id>.expired  the time limit, once the job was stopped for passing it
 //	<id>.drain   group identity while inherited writers still own the pipe
+//	<id>.log.gap first complete line after an initially unterminated cut
 //	next       the next job id
 
 // jobMeta is a job's <id>.json.
@@ -331,12 +332,12 @@ func (m *jobManager) allocate(session string) (int, error) {
 }
 
 func (m *jobManager) save(j jobMeta) error {
-	return m.saveContext(context.Background(), j)
+	return m.saveWith(context.Background(), j, os.Rename)
 }
 
-func (m *jobManager) saveContext(ctx context.Context, j jobMeta) error {
+func (m *jobManager) saveWith(ctx context.Context, j jobMeta, rename func(string, string) error) error {
 	b, _ := json.MarshalIndent(j, "", "  ")
-	if err := writeAtomicContext(ctx, m.path(j.ID, ".json"), b); err != nil {
+	if err := writeAtomicWith(ctx, m.path(j.ID, ".json"), b, rename); err != nil {
 		return err
 	}
 	_ = os.Remove(m.path(j.ID, ".launch"))
@@ -954,7 +955,7 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 		if size != lastSize {
 			lastSize, lastGrown = size, now
 		}
-		if o.Until != nil && matchesJobWindow(o.Until, data, size-int64(len(data)), j.Gap) {
+		if o.Until != nil && matchesJobWindow(o.Until, data, size-int64(len(data)), logPath, j.Gap) {
 			matched = true
 		}
 		quiet := o.Until == nil && len(data) > 0 && now.Sub(lastGrown) >= settle
@@ -1117,6 +1118,10 @@ func writeAtomic(path string, data []byte) error {
 }
 
 func writeAtomicContext(ctx context.Context, path string, data []byte) error {
+	return writeAtomicWith(ctx, path, data, os.Rename)
+}
+
+func writeAtomicWith(ctx context.Context, path string, data []byte, rename func(string, string) error) error {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
@@ -1132,7 +1137,7 @@ func writeAtomicContext(ctx context.Context, path string, data []byte) error {
 			if err = ctx.Err(); err != nil {
 				break
 			}
-			if err = os.Rename(f.Name(), path); err == nil || try == 5 {
+			if err = rename(f.Name(), path); err == nil || try == 5 {
 				break
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -1449,7 +1454,7 @@ func (m *jobManager) removeFiles(id int) {
 	// Not while advanceMark writes the read mark, which it would leave behind.
 	m.marks.Lock()
 	defer m.marks.Unlock()
-	for _, ext := range []string{".log", ".logerr", ".exit", ".read", ".expired", ".ready", ".launch", ".reap", ".drain"} {
+	for _, ext := range []string{".log", ".log.gap", ".logerr", ".exit", ".read", ".expired", ".ready", ".launch", ".reap", ".drain"} {
 		_ = os.Remove(m.path(id, ext))
 	}
 	// writeAtomic's temporary files, left by a gomcp that died mid-write.
