@@ -2,16 +2,65 @@ package tools
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+// An inline shell can leave a child holding the log. Share deletion so
+// cleanup can unlink it even before the child closes its inherited handle.
+func openManagedLog(path string) (*os.File, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "create", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
+const groupPrefix = `Global\gomcp-`
+
+var openJobObject = windows.NewLazySystemDLL("kernel32.dll").NewProc("OpenJobObjectW")
+
+// A reconnected caller can still target the whole MSYS group. Verify that
+// the process identified by the job record is a member before stopping it.
+func signalJobGroup(j jobMeta, pid int, sig string) error {
+	if j.WindowsGroup == "" {
+		return signalGroup(pid, sig)
+	}
+	name, err := windows.UTF16PtrFromString(groupPrefix + j.WindowsGroup)
+	if err != nil {
+		return err
+	}
+	const queryAndTerminate = 0x0004 | 0x0008 // JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE
+	h, _, err := openJobObject.Call(queryAndTerminate, 0, uintptr(unsafe.Pointer(name)))
+	if h == 0 {
+		return err
+	}
+	job := windows.Handle(h)
+	defer windows.CloseHandle(job)
+	pids, err := jobProcesses(job)
+	if err != nil {
+		return err
+	}
+	if !slices.Contains(pids, uint32(pid)) {
+		return errors.New("shell no longer belongs to the recorded Windows job")
+	}
+	return stopStartupGroup(job)
+}
 
 // Start the session wrapper inside a private Windows job object. MSYS can
 // reparent helpers, so walking the shell's descendants after a failed
@@ -67,7 +116,13 @@ func startWindowsSession(cmd *exec.Cmd, log *os.File, foreground context.Context
 		return startedPipe{}, err
 	}
 	defer input.Close()
-	job, err := windows.CreateJobObject(nil, nil)
+	var group string
+	var name *uint16
+	if foreground != nil {
+		group = rand.Text()
+		name = windows.StringToUTF16Ptr(groupPrefix + group)
+	}
+	job, err := windows.CreateJobObject(nil, name)
 	if err != nil {
 		writer.Close()
 		return startedPipe{}, err
@@ -80,7 +135,7 @@ func startWindowsSession(cmd *exec.Cmd, log *os.File, foreground context.Context
 	}
 	windows.CloseHandle(proc.Thread)
 	p := startedPipe{
-		pid: int(proc.ProcessId), stdin: writer,
+		pid: int(proc.ProcessId), stdin: writer, windowsGroup: group,
 		wait: func() int {
 			defer windows.CloseHandle(proc.Process)
 			defer writer.Close()

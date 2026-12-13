@@ -49,12 +49,13 @@ import (
 
 // jobMeta is a job's <id>.json.
 type jobMeta struct {
-	ID      int    `json:"id"`
-	Title   string `json:"title,omitempty"`
-	Command string `json:"command"`
-	Cwd     string `json:"cwd"`
-	Backend string `json:"backend"` // tmux or pipe
-	Session string `json:"session,omitempty"`
+	ID           int    `json:"id"`
+	Title        string `json:"title,omitempty"`
+	Command      string `json:"command"`
+	Cwd          string `json:"cwd"`
+	Backend      string `json:"backend"`                 // tmux or pipe
+	WindowsGroup string `json:"windows_group,omitempty"` // Windows job object for a managed shell
+	Session      string `json:"session,omitempty"`
 	// Pane is the tmux pane the job's command runs in (e.g. %3). A person
 	// may split the window or open more; the job is this pane, not the
 	// active one. Empty in jobs started by older versions.
@@ -595,6 +596,7 @@ func (m *jobManager) trackPipe(j *jobMeta, p startedPipe, reaped chan struct{}) 
 type startedPipe struct {
 	published     func() // release ownership of exit status publication
 	pid           int
+	windowsGroup  string
 	stdin         io.WriteCloser
 	wait          func() int
 	finishStartup func(ready string) error
@@ -1257,7 +1259,7 @@ func (m *jobManager) kill(ctx context.Context, j jobMeta, sig string, remove boo
 // its shell handles HUP or execs the program that does.
 func (m *jobManager) signal(ctx context.Context, j jobMeta, pid int, sig string) (sent bool, err error) {
 	if j.Backend != "tmux" || sig != "HUP" {
-		return true, signalGroup(pid, sig)
+		return true, signalJobGroup(j, pid, sig)
 	}
 	pids, err := groupMembers(ctx, pid)
 	if err != nil {
@@ -1547,7 +1549,7 @@ func (m *jobManager) expire(ctx context.Context) []jobMeta {
 		} else {
 			marked = true
 		}
-		if err := signalGroup(st.PID, sig); err != nil {
+		if err := signalJobGroup(j, st.PID, sig); err != nil {
 			if marked {
 				_ = os.Remove(marker)
 			}
@@ -1582,7 +1584,7 @@ func (m *jobManager) expire(ctx context.Context) []jobMeta {
 				break
 			}
 			for _, j := range running {
-				_ = signalGroup(groups[j.ID], "KILL")
+				_ = signalJobGroup(j, groups[j.ID], "KILL")
 			}
 			killed, end = true, time.Now().Add(3*time.Second)
 		}

@@ -154,3 +154,62 @@ func TestBashYieldOverrides(t *testing.T) {
 	defer call(t, cs, "job_kill", map[string]any{"id": id, "signal": "KILL"})
 	contains(t, ok(t, cs, "job_output", map[string]any{"id": id, "wait": 2}), "running", "output wait expired after 2s", "(no new output)")
 }
+
+func TestBashYieldSmallBudget(t *testing.T) {
+	needShell(t)
+	cfg := Config{MaxOutput: 64, BashYieldAfter: 100 * time.Millisecond, Shell: []string{"bash", "-c"}}
+	cs := connect(t, cfg)
+	reply := ok(t, cs, "bash", map[string]any{"command": "sleep 5", "title": strings.Repeat("x", 100)})
+	if reply != "job 1" {
+		t.Fatalf("missing compact ID: %q", reply)
+	}
+	ok(t, cs, "job_kill", map[string]any{"id": 1})
+	cfg.MaxOutput = 4
+	if cfg.canYieldBash(time.Second) {
+		t.Fatal("automatic handoff with no room for a job ID")
+	}
+}
+
+// MSYS can reparent shell helpers. A reconnected job_kill must stop them
+// too, even if the shell itself has already acknowledged the signal.
+func TestBashYieldKillFromPeer(t *testing.T) {
+	needShell(t)
+	cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, BashYieldAfter: 200 * time.Millisecond}
+	dir := t.TempDir()
+	out := ok(t, connect(t, cfg), "bash", map[string]any{
+		"cwd": dir, "command": "bash -c 'echo ready > started; sleep 2; echo late > marker'; echo done",
+	})
+	contains(t, out, "background job")
+	waitFileHas(t, filepath.Join(dir, "started"), "ready")
+	other := connect(t, cfg)
+	id := jobID(t, out)
+	contains(t, ok(t, other, "job_kill", map[string]any{"id": id}), "sent SIGTERM")
+	time.Sleep(2200 * time.Millisecond)
+	if _, err := os.Stat(filepath.Join(dir, "marker")); !os.IsNotExist(err) {
+		t.Fatalf("nested shell survived job_kill: %v", err)
+	}
+}
+
+func TestBashInlineLogCleanup(t *testing.T) {
+	needShell(t)
+	cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}}
+	dir := t.TempDir()
+	out := ok(t, connect(t, cfg), "bash", map[string]any{
+		"cwd": dir, "command": "(sleep 1; echo done > marker) & echo inline",
+	})
+	contains(t, out, "inline", "[exit code 0]")
+	waitFileHas(t, filepath.Join(dir, "marker"), "done")
+	// The last inherited handle can take a moment to close on Windows.
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		logs, err := filepath.Glob(filepath.Join(cfg.DataDir, "jobs", "*.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(logs) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("orphaned inline logs: %v", logs)
+		}
+	}
+}

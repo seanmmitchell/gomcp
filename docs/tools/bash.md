@@ -24,7 +24,9 @@ By default a command still running after 10 seconds returns its job ID and expir
 The same process continues with its existing deadline, closed stdin and output log.
 This requires `job_list`, `job_output` and `job_kill`, an execution limit longer than
 the initial wait and a job maximum large enough for that limit. The server can adjust
-the wait with `--bash-yield-after` or disable it with `none`. A stateful shell that is
+the wait with `--bash-yield-after` or disable it with `none`. If the normal reply would
+be clipped, early handoff returns only `job <id>`. Output budgets below 23 bytes
+disable early handoff to reserve space for any job ID. A stateful shell that is
 still restoring its session must finish that step before handoff.
 
 Cancelling the original Bash call before handoff stops the command. Once handed off,

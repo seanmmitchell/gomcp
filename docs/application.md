@@ -105,7 +105,9 @@ For [Bash](tools/bash.md), `--bash-yield-after` (`GOMCP_BASH_YIELD_AFTER`, defau
 `none` to disable) controls the initial wait. Early handoff uses the same process and log
 and preserves the execution deadline, including any configured extension. It applies when
 `background_on_timeout` is omitted or null, the timeout exceeds the wait and fits the job
-maximum, and `job_list`, `job_output` and `job_kill` are enabled. An explicit boolean keeps
+maximum, `--max-output` is at least 23 bytes, and `job_list`, `job_output` and
+`job_kill` are enabled. A short output budget can reduce the reply to the job ID.
+An explicit boolean keeps
 the call in the foreground until completion or its execution timeout. Native tools keep
 their own wait and handoff policies.
 

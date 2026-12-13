@@ -19,7 +19,8 @@ const DefaultBashYieldAfter = 10 * time.Second
 // Only detach automatically when the client can recover, read and stop
 // the job. Never shorten a command to fit a smaller background job cap.
 func (cfg Config) canYieldBash(timeout time.Duration) bool {
-	return cfg.BashYieldAfter > 0 && cfg.BashYieldAfter < timeout &&
+	return cfg.MaxOutput >= len("job 9223372036854775807") &&
+		cfg.BashYieldAfter > 0 && cfg.BashYieldAfter < timeout &&
 		(cfg.JobMaxTimeout <= 0 || timeout <= cfg.JobMaxTimeout) &&
 		!slices.Contains(cfg.Disabled, "job_list") && !slices.Contains(cfg.Disabled, "job_output") &&
 		!slices.Contains(cfg.Disabled, "job_kill")
@@ -90,7 +91,7 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 			m.removeFiles(id)
 		}
 	}()
-	log, err := os.OpenFile(m.path(id, ".log"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	log, err := openManagedLog(m.path(id, ".log"))
 	if err != nil {
 		return result{}, err
 	}
@@ -147,7 +148,7 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 		_ = publishing.Close()
 		return result{}, err
 	}
-	j := jobMeta{ID: id, AgentSession: session.ID, Backend: "pipe", PID: p.pid,
+	j := jobMeta{ID: id, AgentSession: session.ID, Backend: "pipe", PID: p.pid, WindowsGroup: p.windowsGroup,
 		Command: h.command, Title: cleanJobTitle(h.title), Cwd: o.Dir, Started: start}
 	if h.limit > 0 {
 		deadline := start.Add(h.limit)

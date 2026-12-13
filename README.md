@@ -291,6 +291,7 @@ stop the work. Check `audit_log` for the original call before retrying.
 
 Set `--bash-yield-after` or `GOMCP_BASH_YIELD_AFTER` to change the initial wait, or use
 `none` to disable early handoff. It requires `job_list`, `job_output` and `job_kill`,
+an output budget of at least 23 bytes for a complete job ID,
 an execution timeout longer than the wait and a job maximum that covers that timeout.
 Passing `background_on_timeout` as either boolean waits for the execution deadline.
 Use `false` for a hard stop or `true` to request [extra time](#continue-a-foreground-command-at-its-timeout).
@@ -326,7 +327,8 @@ that it can confirm have finished, keeping the 50 most recent finished jobs at t
 
 Commands started with `background: true` default to seven days. Set `timeout` in seconds or use
 `-1` to request no limit. `--job-max-timeout` caps the total runtime. A shell-enabled `gomcp serve` checks for overdue jobs every minute.
-On Unix it sends TERM and escalates to KILL after ten seconds if needed. On Windows it tries
+On Unix it sends TERM and escalates to KILL after ten seconds if needed. On Windows it
+stops handed-off Git Bash commands through their Windows job object. For other jobs it tries
 to stop the process tree and falls back to stopping the parent if that fails.
 
 ### Continue a foreground command at its timeout

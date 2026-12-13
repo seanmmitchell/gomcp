@@ -14,8 +14,11 @@ Signal a job's process group and optionally discard the job record. Available wh
 ## Result and behavior
 
 Returns the signal action and observed state. A process can handle a signal and keep running.
-On Windows every supported signal requests forceful termination of the process tree. If that
-fails, gomcp attempts to stop the parent alone, so descendants can survive. A finished job
+On Windows every supported signal requests forceful termination. For a handed-off Git Bash
+command, gomcp checks that the shell belongs to its recorded Windows job object and
+terminates the group, including when a different client sends the request. For other jobs,
+gomcp tries to stop the process tree and falls back to the parent alone if that fails,
+so descendants can survive. A finished job
 can have its record and output removed without sending a signal.
 
 An invalid signal or unknown ID is an error. gomcp refuses to signal a process whose ownership
