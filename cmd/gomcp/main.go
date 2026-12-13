@@ -8,8 +8,8 @@
 //	gomcp token             print a random bearer token
 //	gomcp version           print the version
 //
-// Every serve flag can also be set with a GOMCP_* environment variable
-// (flags win); run `gomcp serve -h` for the list.
+// Serve flags override their environment variables. Run `gomcp serve -h`
+// for the list, including JOB_HANDOFF.
 package main
 
 import (
@@ -111,7 +111,7 @@ Usage:
   gomcp token             print a random bearer token for --token-file
   gomcp version           print the version
 
-Run "gomcp serve -h" for the serve flags and their GOMCP_* variables.
+Run "gomcp serve -h" for the serve flags and their environment variables.
 `)
 }
 
@@ -126,7 +126,7 @@ type options struct {
 	auditRequired, auditAllHosts, auditLogDetails              bool
 	maxOutput                                                  int
 	defaultTimeout, maxTimeout                                 time.Duration
-	bashYieldAfter                                             time.Duration
+	jobHandoff                                                 time.Duration
 	waitTimeout, waitMaxTimeout                                time.Duration
 	jobTimeout, jobMaxTimeout                                  time.Duration
 	sessionIdle                                                time.Duration
@@ -177,7 +177,7 @@ func (f durationFlag) Set(s string) error {
 	return nil
 }
 
-// checkEnv fails on a bad GOMCP_* duration or boolean whose flag was not
+// checkEnv fails on a bad duration or boolean whose flag was not
 // given on the command line, which would replace it.
 func (s *state) checkEnv(fs *flag.FlagSet) error {
 	set := map[string]bool{}
@@ -211,7 +211,7 @@ type state struct {
 	auditDB, auditDSN, auditDSNFile, auditRetain string
 	auditOutput                                  int
 	auditMigrate                                 bool
-	// envErrs are bad GOMCP_* duration and boolean values, by flag name:
+	// envErrs are bad duration and boolean environment values, by flag name:
 	// an error unless the flag is given on the command line (see checkEnv).
 	// envWarns are bad booleans that are only warned about (envWarnings).
 	envErrs  map[string]error
@@ -291,7 +291,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	boolean(&o.auditAllHosts, "audit-log-all-hosts", "GOMCP_AUDIT_LOG_ALL_HOSTS", false, "let audit_log show the calls of every host sharing the audit database, not only this host's")
 	boolean(&o.auditLogDetails, "audit-log-details", "GOMCP_AUDIT_LOG_DETAILS", false, "let audit_log show the output, errors and arguments of every call on a server without bash (--read-only), which withholds them by default, and let its file tools open the data directory and audit database")
 	fs.IntVar(&o.maxOutput, "max-output", envInt("GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
-	// Durations take days too (7d). A bad GOMCP_* value is an error (checkEnv).
+	// Durations take days too (7d). A bad environment value is an error (checkEnv).
 	dur := func(p *time.Duration, flagName, env string, def time.Duration, none bool, help string) {
 		*p = def
 		f := durationFlag{p: p, none: none}
@@ -304,7 +304,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 		fs.Var(f, flagName, help+" ("+env+")")
 	}
 	dur(&o.defaultTimeout, "timeout", "GOMCP_TIMEOUT", 15*time.Minute, false, "default bash timeout")
-	dur(&o.bashYieldAfter, "bash-yield-after", "GOMCP_BASH_YIELD_AFTER", tools.DefaultBashYieldAfter, true, "return a job ID after this much foreground Bash execution without extending the deadline (none disables early handoff)")
+	dur(&o.jobHandoff, "job-handoff", "JOB_HANDOFF", tools.DefaultJobHandoff, true, "return a job ID after this much foreground Bash execution without extending the deadline (none disables early handoff)")
 	boolean(&o.backgroundOnTimeout, "background-on-timeout", "GOMCP_BACKGROUND_ON_TIMEOUT", false, "by default continue eligible foreground Bash and native tool calls as jobs when their timeout expires")
 	dur(&o.maxTimeout, "max-timeout", "GOMCP_MAX_TIMEOUT", 24*time.Hour, false, "longest bash timeout a call may ask for")
 	dur(&o.waitTimeout, "wait-timeout", "GOMCP_WAIT_TIMEOUT", time.Minute, false, "default wait_for timeout")
@@ -319,7 +319,7 @@ func (o *options) toolsConfig(log *slog.Logger) tools.Config {
 	return tools.Config{
 		MaxOutput:           o.maxOutput,
 		DefaultTimeout:      o.defaultTimeout,
-		BashYieldAfter:      o.bashYieldAfter,
+		JobHandoff:          o.jobHandoff,
 		BackgroundOnTimeout: o.backgroundOnTimeout,
 		MaxTimeout:          o.maxTimeout,
 		WaitTimeout:         o.waitTimeout,

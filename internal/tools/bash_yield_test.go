@@ -120,7 +120,7 @@ func TestBashYieldDuringStartup(t *testing.T) {
 	needShell(t)
 	cfg := statefulConfig(t)
 	cfg.Shell = []string{"bash", "-c"}
-	cfg.BashYieldAfter = 100 * time.Millisecond
+	cfg.JobHandoff = 100 * time.Millisecond
 	cs := connect(t, cfg)
 	s := startSession(t, cs, "slow startup")
 	profile := filepath.Join(t.TempDir(), "profile")
@@ -140,12 +140,12 @@ func TestBashYieldDeadline(t *testing.T) {
 	cs := connect(t, Config{Shell: []string{"bash", "-c"}})
 	contains(t, ok(t, cs, "bash", map[string]any{"command": "echo fast; exit 3"}), "fast", "[exit code 3]")
 	contains(t, ok(t, cs, "job_list", nil), "no background jobs")
-	out := ok(t, cs, "bash", map[string]any{"command": "echo started; sleep 30", "timeout": 12})
-	contains(t, out, "still running after 10s as background job", "expires at", "job_output", "job_kill")
+	out := ok(t, cs, "bash", map[string]any{"command": "echo started; sleep 30", "timeout": 17})
+	contains(t, out, "still running after 15s as background job", "expires at", "job_output", "job_kill")
 	id := jobID(t, out)
 	defer call(t, cs, "job_kill", map[string]any{"id": id, "signal": "KILL"})
 	final := ok(t, cs, "job_output", map[string]any{"id": id, "wait": 8, "wait_for": "never"})
-	contains(t, final, "started", "stopped at its time limit of 12s")
+	contains(t, final, "started", "stopped at its time limit of 17s")
 	if strings.Contains(final, "output wait expired") {
 		t.Fatal(final)
 	}
@@ -155,7 +155,7 @@ func TestBashYieldResume(t *testing.T) {
 	needShell(t)
 	cfg := statefulConfig(t)
 	cfg.Shell = []string{"bash", "-c"}
-	cfg.BashYieldAfter = 200 * time.Millisecond
+	cfg.JobHandoff = 200 * time.Millisecond
 	cs := connect(t, cfg)
 	s := startSession(t, cs, "recover a build")
 	out := ok(t, cs, "bash", map[string]any{
@@ -197,8 +197,8 @@ func TestBashYieldResume(t *testing.T) {
 
 func TestBashYieldPolicy(t *testing.T) {
 	cfg := Config{}.withDefaults()
-	contains(t, Instructions(Host{}, cfg, ""), "job ID after 10s", "Cancelling job_output", "job_list")
-	if cfg.canYieldBash(10*time.Second) || !cfg.canYieldBash(11*time.Second) {
+	contains(t, Instructions(Host{}, cfg, ""), "job ID after 15s", "Cancelling job_output", "job_list")
+	if cfg.canYieldBash(15*time.Second) || !cfg.canYieldBash(16*time.Second) {
 		t.Fatal("only yield before the execution timeout")
 	}
 	for _, name := range []string{"job_output", "job_list", "job_kill"} {
@@ -212,7 +212,7 @@ func TestBashYieldPolicy(t *testing.T) {
 	if cfg.canYieldBash(2*time.Minute) || !cfg.canYieldBash(time.Minute) {
 		t.Fatal("early handoff must fit the job cap")
 	}
-	cfg.BashYieldAfter = -1
+	cfg.JobHandoff = -1
 	if cfg.canYieldBash(time.Minute) || strings.Contains(Instructions(Host{}, cfg, ""), "job ID after") {
 		t.Fatal("offered disabled handoff")
 	}
@@ -221,7 +221,7 @@ func TestBashYieldPolicy(t *testing.T) {
 func TestBashYieldLog(t *testing.T) {
 	needShell(t)
 	dir := t.TempDir()
-	cfg := Config{DataDir: t.TempDir(), MaxOutput: 1024, Shell: []string{"bash", "-c"}, BashYieldAfter: time.Second}
+	cfg := Config{DataDir: t.TempDir(), MaxOutput: 1024, Shell: []string{"bash", "-c"}, JobHandoff: time.Second}
 	cs := connect(t, cfg)
 	out := ok(t, cs, "bash", map[string]any{
 		"cwd":     dir,
@@ -244,7 +244,7 @@ func TestBashYieldLog(t *testing.T) {
 
 func TestBashYieldOverrides(t *testing.T) {
 	needShell(t)
-	cfg := Config{Shell: []string{"bash", "-c"}, BashYieldAfter: 100 * time.Millisecond,
+	cfg := Config{Shell: []string{"bash", "-c"}, JobHandoff: 100 * time.Millisecond,
 		BackgroundOnTimeout: true, JobMaxTimeout: time.Minute}
 	cs := connect(t, cfg)
 	args := map[string]any{"command": "sleep 10", "timeout": 1, "background_on_timeout": false}
@@ -264,7 +264,7 @@ func TestBashYieldOverrides(t *testing.T) {
 func TestBashYieldSmallBudget(t *testing.T) {
 	needShell(t)
 	dir := t.TempDir()
-	cfg := Config{DataDir: t.TempDir(), MaxOutput: 64, BashYieldAfter: 100 * time.Millisecond, Shell: []string{"bash", "-c"}}
+	cfg := Config{DataDir: t.TempDir(), MaxOutput: 64, JobHandoff: 100 * time.Millisecond, Shell: []string{"bash", "-c"}}
 	cs := connect(t, cfg)
 	reply := ok(t, cs, "bash", map[string]any{"cwd": dir, "command": "while [ ! -f release ]; do sleep 0.1; done; echo finished; exit 7", "title": strings.Repeat("x", 100)})
 	defer call(t, cs, "job_kill", map[string]any{"id": 1, "signal": "KILL"})
@@ -293,7 +293,7 @@ func TestBashYieldSmallBudget(t *testing.T) {
 // too, even if the shell itself has already acknowledged the signal.
 func TestBashYieldKillFromPeer(t *testing.T) {
 	needShell(t)
-	cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, BashYieldAfter: 200 * time.Millisecond}
+	cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, JobHandoff: 200 * time.Millisecond}
 	dir := t.TempDir()
 	out := ok(t, connect(t, cfg), "bash", map[string]any{
 		"cwd": dir, "command": "bash -c 'echo ready > started; sleep 2; echo late > marker'; echo done",

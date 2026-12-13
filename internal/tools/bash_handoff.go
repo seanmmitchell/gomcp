@@ -13,14 +13,14 @@ import (
 	"github.com/gofrs/flock"
 )
 
-// DefaultBashYieldAfter limits the first wait, not the command's runtime.
-const DefaultBashYieldAfter = 10 * time.Second
+// DefaultJobHandoff bounds the initial wait for a foreground Bash command.
+const DefaultJobHandoff = 15 * time.Second
 
 // Only detach automatically when the client can recover, read and stop
 // the job. Never shorten a command to fit a smaller background job cap.
 func (cfg Config) canYieldBash(timeout time.Duration) bool {
 	return cfg.MaxOutput >= len("job 9223372036854775807") &&
-		cfg.BashYieldAfter > 0 && cfg.BashYieldAfter < timeout &&
+		cfg.JobHandoff > 0 && cfg.JobHandoff < timeout &&
 		(cfg.JobMaxTimeout <= 0 || timeout <= cfg.JobMaxTimeout) &&
 		!slices.Contains(cfg.Disabled, "job_list") && !slices.Contains(cfg.Disabled, "job_output") &&
 		!slices.Contains(cfg.Disabled, "job_kill")
@@ -34,7 +34,7 @@ func handoffHelp(cfg Config) string {
 	}
 	if cfg.canYieldBash(longest) {
 		early = fmt.Sprintf("Omit background_on_timeout for a job ID after %s if Bash is still running and its timeout fits the job limit. "+
-			"The deadline stays the same and stdin stays closed. Cancelling Bash before handoff stops it. Cancelling job_output leaves the job running. Recover its ID with job_list. ", FormatDuration(cfg.BashYieldAfter))
+			"The deadline stays the same and stdin stays closed. Cancelling Bash before handoff stops it. Cancelling job_output leaves the job running. Recover its ID with job_list. ", FormatDuration(cfg.JobHandoff))
 	}
 	return early + fmt.Sprintf("Set background_on_timeout explicitly to wait until the execution timeout and then stop (false) or continue as a job (true). The default for extending the timeout is %t. "+
 		"For foreground limits under 8h, 1d or 3d it grants another 1d, 3d or 7d respectively, subject to the server's job maximum. "+

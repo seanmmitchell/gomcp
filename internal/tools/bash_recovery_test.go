@@ -39,7 +39,7 @@ func TestBashCancelAtPublication(t *testing.T) {
 }
 
 func testCancelAtPublication(t *testing.T, mode string) {
-	cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, BashYieldAfter: 300 * time.Millisecond}
+	cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, JobHandoff: 300 * time.Millisecond}
 	e := NewExecutor(cfg)
 	m := e.r.jobs
 	ctx, cancel := context.WithCancel(t.Context())
@@ -90,7 +90,7 @@ func TestBashCloseAfterRestore(t *testing.T) {
 	needShell(t)
 	cfg := statefulConfig(t)
 	cfg.Shell = []string{"bash", "-c"}
-	cfg.BashYieldAfter = time.Second
+	cfg.JobHandoff = time.Second
 	cs := connect(t, cfg)
 	s := startSession(t, cs, "closing session")
 	peer := connect(t, cfg)
@@ -125,7 +125,7 @@ func TestBashDrainAfterHandoff(t *testing.T) {
 		{"kill", 10, true}, {"deadline", 5, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, BashYieldAfter: 200 * time.Millisecond}
+			cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, JobHandoff: 200 * time.Millisecond}
 			cs, peer := connect(t, cfg), connect(t, cfg)
 			dir := t.TempDir()
 			// Start the writer after handoff. It inherits the log pipe past shell exit.
@@ -153,7 +153,7 @@ func TestBashDrainAfterHandoff(t *testing.T) {
 
 func TestBashHandoffLogGap(t *testing.T) {
 	needShell(t)
-	cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, BashYieldAfter: 500 * time.Millisecond, MaxOutput: 256}
+	cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, JobHandoff: 500 * time.Millisecond, MaxOutput: 256}
 	cs := connect(t, cfg)
 	// The saved prefix ends in READY and the suffix starts with FALSE.
 	// Neither is a line of its own.
@@ -234,7 +234,7 @@ func TestBashHandoffRawBytes(t *testing.T) {
 		{"utf8", "\\317", "\\200", "π", 256},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, BashYieldAfter: 500 * time.Millisecond, MaxOutput: test.limit}
+			cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, JobHandoff: 500 * time.Millisecond, MaxOutput: test.limit}
 			cs := connect(t, cfg)
 			dir := t.TempDir()
 			cmd := "printf '" + test.first + "'; while [ ! -f release ]; do sleep 0.05; done; printf '" + test.second + "'"

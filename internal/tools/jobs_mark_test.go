@@ -113,7 +113,7 @@ func TestCompactInputWait(t *testing.T) {
 
 func TestCompactWaitKeepsUnread(t *testing.T) {
 	needShell(t)
-	cfg := Config{MaxOutput: 23, DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, BashYieldAfter: 100 * time.Millisecond}
+	cfg := Config{MaxOutput: 23, DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, JobHandoff: 100 * time.Millisecond}
 	cs := connect(t, cfg)
 	out := ok(t, cs, "bash", map[string]any{"command": "echo IMPORTANT; sleep 10"})
 	id := jobID(t, out)

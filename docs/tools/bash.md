@@ -20,7 +20,7 @@ An inline result combines stdout and stderr and ends with the numeric exit code 
 notice. A command that exits nonzero still returns a normal shell result. An empty command or
 a shell that cannot be started produces a tool error. Foreground stdin is closed.
 
-By default a command still running after 10 seconds returns its job ID and expiry.
+By default a command still running after 15 seconds returns its job ID and expiry.
 The same process continues with its existing deadline and closed stdin.
 With automatic early handoff or a hard stop, the command stays private during
 the initial wait and uses a bounded output buffer.
@@ -31,13 +31,13 @@ inline creates no job and leaves older job records alone. If the shell exits
 before handoff, gomcp allows up to three seconds for inherited stdout and stderr
 writers to finish.
 Stop and the execution deadline still apply to the process group during that wait,
-even for commands with a timeout of 10 seconds or less.
+even for commands with a timeout of 15 seconds or less.
 After automatic handoff, gomcp continues reading the pipe until EOF or the
 execution deadline. Use `job_kill` to stop remaining writers in the group.
 
 Early handoff requires `job_list`, `job_output` and `job_kill`, an execution limit longer than
 the initial wait and a job maximum large enough for that limit. The server can adjust
-the wait with `--bash-yield-after` or disable it with `none`. If the normal reply would
+the wait with `JOB_HANDOFF` or `--job-handoff`, or disable it with `none`. If the normal reply would
 be clipped, early handoff returns only `job <id>`. Output budgets below 23 bytes
 disable early handoff to reserve space for any job ID. A stateful shell that is
 still restoring its session must finish that step before handoff.

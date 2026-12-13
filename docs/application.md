@@ -15,7 +15,7 @@ account running gomcp determines which files, processes and services its clients
 | `gomcp audit` and `gomcp audit migrate` | Query recorded calls or create and upgrade the audit schema with the configured database credentials. |
 | `gomcp token` and `gomcp version` | Print a random 256-bit bearer token or the build version. |
 
-Serve flags override their corresponding `GOMCP_*` variables. `gomcp serve -h` lists the flags,
+Serve flags override their environment variables, including `JOB_HANDOFF`. `gomcp serve -h` lists the flags,
 environment equivalents and defaults. Linux provides the full set of host inspections. Other
 platforms advertise the configured tools but may return a partial report, use a fallback helper,
 or report an unsupported operation. [Installation and configuration](../README.md#configuration)
@@ -23,7 +23,7 @@ or report an unsupported operation. [Installation and configuration](../README.m
 On systemd 247 and later, `deploy/install.sh` enables the `audit-dsn` credential in both the
 transport and call-worker units when `/etc/gomcp/audit-dsn` exists. It regenerates these units
 from the shipped templates on installation and upgrade. The transport and execution
-worker must agree on tool settings. A worker from before `--bash-yield-after` rejects
+worker must agree on tool settings. A worker from before `--job-handoff` rejects
 forwarded calls from the updated transport even with default settings. Follow the
 [systemd upgrade steps](../README.md#systemd-installation-and-upgrades) to let jobs
 finish and update both services together.
@@ -100,12 +100,12 @@ idle limit is seven days and is enforced while a stateful server uses that direc
 
 | Call type | What the client receives |
 | --- | --- |
-| Foreground shell | Combined output and exit code, a job ID after a 10-second initial wait, or a timeout notice. The default execution deadline is 15 minutes, capped at 24 hours. |
+| Foreground shell | Combined output and exit code, a job ID after a 15-second initial wait, or a timeout notice. The default execution deadline is 15 minutes, capped at 24 hours. |
 | Immediate background job | A job ID. Windows runs shell jobs with pipes. Unix can also use tmux. Native background tools publish their result at completion. |
 | Foreground call with timeout handoff | A completed inline result if it finishes in time, otherwise a job ID when an extension is allowed. A handed-off shell command keeps its original closed stdin and uses pipes. |
 | Condition wait | Elapsed time and the observation that satisfied the condition, or a tool error at timeout. Monitoring a job with `wait_for` leaves that job running if the wait expires. |
 
-For [Bash](tools/bash.md), `--bash-yield-after` (`GOMCP_BASH_YIELD_AFTER`, default `10s`,
+For [Bash](tools/bash.md), `--job-handoff` (`JOB_HANDOFF`, default `15s`,
 `none` to disable) controls the initial wait. Early handoff uses the same process
 and preserves the execution deadline, including any configured extension. It applies when
 `background_on_timeout` is omitted or null, the timeout exceeds the wait and fits the job

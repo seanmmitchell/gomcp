@@ -93,7 +93,7 @@ func (r *registry) addBash() {
 		// Explicit true and false retain their original wait-until-timeout
 		// semantics. An early return alone never buys more execution time.
 		if in.BackgroundOnTimeout == nil && r.cfg.canYieldBash(timeout) {
-			handoff.yieldAfter = r.cfg.BashYieldAfter
+			handoff.yieldAfter = r.cfg.JobHandoff
 		}
 		// A hard stop owns the entire group even on calls too short to
 		// yield. Only a wait-until-timeout extension logs from launch.

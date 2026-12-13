@@ -17,19 +17,20 @@ func TestTimeoutFlags(t *testing.T) {
 		return o, o.checkEnv(fs)
 	}
 
+	t.Setenv("JOB_HANDOFF", "")
 	o, err := parse()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := o.toolsConfig(nil)
-	if cfg.BackgroundOnTimeout || cfg.BashYieldAfter != 10*time.Second || cfg.DefaultTimeout != 15*time.Minute || cfg.MaxTimeout != 24*time.Hour ||
+	if cfg.BackgroundOnTimeout || cfg.JobHandoff != 15*time.Second || cfg.DefaultTimeout != 15*time.Minute || cfg.MaxTimeout != 24*time.Hour ||
 		cfg.WaitTimeout != time.Minute || cfg.WaitMaxTimeout != 2*time.Hour ||
 		cfg.JobTimeout != 7*24*time.Hour || cfg.JobMaxTimeout >= 0 {
 		t.Errorf("defaults: %+v", cfg)
 	}
 
 	t.Setenv("GOMCP_TIMEOUT", "20m")
-	t.Setenv("GOMCP_BASH_YIELD_AFTER", "5s")
+	t.Setenv("JOB_HANDOFF", "5s")
 	t.Setenv("GOMCP_BACKGROUND_ON_TIMEOUT", "true")
 	t.Setenv("GOMCP_WAIT_MAX_TIMEOUT", "3h")
 	t.Setenv("GOMCP_JOB_TIMEOUT", "none")
@@ -39,7 +40,7 @@ func TestTimeoutFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg = o.toolsConfig(nil)
-	if !cfg.BackgroundOnTimeout || cfg.BashYieldAfter != 5*time.Second || cfg.DefaultTimeout != 20*time.Minute || cfg.MaxTimeout != 48*time.Hour ||
+	if !cfg.BackgroundOnTimeout || cfg.JobHandoff != 5*time.Second || cfg.DefaultTimeout != 20*time.Minute || cfg.MaxTimeout != 48*time.Hour ||
 		cfg.WaitTimeout != 90*time.Second || cfg.WaitMaxTimeout != 3*time.Hour ||
 		cfg.JobTimeout >= 0 || cfg.JobMaxTimeout != 30*24*time.Hour {
 		t.Errorf("from env and flags: %+v", cfg)
@@ -50,9 +51,21 @@ func TestTimeoutFlags(t *testing.T) {
 	if o, err = parse("--background-on-timeout=false"); err != nil || o.toolsConfig(nil).BackgroundOnTimeout {
 		t.Errorf("flag did not override the handoff default: %v", err)
 	}
-	if o, err = parse("--bash-yield-after", "none"); err != nil || o.toolsConfig(nil).BashYieldAfter >= 0 {
+	if o, err = parse("--job-handoff", "none"); err != nil || o.toolsConfig(nil).JobHandoff >= 0 {
 		t.Errorf("flag did not disable early handoff: %v", err)
 	}
+	t.Setenv("JOB_HANDOFF", "none")
+	if o, err = parse(); err != nil || o.toolsConfig(nil).JobHandoff >= 0 {
+		t.Errorf("JOB_HANDOFF=none did not disable early handoff: %v", err)
+	}
+	t.Setenv("JOB_HANDOFF", "invalid")
+	if _, err = parse(); err == nil || !strings.Contains(err.Error(), "JOB_HANDOFF") {
+		t.Errorf("bad JOB_HANDOFF: %v", err)
+	}
+	if o, err = parse("--job-handoff", "750ms"); err != nil || o.toolsConfig(nil).JobHandoff != 750*time.Millisecond {
+		t.Errorf("flag did not replace bad JOB_HANDOFF: %v", err)
+	}
+	t.Setenv("JOB_HANDOFF", "")
 
 	// Bad values: an error, from a flag or from the environment, unless
 	// a flag replaces the bad variable.

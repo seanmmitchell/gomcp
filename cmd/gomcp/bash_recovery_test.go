@@ -19,7 +19,8 @@ func TestBashDisconnectBeforeHandoffWithoutAudit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	dir, work := privateDir(t), privateDir(t)
-	cs, proc := restartClient(t, ctx, "--data-dir", dir, "--shell", "bash -c", "--audit-required=false", "--audit-db", "off", "--bash-yield-after", "10s")
+	t.Setenv("JOB_HANDOFF", "")
+	cs, proc := restartClient(t, ctx, "--data-dir", dir, "--shell", "bash -c", "--audit-required=false", "--audit-db", "off")
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -48,12 +49,13 @@ func TestBashHandoffWithoutAudit(t *testing.T) {
 		t.Skip("requires bash")
 	}
 	t.Setenv("GOMCP_CALL_SOCKET", "")
+	t.Setenv("JOB_HANDOFF", "300ms")
 	for _, mode := range []string{"automatic", "explicit"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 			defer cancel()
 			dir, work := privateDir(t), privateDir(t)
-			args := []string{"--data-dir", dir, "--shell", "bash -c", "--audit-required=false", "--audit-db", "off", "--job-backend", "pipe", "--bash-yield-after", "300ms"}
+			args := []string{"--data-dir", dir, "--shell", "bash -c", "--audit-required=false", "--audit-db", "off", "--job-backend", "pipe"}
 			cs, _ := restartClient(t, ctx, args...)
 			in := map[string]any{"cwd": work, "command": "echo live; for ((i=0; i<80; ++i)); do [ -f release ] && break; sleep .1; done; echo complete", "timeout": 12}
 			if mode == "explicit" {

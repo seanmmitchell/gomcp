@@ -20,7 +20,7 @@ func TestBashStopChildren(t *testing.T) {
 		name, command string
 		timeout       int
 	}{
-		{"at-yield", nested, 10},
+		{"at-yield", nested, 15},
 		{"hard-timeout", nested, 1},
 		{"draining", draining, 30},
 		{"drain-timeout", draining, 1},
@@ -73,14 +73,14 @@ func checkChildStopped(t *testing.T, dir string, shell []string, command string,
 
 func TestBashYieldFractionalCap(t *testing.T) {
 	needShell(t)
-	cs := connect(t, Config{Shell: []string{"bash", "-c"}, BashYieldAfter: 1200 * time.Millisecond, MaxTimeout: 1500 * time.Millisecond})
+	cs := connect(t, Config{Shell: []string{"bash", "-c"}, JobHandoff: 1200 * time.Millisecond, MaxTimeout: 1500 * time.Millisecond})
 	out := ok(t, cs, "bash", map[string]any{"command": "sleep 4", "timeout": 1})
 	contains(t, out, "stopped after 1s timeout")
 }
 
 func TestBashYieldFractionalLimit(t *testing.T) {
 	needShell(t)
-	cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, BashYieldAfter: 100 * time.Millisecond, DefaultTimeout: 450 * time.Millisecond}
+	cfg := Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, JobHandoff: 100 * time.Millisecond, DefaultTimeout: 450 * time.Millisecond}
 	cs := connect(t, cfg)
 	out := ok(t, cs, "bash", map[string]any{"command": "sleep 5"})
 	contains(t, out, "background job")
@@ -99,7 +99,7 @@ func TestBashYieldExtendedStartup(t *testing.T) {
 	cfg := statefulConfig(t)
 	cfg.Shell = []string{"bash", "-c"}
 	cfg.BackgroundOnTimeout = true
-	cfg.BashYieldAfter = 100 * time.Millisecond
+	cfg.JobHandoff = 100 * time.Millisecond
 	cfg.JobMaxTimeout = 2 * time.Second
 	cs := connect(t, cfg)
 	s := startSession(t, cs, "extended startup")
