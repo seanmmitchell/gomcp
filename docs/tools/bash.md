@@ -8,17 +8,28 @@ Execute a command as the service account using the configured shell. Available i
 | --- | --- | --- | --- |
 | `command` | string | Yes | Nonempty command string passed to the configured shell. |
 | `cwd` | string | No | Working directory for this call. Defaults to the session directory or service user's home. |
-| `timeout` | integer | No | Seconds before a foreground stop or handoff (default 900, cap 86,400). For an immediate job the default is seven days. Use `-1` to request no job limit, subject to server policy. |
+| `timeout` | integer | No | Execution limit in seconds from launch (default 900, cap 86,400). Early handoff preserves this deadline. For an immediate job the default is seven days. Use `-1` to request no job limit, subject to server policy. |
 | `title` | string | No | Short purpose to save if this call starts a job. Reuse it in `job_output` calls. Omit commands and secrets. |
 | `background` | boolean | No | Start a job immediately. Defaults to false. Use true for interactive input. |
-| `background_on_timeout` | boolean or null | No | Let eligible foreground work continue as a job at its deadline. Omit or pass null to use the server setting (default false). Requires `job_output`. |
+| `background_on_timeout` | boolean or null | No | Omit or pass null for automatic early handoff and the server's extension policy (default off). Either boolean waits for the execution timeout. False stops there, true requests an extension and requires `job_output`. |
 | `session` | string | Stateful only | An open ID from `session_start`. Omit this field in stateless mode. |
 
 ## Result and behavior
 
-Foreground calls combine stdout and stderr and end with the numeric exit code or a timeout
+An inline result combines stdout and stderr and ends with the numeric exit code or a timeout
 notice. A command that exits nonzero still returns a normal shell result. An empty command or
 a shell that cannot be started produces a tool error. Foreground stdin is closed.
+
+By default a command still running after 10 seconds returns its job ID and expiry.
+The same process continues with its existing deadline, closed stdin and output log.
+This requires `job_list`, `job_output` and `job_kill`, an execution limit longer than
+the initial wait and a job maximum large enough for that limit. The server can adjust
+the wait with `--bash-yield-after` or disable it with `none`. A stateful shell that is
+still restoring its session must finish that step before handoff.
+
+Cancelling the original Bash call before handoff stops the command. Once handed off,
+find it with `job_list`, read it with `job_output` and stop it with `job_kill`.
+An expired output wait leaves the job running.
 
 Immediate background execution returns a job ID and reads the initial output, advancing the
 job's shared cursor. Check this reply for any prompt before waiting for more output. An
@@ -31,7 +42,7 @@ when `bash`, `sh`, `dash` or `ash` takes the command through `-c` (for example, 
 With other shells, including `ksh`, directory and environment changes last for one call.
 For a supported shell, `cwd` overrides the directory for one foreground call while its
 exported variable changes can still carry over. Jobs started immediately or handed off
-at a timeout inherit the session's shell state and keep later changes to themselves.
+inherit the session's shell state and keep later changes to themselves.
 See [background jobs](../../README.md#background-jobs) for handoff tiers, process-group handling
 and job limits.
 

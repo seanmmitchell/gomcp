@@ -7,13 +7,35 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/gofrs/flock"
 )
 
+// DefaultBashYieldAfter limits the first wait, not the command's runtime.
+const DefaultBashYieldAfter = 10 * time.Second
+
+// Only detach automatically when the client can recover, read and stop
+// the job. Never shorten a command to fit a smaller background job cap.
+func (cfg Config) canYieldBash(timeout time.Duration) bool {
+	return cfg.BashYieldAfter > 0 && cfg.BashYieldAfter < timeout &&
+		(cfg.JobMaxTimeout <= 0 || timeout <= cfg.JobMaxTimeout) &&
+		!slices.Contains(cfg.Disabled, "job_list") && !slices.Contains(cfg.Disabled, "job_output") &&
+		!slices.Contains(cfg.Disabled, "job_kill")
+}
+
 func handoffHelp(cfg Config) string {
-	return fmt.Sprintf("Set background_on_timeout to continue a foreground command as a job at its timeout (default %t). "+
+	var early string
+	longest := cfg.MaxTimeout
+	if cfg.JobMaxTimeout > 0 {
+		longest = min(longest, cfg.JobMaxTimeout)
+	}
+	if cfg.canYieldBash(longest) {
+		early = fmt.Sprintf("Omit background_on_timeout for a job ID after %s if Bash is still running and its timeout fits the job limit. "+
+			"The deadline stays the same and stdin stays closed. Cancelling Bash before handoff stops it. Cancelling job_output leaves the job running. Recover its ID with job_list. ", FormatDuration(cfg.BashYieldAfter))
+	}
+	return early + fmt.Sprintf("Set background_on_timeout explicitly to wait until the execution timeout and then stop (false) or continue as a job (true). The default for extending the timeout is %t. "+
 		"For foreground limits under 8h, 1d or 3d it grants another 1d, 3d or 7d respectively, subject to the server's job maximum. "+
 		"At 3d and above or if the cap leaves no extra time, the command stops.", cfg.BackgroundOnTimeout)
 }
@@ -45,6 +67,7 @@ type managedCommand struct {
 	command    string
 	title      string
 	limit      time.Duration
+	yieldAfter time.Duration // initial wait for Bash, if shorter than the execution timeout
 	background bool
 	input      func(ready string) (io.Reader, error) // private native worker request
 	waitCursor bool
@@ -93,8 +116,17 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 	}
 
 	// Only a live foreground call may stop this process on cancellation.
-	// After handoff the existing job manager owns it and enforces its expiry.
-	processCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+	// Preserve the original hard stop across an early handoff. The job
+	// manager's periodic expiry sweep alone could miss a short deadline.
+	start := time.Now().UTC()
+	processCtx := context.WithoutCancel(ctx)
+	var stop context.CancelFunc
+	hardDeadline := h.yieldAfter > 0 && h.limit == o.Timeout
+	if hardDeadline {
+		processCtx, stop = context.WithDeadline(processCtx, start.Add(h.limit))
+	} else {
+		processCtx, stop = context.WithCancel(processCtx)
+	}
 	cmd := exec.CommandContext(processCtx, name, args...)
 	cmd.Dir, cmd.Env = o.Dir, o.Env
 	cmd.Stdin = input
@@ -109,54 +141,71 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 		release, err = stopProcessGroup(cmd, killGrace)
 		return err
 	}
-	start := time.Now().UTC()
-	if err := cmd.Start(); err != nil {
+	p, err := m.startManagedPipe(processCtx, cmd, log)
+	if err != nil {
 		stop()
 		_ = publishing.Close()
 		return result{}, err
 	}
-	j := jobMeta{ID: id, AgentSession: session.ID, Backend: "pipe", PID: cmd.Process.Pid,
+	j := jobMeta{ID: id, AgentSession: session.ID, Backend: "pipe", PID: p.pid,
 		Command: h.command, Title: cleanJobTitle(h.title), Cwd: o.Dir, Started: start}
 	if h.limit > 0 {
 		deadline := start.Add(h.limit)
 		j.Deadline = &deadline
 	}
 	done := make(chan struct{})
+	var exitCode int
+	var timedOut bool
 	m.trackPipe(&j, startedPipe{published: func() { _ = publishing.Close() }, wait: func() int {
-		_ = cmd.Wait()
+		exitCode = p.wait()
 		release()
 		stop()
-		return cmd.ProcessState.ExitCode()
+		timedOut = processCtx.Err() == context.DeadlineExceeded
+		if timedOut {
+			_ = os.WriteFile(m.path(id, ".expired"), []byte(FormatDuration(h.limit)+"\n"), 0600)
+		}
+		return exitCode
 	}}, done)
 	if err := m.save(j); err != nil {
 		stop()
 		<-done
 		return result{}, fmt.Errorf("recording foreground job: %w", err)
 	}
-	if !h.background {
-		timer := time.NewTimer(time.Until(start.Add(o.Timeout)))
+	handoff := h.background
+	if !handoff {
+		wait := o.Timeout
+		if h.yieldAfter > 0 {
+			wait = h.yieldAfter
+		}
+		timer := time.NewTimer(time.Until(start.Add(wait)))
 		defer timer.Stop()
 		select {
 		case <-done:
 		case <-ctx.Done():
 		case <-timer.C:
+			handoff = true
 		}
 	}
-	// An immediate background call returns a handle even if it already
-	// finished. Foreground calls prefer an available inline result.
-	handoff := h.background
-	select {
-	case <-done:
-	default:
-		handoff = true
-	}
 	if handoff && ctx.Err() == nil {
-		if err := awaitJobReady(ctx, o.ready, done, j.Deadline); err != nil {
+		readyDeadline := j.Deadline
+		if hardDeadline {
+			// The process timer also covers a stalled shell startup. Wait
+			// for done so this reports a shell timeout, not a read error.
+			readyDeadline = nil
+		}
+		if err := awaitJobReady(ctx, o.ready, done, readyDeadline); err != nil {
 			stop()
 			<-done
 			return result{}, err
 		}
-		if ctx.Err() == nil {
+		// The command may have finished while restoring the session.
+		// Only immediate jobs always return a handle.
+		select {
+		case <-done:
+			handoff = h.background
+		default:
+		}
+		if handoff && ctx.Err() == nil {
 			keep = true
 			return result{job: &j}, nil
 		}
@@ -164,7 +213,17 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 	stop()
 	<-done
 	out, err := foregroundLog(log, o.Max)
-	return result{Output: out, ExitCode: cmd.ProcessState.ExitCode()}, err
+	return result{Output: out, ExitCode: exitCode, TimedOut: timedOut}, err
+}
+
+func startManagedCommand(cmd *exec.Cmd) (startedPipe, error) {
+	if err := cmd.Start(); err != nil {
+		return startedPipe{}, err
+	}
+	return startedPipe{pid: cmd.Process.Pid, wait: func() int {
+		_ = cmd.Wait()
+		return cmd.ProcessState.ExitCode()
+	}}, nil
 }
 
 // The child owns its initial cursor or shell snapshot. Publish a handle

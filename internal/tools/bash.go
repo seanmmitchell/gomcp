@@ -17,7 +17,7 @@ type bashIn struct {
 	Timeout             int    `json:"timeout,omitempty" jsonschema:"foreground execution limit in seconds before stopping or handing off. With background: the job's time limit, -1 for none"`
 	Cwd                 string `json:"cwd,omitempty" jsonschema:"working directory (default: the home directory)"`
 	Background          bool   `json:"background,omitempty" jsonschema:"prefer true to start a job immediately, especially for interactive commands or uncertain runtimes; omit or use false for a quick foreground result"`
-	BackgroundOnTimeout *bool  `json:"background_on_timeout,omitempty" jsonschema:"continue a foreground command as a job when its execution timeout expires; false keeps a hard stop"`
+	BackgroundOnTimeout *bool  `json:"background_on_timeout,omitempty" jsonschema:"omit for automatic early handoff when available. Set explicitly to wait until the execution timeout, then stop (false) or continue as a job if allowed (true)"`
 }
 
 // bashAsRoot is isRoot, replaced in tests to cover gomcp running as root
@@ -87,8 +87,16 @@ func (r *registry) addBash() {
 				return "", errors.New("background execution needs job_output enabled")
 			}
 		}
-		if limit := extendedJobLimit(timeout, r.cfg.JobMaxTimeout); allow && limit > timeout {
-			handoff := managedCommand{jobs: r.jobs, command: in.Command, title: in.Title, limit: limit}
+		handoff := managedCommand{jobs: r.jobs, command: in.Command, title: in.Title, limit: timeout}
+		if allow {
+			handoff.limit = max(timeout, extendedJobLimit(timeout, r.cfg.JobMaxTimeout))
+		}
+		// Explicit true and false retain their original wait-until-timeout
+		// semantics. An early return alone never buys more execution time.
+		if in.BackgroundOnTimeout == nil && r.cfg.canYieldBash(timeout) {
+			handoff.yieldAfter = r.cfg.BashYieldAfter
+		}
+		if handoff.yieldAfter > 0 || handoff.limit > timeout {
 			runner = handoff.run
 		}
 		var (
@@ -106,6 +114,9 @@ func (r *registry) addBash() {
 			return "", err
 		}
 		if j := res.job; j != nil {
+			if handoff.yieldAfter > 0 {
+				return fmt.Sprintf("%s[still running after %s as background %s, expires at %s. Use job_output to read it or job_kill to stop it.]", before, FormatDuration(handoff.yieldAfter), j.label(), j.Deadline.Format(time.RFC3339)), nil
+			}
 			return fmt.Sprintf("%s[foreground timeout %s; continuing as background %s, expires at %s. Use job_output to read it or job_kill to stop it.]", before, timeout, j.label(), j.Deadline.Format(time.RFC3339)), nil
 		}
 		out := before + res.Output

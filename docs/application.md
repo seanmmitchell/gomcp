@@ -96,10 +96,22 @@ idle limit is seven days and is enforced while a stateful server uses that direc
 
 | Call type | What the client receives |
 | --- | --- |
-| Foreground shell | Combined output and exit code, or a timeout notice. Default deadline is 15 minutes, capped at 24 hours. |
+| Foreground shell | Combined output and exit code, a job ID after a 10-second initial wait, or a timeout notice. The default execution deadline is 15 minutes, capped at 24 hours. |
 | Immediate background job | A job ID. Windows runs shell jobs with pipes. Unix can also use tmux. Native background tools publish their result at completion. |
 | Foreground call with timeout handoff | A completed inline result if it finishes in time, otherwise a job ID when an extension is allowed. A handed-off shell command keeps its original closed stdin and uses pipes. |
 | Condition wait | Elapsed time and the observation that satisfied the condition, or a tool error at timeout. Monitoring a job with `wait_for` leaves that job running if the wait expires. |
+
+For [Bash](tools/bash.md), `--bash-yield-after` (`GOMCP_BASH_YIELD_AFTER`, default `10s`,
+`none` to disable) controls the initial wait. Early handoff uses the same process and log
+and preserves the execution deadline, including any configured extension. It applies when
+`background_on_timeout` is omitted or null, the timeout exceeds the wait and fits the job
+maximum, and `job_list`, `job_output` and `job_kill` are enabled. An explicit boolean keeps
+the call in the foreground until completion or its execution timeout. Native tools keep
+their own wait and handoff policies.
+
+Cancelling a foreground Bash call before handoff stops the command. After handoff,
+cancelling a pending read leaves the job and its read position intact. An expired output
+wait reports the job's observed state separately from the wait. Use `job_kill` to stop a job.
 
 Shell and native tool calls can supply a short `title` when starting a job or handing one
 off. The launch reply, [job list](tools/job_list.md) and output header show the saved title.

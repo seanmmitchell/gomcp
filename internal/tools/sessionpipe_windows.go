@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -17,6 +18,23 @@ import (
 // startup can miss a process holding its log or workspace open. Supplying
 // the job at process creation also covers children of a fast login profile.
 func startSessionPipe(cmd *exec.Cmd, log *os.File) (startedPipe, error) {
+	return startWindowsSession(cmd, log, nil)
+}
+
+func (m *jobManager) startManagedPipe(ctx context.Context, cmd *exec.Cmd, log *os.File) (startedPipe, error) {
+	// Both stateful and stateless MSYS shells can reparent descendants.
+	// Native workers need their request pipe and other shells may have
+	// a custom environment. Keep those on the ordinary exec path.
+	if cmd.Stdin != nil || cmd.Env != nil || !posixShell(m.shell) {
+		return startManagedCommand(cmd)
+	}
+	if err := ctx.Err(); err != nil {
+		return startedPipe{}, err
+	}
+	return startWindowsSession(cmd, log, ctx)
+}
+
+func startWindowsSession(cmd *exec.Cmd, log *os.File, foreground context.Context) (startedPipe, error) {
 	if cmd.Err != nil {
 		return startedPipe{}, cmd.Err
 	}
@@ -32,7 +50,11 @@ func startSessionPipe(cmd *exec.Cmd, log *os.File) (startedPipe, error) {
 	if err != nil {
 		return startedPipe{}, err
 	}
-	line, err := windows.UTF16PtrFromString(cmd.SysProcAttr.CmdLine)
+	commandLine := windows.ComposeCommandLine(cmd.Args)
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.CmdLine != "" {
+		commandLine = cmd.SysProcAttr.CmdLine
+	}
+	line, err := windows.UTF16PtrFromString(commandLine)
 	if err != nil {
 		return startedPipe{}, err
 	}
@@ -57,7 +79,7 @@ func startSessionPipe(cmd *exec.Cmd, log *os.File) (startedPipe, error) {
 		return startedPipe{}, err
 	}
 	windows.CloseHandle(proc.Thread)
-	return startedPipe{
+	p := startedPipe{
 		pid: int(proc.ProcessId), stdin: writer,
 		wait: func() int {
 			defer windows.CloseHandle(proc.Process)
@@ -87,7 +109,32 @@ func startSessionPipe(cmd *exec.Cmd, log *os.File) (startedPipe, error) {
 			}
 			return nil
 		},
-	}, nil
+	}
+	if foreground != nil {
+		// Managed foreground shells keep stdin closed. Unlike an interactive
+		// launch, there is no wrapper waiting for a release marker. Keep the
+		// group for cancellation and the original deadline, even after yield.
+		writer.Close()
+		p.stdin, p.finishStartup = nil, nil
+		stopped := make(chan struct{})
+		unlink := context.AfterFunc(foreground, func() {
+			defer close(stopped)
+			_ = stopStartupGroup(job)
+		})
+		wait := p.wait
+		p.wait = func() int {
+			defer windows.CloseHandle(job)
+			code := wait()
+			if unlink() {
+				// Normal exit must not kill intentionally detached children.
+				_ = setStartupLimits(job, 0)
+			} else {
+				<-stopped
+			}
+			return code
+		}
+	}
+	return p, nil
 }
 
 func releaseSessionProcess(job windows.Handle, ready string) error {

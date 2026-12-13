@@ -35,7 +35,10 @@ resume after an invalid saved cursor. To find a line outside the stream window, 
 [wait_for](wait_for.md) with `job`, `pattern` and `existing: true`.
 
 A stream wait returns the output and job state even if its regex misses or the deadline
-expires. For a running job or one whose state is unknown, the header says
+expires. When a positive wait runs out, the header reports `output wait expired` and the
+wait duration alongside the observed job state. A job marked `running` continues with its
+original deadline. Read the same ID again or use `job_kill` to stop it.
+For a missed regex on a running job or one whose state is unknown, the header says
 `wait_for not matched yet`. Screen mode returns the current tmux pane
 immediately and leaves the stream cursor unchanged. An unknown job, invalid regex or unavailable
 pane produces a tool error.

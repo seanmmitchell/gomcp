@@ -126,6 +126,7 @@ type options struct {
 	auditRequired, auditAllHosts, auditLogDetails              bool
 	maxOutput                                                  int
 	defaultTimeout, maxTimeout                                 time.Duration
+	bashYieldAfter                                             time.Duration
 	waitTimeout, waitMaxTimeout                                time.Duration
 	jobTimeout, jobMaxTimeout                                  time.Duration
 	sessionIdle                                                time.Duration
@@ -303,6 +304,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 		fs.Var(f, flagName, help+" ("+env+")")
 	}
 	dur(&o.defaultTimeout, "timeout", "GOMCP_TIMEOUT", 15*time.Minute, false, "default bash timeout")
+	dur(&o.bashYieldAfter, "bash-yield-after", "GOMCP_BASH_YIELD_AFTER", tools.DefaultBashYieldAfter, true, "return a job ID after this much foreground Bash execution without extending the deadline (none disables early handoff)")
 	boolean(&o.backgroundOnTimeout, "background-on-timeout", "GOMCP_BACKGROUND_ON_TIMEOUT", false, "by default continue eligible foreground Bash and native tool calls as jobs when their timeout expires")
 	dur(&o.maxTimeout, "max-timeout", "GOMCP_MAX_TIMEOUT", 24*time.Hour, false, "longest bash timeout a call may ask for")
 	dur(&o.waitTimeout, "wait-timeout", "GOMCP_WAIT_TIMEOUT", time.Minute, false, "default wait_for timeout")
@@ -317,6 +319,7 @@ func (o *options) toolsConfig(log *slog.Logger) tools.Config {
 	return tools.Config{
 		MaxOutput:           o.maxOutput,
 		DefaultTimeout:      o.defaultTimeout,
+		BashYieldAfter:      o.bashYieldAfter,
 		BackgroundOnTimeout: o.backgroundOnTimeout,
 		MaxTimeout:          o.maxTimeout,
 		WaitTimeout:         o.waitTimeout,

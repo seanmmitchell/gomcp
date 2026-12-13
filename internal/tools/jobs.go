@@ -884,13 +884,14 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	const settle = 500 * time.Millisecond
 	deadline := time.Now().Add(o.Wait)
 	var (
-		data      []byte
-		size      int64
-		skipped   int64
-		st        jobState
-		matched   bool
-		lastSize  int64 = -1
-		lastGrown time.Time
+		data        []byte
+		size        int64
+		skipped     int64
+		st          jobState
+		matched     bool
+		waitExpired bool
+		lastSize    int64 = -1
+		lastGrown   time.Time
 	)
 	for {
 		st = m.state(ctx, j) // before reading, so the final output is included
@@ -911,7 +912,11 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 		quiet := o.Until == nil && len(data) > 0 && now.Sub(lastGrown) >= settle
 		// An unknown state is not an end: keep waiting for output.
 		ended := !st.Running && !st.Unknown
-		if matched || quiet || ended || !now.Before(deadline) || ctx.Err() != nil {
+		if matched || quiet || ended || ctx.Err() != nil {
+			break
+		}
+		if !now.Before(deadline) {
+			waitExpired = o.Wait > 0
 			break
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -939,6 +944,9 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 		} else if st.Running || st.Unknown {
 			header += "; wait_for not matched yet"
 		}
+	}
+	if waitExpired {
+		header += "; output wait expired after " + FormatDuration(o.Wait)
 	}
 	header += fmt.Sprintf("; next offset %d]", size)
 	if text == "" {

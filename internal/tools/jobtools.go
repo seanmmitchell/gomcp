@@ -271,12 +271,11 @@ func jobLimitText(cfg Config) string {
 	def, max := cfg.JobTimeout, cfg.JobMaxTimeout
 	switch {
 	case def < 0:
-		return "A job runs until it ends or is stopped; timeout gives it a time limit."
+		return "An immediate job runs until it ends or is stopped. Use timeout to give it a time limit."
 	case max > 0:
-		return fmt.Sprintf("A job is stopped after %s, or after timeout seconds (at most %s).", FormatDuration(def), FormatDuration(max))
+		return fmt.Sprintf("An immediate job is stopped after %s, or after timeout seconds (at most %s).", FormatDuration(def), FormatDuration(max))
 	}
-	return fmt.Sprintf("A job is stopped after %s, or after timeout seconds; timeout -1 lets it run with no limit, "+
-		"for something that must keep going after your work is done.", FormatDuration(def))
+	return fmt.Sprintf("An immediate job is stopped after %s, or after timeout seconds. Use timeout -1 for no limit.", FormatDuration(def))
 }
 
 // jobLimit is the time limit of a job started with timeout sec (0: the
