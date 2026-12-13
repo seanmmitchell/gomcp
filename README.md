@@ -336,8 +336,9 @@ that it can confirm have finished, keeping the 50 most recent finished jobs at t
 Commands started with `background: true` default to seven days. Set `timeout` in seconds or use
 `-1` to request no limit. `--job-max-timeout` caps the total runtime. A shell-enabled `gomcp serve` checks for overdue jobs every minute.
 On Unix it sends TERM and escalates to KILL after ten seconds if needed. On Windows it
-stops handed-off Git Bash commands through their Windows job object. For other jobs it tries
-to stop the process tree and falls back to stopping the parent if that fails.
+stops handed-off shell commands through their recorded Windows job object. For jobs
+without a recorded object, it tries to stop the process tree and falls back to stopping
+the parent if that fails.
 
 ### Continue a foreground command at its timeout
 
