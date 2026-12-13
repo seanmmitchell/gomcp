@@ -127,7 +127,7 @@ func (r *registry) jobOutput(ctx context.Context, in jobOutputIn) (string, error
 	if in.Wait > 0 || until != nil {
 		wait = r.waitDuration(in.Wait, 30)
 	}
-	return r.jobs.output(ctx, j, outputOpts{Offset: in.Offset, Wait: wait, Until: until, Screen: in.Screen, Max: maxBytes})
+	return r.jobs.output(ctx, j, outputOpts{Offset: in.Offset, Wait: wait, Until: until, Screen: in.Screen, Max: maxBytes, ReplyLimit: r.cfg.MaxOutput})
 }
 
 func (r *registry) jobInput(ctx context.Context, in jobInputIn) (string, error) {
@@ -193,8 +193,10 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	canAttach := tmuxJobs && have("tmux")
 	owners := make(map[string]map[string]string)
 	attached := false
-	for _, j := range jobs {
+	states := make([]jobState, len(jobs))
+	for i, j := range jobs {
 		st := r.jobs.state(ctx, j)
+		states[i] = st
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st))
 		if sessions {
 			fmt.Fprintf(tw, "\t%s", orDash(j.AgentSession))
@@ -218,7 +220,25 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	} else if !tmuxJobs && !r.jobs.tmux {
 		b.WriteString("[no tmux: jobs are plain processes; install tmux for attachable, interactive jobs]")
 	}
-	return strings.TrimRight(b.String(), "\n"), nil
+	table := strings.TrimRight(b.String(), "\n")
+	if limit := r.cfg.MaxOutput; limit > 0 && len(table) > limit {
+		// A clipped table can contain only the column names and footer.
+		// Keep the newest job IDs intact for a reconnecting reader.
+		b.Reset()
+		for i := len(jobs) - 1; i >= 0; i-- {
+			id := fmt.Sprintf("job %d", jobs[i].ID)
+			row := id + " " + states[i].short()
+			if b.Len() == 0 && len(row) > limit {
+				return id, nil
+			}
+			if b.Len()+len(row) > limit {
+				break
+			}
+			b.WriteString(row + "\n")
+		}
+		return strings.TrimSpace(b.String()), nil
+	}
+	return table, nil
 }
 
 // The job list has already verified the pane of a running job. An exit file

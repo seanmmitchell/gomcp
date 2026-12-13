@@ -102,11 +102,14 @@ idle limit is seven days and is enforced while a stateful server uses that direc
 | Condition wait | Elapsed time and the observation that satisfied the condition, or a tool error at timeout. Monitoring a job with `wait_for` leaves that job running if the wait expires. |
 
 For [Bash](tools/bash.md), `--bash-yield-after` (`GOMCP_BASH_YIELD_AFTER`, default `10s`,
-`none` to disable) controls the initial wait. Early handoff uses the same process and log
+`none` to disable) controls the initial wait. Early handoff uses the same process
 and preserves the execution deadline, including any configured extension. It applies when
 `background_on_timeout` is omitted or null, the timeout exceeds the wait and fits the job
 maximum, `--max-output` is at least 23 bytes, and `job_list`, `job_output` and
-`job_kill` are enabled. A short output budget can reduce the reply to the job ID.
+`job_kill` are enabled. During the initial wait, output stays in a bounded memory
+buffer. A handoff creates the job, copies the buffered output into its log and
+starts retention cleanup. Output beyond the initial budget has its middle elided
+before handoff. A short output budget can reduce the reply to the job ID.
 An explicit boolean keeps
 the call in the foreground until completion or its execution timeout. Native tools keep
 their own wait and handoff policies.
@@ -116,7 +119,8 @@ cancelling a pending read leaves the job and its read position intact. An expire
 wait reports the job's observed state separately from the wait. Use `job_kill` to stop a job.
 
 Shell and native tool calls can supply a short `title` when starting a job or handing one
-off. The launch reply, [job list](tools/job_list.md) and output header show the saved title.
+off. Full launch replies, the [job list](tools/job_list.md) and output headers show the saved title.
+Compact replies prioritize job IDs, status and read timeouts.
 Clients can repeat it alongside the job ID so a pending read identifies the work.
 
 Use [job_output](tools/job_output.md) to collect results, [job_input](tools/job_input.md) for

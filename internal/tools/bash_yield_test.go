@@ -15,7 +15,7 @@ func TestBashYieldCancelled(t *testing.T) {
 	dir := t.TempDir()
 	e := NewExecutor(Config{DataDir: t.TempDir(), Shell: []string{"bash", "-c"}})
 	call := Invocation{Tool: "bash", Arguments: mustJSON(t, map[string]any{
-		"command": "echo ready > started; sleep 10; echo late", "cwd": dir,
+		"command": "echo ready > started; sleep 2; echo late > marker", "cwd": dir,
 	})}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -25,12 +25,94 @@ func TestBashYieldCancelled(t *testing.T) {
 		done <- err
 	}()
 	waitFileHas(t, filepath.Join(dir, "started"), "ready")
+	start := time.Now()
 	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancel before handoff: %v", err)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel before handoff: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel did not return")
+	}
+	time.Sleep(time.Until(start.Add(2300 * time.Millisecond)))
+	if _, err := os.Stat(filepath.Join(dir, "marker")); !os.IsNotExist(err) {
+		t.Fatalf("shell continued after cancellation: %v", err)
 	}
 	if jobs := e.r.jobs.list(); len(jobs) != 0 {
 		t.Fatalf("cancelled command left jobs: %+v", jobs)
+	}
+}
+
+func TestBashInlineDrainsWriters(t *testing.T) {
+	needShell(t)
+	cs := connect(t, Config{Shell: []string{"bash", "-c"}})
+	out := ok(t, cs, "bash", map[string]any{
+		"command": "exec > >(sleep 0.3; cat) 2>&1; echo built; echo warning >&2",
+	})
+	contains(t, out, "built", "warning", "[exit code 0]")
+}
+
+func TestBashInlinePrivate(t *testing.T) {
+	needShell(t)
+	dir := t.TempDir()
+	cfg := Config{Shell: []string{"bash", "-c"}, DataDir: t.TempDir(), MaxOutput: 1024}
+	e := NewExecutor(cfg)
+	peer := connect(t, cfg)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	in := Invocation{Tool: "bash", Arguments: mustJSON(t, map[string]any{
+		"cwd": dir, "command": "echo first; printf '%0200000d' 1; echo ready > started; while [ ! -f release ]; do sleep 0.05; done; echo last",
+	})}
+	done := make(chan string, 1)
+	go func() {
+		s, err := e.Run(ctx, in)
+		if err != nil {
+			s = err.Error()
+		}
+		done <- s
+	}()
+	waitFileHas(t, filepath.Join(dir, "started"), "ready")
+	list := ok(t, peer, "job_list", nil)
+	if !strings.Contains(list, "no background jobs") {
+		t.Errorf("published foreground call: %s", list)
+	}
+	if _, err := e.r.jobs.load(1); err == nil {
+		t.Error("peer can open a provisional job by ID")
+	}
+	if _, err := os.Stat(e.r.jobs.path(1, ".log")); !os.IsNotExist(err) {
+		t.Errorf("foreground call spooled output: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, <-done, "first", "bytes elided", "last", "[exit code 0]")
+}
+
+func TestBashInlineRetention(t *testing.T) {
+	needShell(t)
+	e := NewExecutor(Config{Shell: []string{"bash", "-c"}, DataDir: t.TempDir()})
+	m := e.r.jobs
+	m.keep = 0 // one finished job beyond the retention limit
+	id, err := m.allocate("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.save(jobMeta{ID: id, Backend: "pipe", Started: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	for ext, value := range map[string]string{".log": "prior output", ".exit": "0"} {
+		if err := os.WriteFile(m.path(id, ext), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := e.Run(t.Context(), Invocation{Tool: "bash", Arguments: mustJSON(t, map[string]any{"command": "echo hello"})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, res, "hello", "[exit code 0]")
+	if b, err := os.ReadFile(m.path(id, ".log")); err != nil || string(b) != "prior output" {
+		t.Fatalf("inline call pruned job: %q, %v", b, err)
 	}
 }
 
@@ -136,6 +218,30 @@ func TestBashYieldPolicy(t *testing.T) {
 	}
 }
 
+func TestBashYieldLog(t *testing.T) {
+	needShell(t)
+	dir := t.TempDir()
+	cfg := Config{DataDir: t.TempDir(), MaxOutput: 1024, Shell: []string{"bash", "-c"}, BashYieldAfter: time.Second}
+	cs := connect(t, cfg)
+	out := ok(t, cs, "bash", map[string]any{
+		"cwd":     dir,
+		"command": "echo start; printf '%0200000d' 1; echo before; while [ ! -f release ]; do sleep 0.05; done; echo after; echo final > >(sleep 0.3; cat)",
+	})
+	id := jobID(t, out)
+	defer call(t, cs, "job_kill", map[string]any{"id": id, "signal": "KILL"})
+	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	res := ok(t, cs, "job_output", map[string]any{"id": id, "wait": 10, "wait_for": "never"})
+	contains(t, res, "exited 0", "start", "before", "after", "final")
+	m := newRegistry(nil, cfg).jobs
+	log, err := os.ReadFile(m.path(id, ".log"))
+	if err != nil || len(log) > 2*cfg.MaxOutput {
+		t.Fatalf("retained %d bytes: %v", len(log), err)
+	}
+	contains(t, string(log), "bytes elided", "before\nafter\nfinal")
+}
+
 func TestBashYieldOverrides(t *testing.T) {
 	needShell(t)
 	cfg := Config{Shell: []string{"bash", "-c"}, BashYieldAfter: 100 * time.Millisecond,
@@ -157,13 +263,26 @@ func TestBashYieldOverrides(t *testing.T) {
 
 func TestBashYieldSmallBudget(t *testing.T) {
 	needShell(t)
-	cfg := Config{MaxOutput: 64, BashYieldAfter: 100 * time.Millisecond, Shell: []string{"bash", "-c"}}
+	dir := t.TempDir()
+	cfg := Config{DataDir: t.TempDir(), MaxOutput: 64, BashYieldAfter: 100 * time.Millisecond, Shell: []string{"bash", "-c"}}
 	cs := connect(t, cfg)
-	reply := ok(t, cs, "bash", map[string]any{"command": "sleep 5", "title": strings.Repeat("x", 100)})
+	reply := ok(t, cs, "bash", map[string]any{"cwd": dir, "command": "while [ ! -f release ]; do sleep 0.1; done; echo finished; exit 7", "title": strings.Repeat("x", 100)})
+	defer call(t, cs, "job_kill", map[string]any{"id": 1, "signal": "KILL"})
 	if reply != "job 1" {
 		t.Fatalf("missing compact ID: %q", reply)
 	}
-	ok(t, cs, "job_kill", map[string]any{"id": 1})
+	other := connect(t, cfg)
+	contains(t, ok(t, other, "job_list", nil), "job 1", "running")
+	contains(t, ok(t, other, "job_output", map[string]any{"id": 1, "wait": 1}), "running", "output wait expired")
+	cfg.MaxOutput = 23
+	small := connect(t, cfg)
+	contains(t, ok(t, small, "job_list", nil), "job 1")
+	contains(t, ok(t, small, "job_output", map[string]any{"id": 1, "wait": 1}), "running", "wait expired")
+	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, ok(t, other, "job_output", map[string]any{"id": 1, "wait": 5, "wait_for": "never"}), "exited 7", "finished")
+	contains(t, ok(t, small, "job_output", map[string]any{"id": 1}), "exited 7")
 	cfg.MaxOutput = 4
 	if cfg.canYieldBash(time.Second) {
 		t.Fatal("automatic handoff with no room for a job ID")

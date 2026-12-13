@@ -21,7 +21,13 @@ notice. A command that exits nonzero still returns a normal shell result. An emp
 a shell that cannot be started produces a tool error. Foreground stdin is closed.
 
 By default a command still running after 10 seconds returns its job ID and expiry.
-The same process continues with its existing deadline, closed stdin and output log.
+The same process continues with its existing deadline and closed stdin.
+During the initial wait, the command stays private and uses a bounded output buffer.
+On handoff, the job log starts with that buffer, including an omission marker if
+the output exceeded `--max-output`. Subsequent output goes directly to the log.
+Use `background: true` to capture a full log from launch. A command that finishes
+inline creates no job and leaves older job records alone. After shell exit, gomcp
+allows up to three seconds for inherited stdout and stderr writers to finish.
 This requires `job_list`, `job_output` and `job_kill`, an execution limit longer than
 the initial wait and a job maximum large enough for that limit. The server can adjust
 the wait with `--bash-yield-after` or disable it with `none`. If the normal reply would

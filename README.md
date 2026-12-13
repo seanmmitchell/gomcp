@@ -284,10 +284,17 @@ A quick build returns its output and exit code. After 10 seconds, a build still 
 returns a job ID. The same process keeps running with its original 10-minute limit, measured
 from launch. If you cancel the Bash call before handoff, gomcp stops the command.
 
+During that initial wait, gomcp keeps output in memory up to the foreground output
+budget. Only a handoff creates a visible job and starts its log. The log includes
+the buffered output, with an omission marker if the middle was clipped, and
+subsequent output. Use `background: true` to log everything from launch.
+
 Use `job_output` with the returned ID. A reply showing `running` and `output wait expired`
 means the read reached its limit. Cancelling a pending read also leaves the job running
 and preserves its read position. Use `job_list` to recover a lost ID and `job_kill` to
 stop the work. Check `audit_log` for the original call before retrying.
+If the table would be clipped, `job_list` shows the newest IDs first in a compact
+list. Short `job_output` replies prioritize job state and read timeouts over titles.
 
 Set `--bash-yield-after` or `GOMCP_BASH_YIELD_AFTER` to change the initial wait, or use
 `none` to disable early handoff. It requires `job_list`, `job_output` and `job_kill`,
@@ -312,7 +319,7 @@ it in the call's input while they wait.
 {"id":79,"title":"Build the container image","wait":30}
 ```
 
-`job_list` and `job_output` show the saved title even after reconnecting. For a job started
+Full `job_list` and `job_output` replies show the saved title even after reconnecting. For a job started
 without a title, a title supplied on a read applies only to that read. Keep commands and
 credentials out of titles. In Open WebUI's Native mode, admins can also enable **Settings →
 Features → Tool Call Labels** for model-generated captions on collapsed calls.

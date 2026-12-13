@@ -205,8 +205,9 @@ type jobManager struct {
 }
 
 type pipeJob struct {
-	stdin io.WriteCloser
-	busy  atomic.Bool // a write to stdin is still waiting for the job to read
+	stdin  io.WriteCloser
+	exited <-chan struct{} // closed while draining inherited shell output
+	busy   atomic.Bool     // a write to stdin is still waiting for the job to read
 }
 
 // pipeInputWait is how long job_input waits for a pipe job to take its
@@ -574,11 +575,13 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 }
 
 func (m *jobManager) trackPipe(j *jobMeta, p startedPipe, reaped chan struct{}) {
-	j.StartID, _ = processStartID(j.PID)
+	if p.exited == nil {
+		j.StartID, _ = processStartID(j.PID)
+	}
 	j.done = reaped
 	id := j.ID
 	m.mu.Lock()
-	m.pipes[id] = &pipeJob{stdin: p.stdin}
+	m.pipes[id] = &pipeJob{stdin: p.stdin, exited: p.exited}
 	m.mu.Unlock()
 	go func() {
 		code := p.wait()
@@ -594,6 +597,7 @@ func (m *jobManager) trackPipe(j *jobMeta, p startedPipe, reaped chan struct{}) 
 }
 
 type startedPipe struct {
+	exited        <-chan struct{}
 	published     func() // release ownership of exit status publication
 	pid           int
 	windowsGroup  string
@@ -630,6 +634,25 @@ type jobState struct {
 	Exit       *int   // set when the exit code is known
 	PID        int    // the process group to signal while Running
 	Text       string // e.g. "running", "exited 0", "killed"
+	expired    bool
+	incomplete bool
+}
+
+func (st jobState) short() string {
+	switch {
+	case st.Running:
+		return "running"
+	case st.Unknown:
+		return "unknown"
+	case st.expired:
+		return "timed out"
+	case st.incomplete:
+		return "output incomplete"
+	case st.Exit != nil:
+		return fmt.Sprintf("exited %d", *st.Exit)
+	default:
+		return "ended"
+	}
 }
 
 // state is the job's status, saying so when the job was stopped at its
@@ -637,7 +660,12 @@ type jobState struct {
 func (m *jobManager) state(ctx context.Context, j jobMeta) jobState {
 	st := m.endState(ctx, j)
 	if !st.Running && !st.Unknown {
+		if _, err := os.Stat(m.path(j.ID, ".logerr")); err == nil {
+			st.incomplete = true
+			st.Text += "; output incomplete"
+		}
 		if b, err := os.ReadFile(m.path(j.ID, ".expired")); err == nil {
+			st.expired = true
 			st.Text += "; stopped at its time limit of " + strings.TrimSpace(string(b))
 		}
 	}
@@ -732,9 +760,15 @@ func (m *jobManager) liveState(ctx context.Context, j jobMeta) jobState {
 		return jobState{Running: true, PID: p.pid, Text: "running"}
 	default:
 		m.mu.Lock()
-		_, mine := m.pipes[j.ID]
+		p, mine := m.pipes[j.ID]
 		m.mu.Unlock()
 		if mine {
+			select {
+			case <-p.exited:
+				// The shell's PID can already have been reused.
+				return jobState{Unknown: true, publishing: true, Text: "finishing (draining output)"}
+			default:
+			}
 			return jobState{Running: true, PID: j.PID, Text: "running"}
 		}
 		if !processAlive(j.PID) {
@@ -839,11 +873,12 @@ func (m *jobManager) ownPane(ctx context.Context, j jobMeta) error {
 
 // outputOpts selects what jobOutput returns.
 type outputOpts struct {
-	Offset *int64         // read from here; nil continues after the last read
-	Wait   time.Duration  // wait up to this long for new output, a match or the end
-	Until  *regexp.Regexp // stop waiting once new output matches
-	Screen bool           // return the visible tmux screen instead
-	Max    int
+	Offset     *int64         // read from here; nil continues after the last read
+	Wait       time.Duration  // wait up to this long for new output, a match or the end
+	Until      *regexp.Regexp // stop waiting once new output matches
+	Screen     bool           // return the visible tmux screen instead
+	Max        int
+	ReplyLimit int // server budget for both header and content, independent of max_bytes
 }
 
 // output returns the job's new output with a status header.
@@ -954,7 +989,37 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	if text == "" {
 		text = "(no new output)"
 	}
-	return header + "\n" + clip(strings.TrimRight(text, "\n"), o.Max), nil
+	body := clip(strings.TrimRight(text, "\n"), o.Max)
+	// The outer tool clip keeps only the first and last half. A long title
+	// can otherwise hide the entire status, including a read timeout.
+	if n := o.ReplyLimit; n > 0 && len(header) > n/2 && len(header)+1+len(body) > n {
+		return compactOutput(j.ID, st, matched, waitExpired, body, n), nil
+	}
+	return header + "\n" + body, nil
+}
+
+func compactOutput(id int, st jobState, matched, waitExpired bool, body string, limit int) string {
+	status := st.short()
+	switch {
+	case waitExpired:
+		status += "; output wait expired"
+	case matched:
+		status += "; matched"
+	}
+	header := fmt.Sprintf("job %d: %s", id, status)
+	if len(header) > limit {
+		// The reader already has the ID. Even at the minimum automatic
+		// handoff budget it needs to distinguish a read from a job timeout.
+		header = strings.Replace(status, "output wait expired", "wait expired", 1)
+	}
+	room := limit - len(header) - 1
+	if room < 4 {
+		return header
+	}
+	if len(body) > room {
+		body = "..." + strings.ToValidUTF8(body[len(body)-room+3:], "")
+	}
+	return header + "\n" + body
 }
 
 // errBadMark is readMark's error for a read mark file that holds no byte
@@ -1334,7 +1399,7 @@ func (m *jobManager) removeFiles(id int) {
 	// Not while advanceMark writes the read mark, which it would leave behind.
 	m.marks.Lock()
 	defer m.marks.Unlock()
-	for _, ext := range []string{".log", ".exit", ".read", ".expired", ".ready", ".launch", ".reap"} {
+	for _, ext := range []string{".log", ".logerr", ".exit", ".read", ".expired", ".ready", ".launch", ".reap"} {
 		_ = os.Remove(m.path(id, ext))
 	}
 	// writeAtomic's temporary files, left by a gomcp that died mid-write.

@@ -358,16 +358,20 @@ func (w *capWriter) Write(p []byte) (int, error) {
 }
 
 func (w *capWriter) String() string {
+	return strings.ToValidUTF8(w.raw(), "�")
+}
+
+func (w *capWriter) raw() string {
 	kept := int64(len(w.head) + len(w.tail))
 	if kept == w.total && len(w.tail) <= w.half {
-		return strings.ToValidUTF8(string(w.head)+string(w.tail), "�")
+		return string(w.head) + string(w.tail)
 	}
 	tail := w.tail
 	if len(tail) > w.half {
 		tail = tail[len(tail)-w.half:]
 	}
 	elided := w.total - int64(len(w.head)+len(tail))
-	return strings.ToValidUTF8(fmt.Sprintf("%s\n\n... [%d bytes elided] ...\n\n%s", w.head, elided, tail), "�")
+	return fmt.Sprintf("%s\n\n... [%d bytes elided] ...\n\n%s", w.head, elided, tail)
 }
 
 // clip shortens s to about max bytes by eliding the middle.

@@ -18,7 +18,7 @@ Read a job's output stream or capture its visible terminal. Available when `bash
 
 ## Result and behavior
 
-Both stream and screen headers show the saved launch title when available, even if a caller
+Full stream and screen headers show the saved launch title when available, even if a caller
 omits the title or supplies a different one. gomcp normalizes whitespace and escapes
 control characters before clipping a long display title at 100 bytes on a UTF-8 boundary
 and appending an omission marker. An ID alone
@@ -38,6 +38,10 @@ A stream wait returns the output and job state even if its regex misses or the d
 expires. When a positive wait runs out, the header reports `output wait expired` and the
 wait duration alongside the observed job state. A job marked `running` continues with its
 original deadline. Read the same ID again or use `job_kill` to stop it.
+When the server budget would clip a stream header, a compact reply preserves the
+state and reports `output wait expired` or `wait expired`. It can omit the title,
+ID, duration, offsets and some output. `timed out` means the execution limit was
+reached. An `output incomplete` notice indicates an error recording the stream.
 For a missed regex on a running job or one whose state is unknown, the header says
 `wait_for not matched yet`. Screen mode returns the current tmux pane
 immediately and leaves the stream cursor unchanged. An unknown job, invalid regex or unavailable

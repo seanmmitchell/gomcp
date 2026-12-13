@@ -74,10 +74,12 @@ type managedCommand struct {
 	waitCursor bool
 }
 
-// Recording the pipe job from launch gives the same process and complete log
-// to job_output at handoff. A foreground Bash command keeps its cwd, environment
-// and closed stdin. Native workers receive their request through private stdin.
+// Explicit timeout extensions and native workers use a job log from launch.
+// Ordinary Bash calls only acquire a job ID and log if they actually yield.
 func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ...string) (result, error) {
+	if h.yieldAfter > 0 {
+		return h.runYielding(ctx, o, name, args...)
+	}
 	m := h.jobs
 	m.prune(ctx)
 	session, _ := sessionFrom(ctx)
@@ -116,33 +118,9 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 		return result{}, err
 	}
 
-	// Only a live foreground call may stop this process on cancellation.
-	// Preserve the original hard stop across an early handoff. The job
-	// manager's periodic expiry sweep alone could miss a short deadline.
 	start := time.Now().UTC()
-	processCtx := context.WithoutCancel(ctx)
-	var stop context.CancelFunc
-	hardDeadline := h.yieldAfter > 0 && h.limit == o.Timeout
-	if hardDeadline {
-		processCtx, stop = context.WithDeadline(processCtx, start.Add(h.limit))
-	} else {
-		processCtx, stop = context.WithCancel(processCtx)
-	}
-	cmd := exec.CommandContext(processCtx, name, args...)
-	cmd.Dir, cmd.Env = o.Dir, o.Env
-	cmd.Stdin = input
-	cmd.Stdout, cmd.Stderr = log, log
-	if o.QuoteArgs {
-		quoteArgs(cmd)
-	}
-	setProcessGroup(cmd)
-	release := func() {}
-	cmd.Cancel = func() error {
-		var err error
-		release, err = stopProcessGroup(cmd, killGrace)
-		return err
-	}
-	p, err := m.startManagedPipe(processCtx, cmd, log)
+	processCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+	p, err := h.start(processCtx, o, input, log, name, args...)
 	if err != nil {
 		stop()
 		_ = publishing.Close()
@@ -156,15 +134,9 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 	}
 	done := make(chan struct{})
 	var exitCode int
-	var timedOut bool
 	m.trackPipe(&j, startedPipe{published: func() { _ = publishing.Close() }, wait: func() int {
 		exitCode = p.wait()
-		release()
 		stop()
-		timedOut = processCtx.Err() == context.DeadlineExceeded
-		if timedOut {
-			_ = os.WriteFile(m.path(id, ".expired"), []byte(FormatDuration(h.limit)+"\n"), 0600)
-		}
 		return exitCode
 	}}, done)
 	if err := m.save(j); err != nil {
@@ -174,11 +146,7 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 	}
 	handoff := h.background
 	if !handoff {
-		wait := o.Timeout
-		if h.yieldAfter > 0 {
-			wait = h.yieldAfter
-		}
-		timer := time.NewTimer(time.Until(start.Add(wait)))
+		timer := time.NewTimer(time.Until(start.Add(o.Timeout)))
 		defer timer.Stop()
 		select {
 		case <-done:
@@ -188,13 +156,7 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 		}
 	}
 	if handoff && ctx.Err() == nil {
-		readyDeadline := j.Deadline
-		if hardDeadline {
-			// The process timer also covers a stalled shell startup. Wait
-			// for done so this reports a shell timeout, not a read error.
-			readyDeadline = nil
-		}
-		if err := awaitJobReady(ctx, o.ready, done, readyDeadline); err != nil {
+		if err := awaitJobReady(ctx, o.ready, done, j.Deadline); err != nil {
 			stop()
 			<-done
 			return result{}, err
@@ -214,7 +176,33 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 	stop()
 	<-done
 	out, err := foregroundLog(log, o.Max)
-	return result{Output: out, ExitCode: exitCode, TimedOut: timedOut}, err
+	return result{Output: out, ExitCode: exitCode}, err
+}
+
+func (h managedCommand) start(ctx context.Context, o runOpts, input io.Reader, out *os.File, name string, args ...string) (startedPipe, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir, cmd.Env, cmd.Stdin = o.Dir, o.Env, input
+	cmd.Stdout, cmd.Stderr = out, out
+	if o.QuoteArgs {
+		quoteArgs(cmd)
+	}
+	setProcessGroup(cmd)
+	release := func() {}
+	cmd.Cancel = func() error {
+		var err error
+		release, err = stopProcessGroup(cmd, killGrace)
+		return err
+	}
+	p, err := h.jobs.startManagedPipe(ctx, cmd, out)
+	if err == nil {
+		wait := p.wait
+		p.wait = func() int {
+			code := wait()
+			release()
+			return code
+		}
+	}
+	return p, err
 }
 
 func startManagedCommand(cmd *exec.Cmd) (startedPipe, error) {
