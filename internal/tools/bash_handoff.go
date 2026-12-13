@@ -77,9 +77,6 @@ type managedCommand struct {
 // Explicit timeout extensions and native workers use a job log from launch.
 // Ordinary Bash calls only acquire a job ID and log if they actually yield.
 func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ...string) (result, error) {
-	if h.yieldAfter > 0 {
-		return h.runYielding(ctx, o, name, args...)
-	}
 	m := h.jobs
 	m.prune(ctx)
 	session, _ := sessionFrom(ctx)
@@ -136,6 +133,9 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 	var exitCode int
 	m.trackPipe(&j, startedPipe{published: func() { _ = publishing.Close() }, wait: func() int {
 		exitCode = p.wait()
+		if p.releaseGroup != nil {
+			p.releaseGroup()
+		}
 		stop()
 		return exitCode
 	}}, done)

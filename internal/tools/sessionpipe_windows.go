@@ -176,17 +176,16 @@ func startWindowsSession(cmd *exec.Cmd, log *os.File, foreground context.Context
 			defer close(stopped)
 			_ = stopStartupGroup(job)
 		})
-		wait := p.wait
-		p.wait = func() int {
+		// An inherited writer may still be running after the shell exits.
+		// The caller retains the job object until it finishes reading.
+		p.releaseGroup = func() {
 			defer windows.CloseHandle(job)
-			code := wait()
 			if unlink() {
 				// Normal exit must not kill intentionally detached children.
 				_ = setStartupLimits(job, 0)
 			} else {
 				<-stopped
 			}
-			return code
 		}
 	}
 	return p, nil

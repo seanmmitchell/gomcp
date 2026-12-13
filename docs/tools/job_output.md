@@ -40,9 +40,11 @@ wait duration alongside the observed job state. A job marked `running` continues
 original deadline. Read the same ID again or use `job_kill` to stop it.
 When the server budget would clip a stream header, a compact reply preserves the
 state and reports `output wait expired` or `wait expired`. It can omit the title,
-ID, duration, offsets and some output. `timed out` means the execution limit was
+ID, duration, offsets, match details and some output. When only the status fits,
+the cursor stays put. Poll again without `wait` or `wait_for` to make more room
+for output. `timed out` means the execution limit was
 reached. An `output incomplete` notice indicates an error recording the stream.
-For a missed regex on a running job or one whose state is unknown, the header says
+For a missed regex on a running job or one whose state is unknown, the full header says
 `wait_for not matched yet`. Screen mode returns the current tmux pane
 immediately and leaves the stream cursor unchanged. An unknown job, invalid regex or unavailable
 pane produces a tool error.

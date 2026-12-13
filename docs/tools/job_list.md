@@ -19,7 +19,8 @@ The table includes a session column when relevant and an attach command for tmux
 whose pane ownership can be verified. An empty inventory returns `no background jobs` with a launch hint.
 
 If the table exceeds the server output budget, the response lists as many complete
-job IDs and states as fit, newest first. If necessary, it shows only the newest ID.
+job IDs and states as fit, newest first. The last row can contain just the ID
+if there is no room for its state.
 An ordinary Bash command first appears here when it hands off.
 
 The listing checks for overdue jobs before reading their state. An unknown state means gomcp

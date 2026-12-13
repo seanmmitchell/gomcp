@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,117 @@ import (
 	"testing"
 	"time"
 )
+
+// Signal when output has observed a live request after reading the log.
+// The test holds the cursor lock so cancellation precedes any update.
+type markContext struct {
+	context.Context
+	checked chan struct{}
+	once    sync.Once
+}
+
+func (c *markContext) Err() error {
+	err := c.Context.Err()
+	c.once.Do(func() { close(c.checked) })
+	return err
+}
+
+func TestOutputCancelledAtCommit(t *testing.T) {
+	m := newJobManager(t.TempDir(), "unused", "pipe", nil)
+	j := jobMeta{ID: 1, Backend: "pipe", Started: time.Now()}
+	m.pipes[j.ID] = &pipeJob{}
+	if err := m.save(j); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.path(j.ID, ".log"), []byte("unread\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctx := &markContext{Context: parent, checked: make(chan struct{})}
+	locked := make(chan struct{})
+	m.afterExitRead = func() { m.marks.Lock(); close(locked) }
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.output(ctx, j, outputOpts{Max: 1000, Until: regexp.MustCompile("unread")})
+		done <- err
+	}()
+	<-locked
+	select {
+	case <-ctx.checked:
+	case <-time.After(5 * time.Second):
+		m.marks.Unlock()
+		t.Fatal("read never checked cancellation")
+	}
+	cancel()
+	m.marks.Unlock()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled read returned %v", err)
+	}
+	m.afterExitRead = nil
+	out, err := m.output(t.Context(), j, outputOpts{Max: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	contains(t, out, "output bytes 0-7", "unread")
+}
+
+func TestCompactJobReads(t *testing.T) {
+	cfg := Config{MaxOutput: 23, DataDir: t.TempDir(), JobBackend: "pipe"}
+	cs := connect(t, cfg)
+	m := newRegistry(nil, cfg).jobs
+	if err := os.MkdirAll(m.dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	j := jobMeta{ID: 100, Backend: "pipe", Started: time.Now()}
+	if err := m.save(j); err != nil {
+		t.Fatal(err)
+	}
+	write := func(ext, value string) {
+		if err := os.WriteFile(m.path(j.ID, ext), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".log", "OK\n")
+	write(".exit", "127")
+	for _, args := range []map[string]any{{"id": j.ID}, {"id": j.ID, "offset": 0}} {
+		contains(t, ok(t, cs, "job_output", args), "exited 127", "OK")
+	}
+	write(".logerr", "short write")
+	contains(t, ok(t, cs, "job_output", map[string]any{"id": j.ID, "offset": 0, "wait_for": "OK"}), "output incomplete", "OK")
+}
+
+func TestCompactWaitKeepsUnread(t *testing.T) {
+	needShell(t)
+	cfg := Config{MaxOutput: 23, DataDir: t.TempDir(), Shell: []string{"bash", "-c"}, BashYieldAfter: 100 * time.Millisecond}
+	cs := connect(t, cfg)
+	out := ok(t, cs, "bash", map[string]any{"command": "echo IMPORTANT; sleep 10"})
+	id := jobID(t, out)
+	defer call(t, cs, "job_kill", map[string]any{"id": id, "signal": "KILL"})
+	read := ok(t, cs, "job_output", map[string]any{"id": id, "wait": 1, "wait_for": "absent"})
+	contains(t, read, "running", "wait expired")
+	retry := ok(t, cs, "job_output", map[string]any{"id": id})
+	contains(t, retry, "running", "IMPORTANT")
+}
+
+func TestCompactListKeepsOlderID(t *testing.T) {
+	cfg := Config{MaxOutput: 23, DataDir: t.TempDir(), JobBackend: "pipe"}
+	cs := connect(t, cfg)
+	m := newRegistry(nil, cfg).jobs
+	for range 2 {
+		id, err := m.allocate("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.save(jobMeta{ID: id, Backend: "pipe", Started: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(m.path(id, ".exit"), []byte("0"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	contains(t, ok(t, cs, "job_list", nil), "job 2 exited 0", "job 1")
+}
 
 // waitFileHas waits until the file at path holds want.
 func waitFileHas(t *testing.T, path, want string) {

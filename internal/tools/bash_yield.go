@@ -44,28 +44,43 @@ func (w *shellOutput) promote(log *os.File) error {
 // Only the owner of the shell calls drain, either the foreground call or
 // the job reaper. It waits for both the shell status and the output reader.
 type yieldingShell struct {
-	job    jobMeta
-	output shellOutput
-	stop   context.CancelFunc
-	exited chan struct{}
-	result result // available after exited closes
-	reader *os.File
-	copied chan error
+	job          jobMeta
+	output       shellOutput
+	processCtx   context.Context
+	stop         context.CancelFunc
+	releaseGroup func()
+	exited       chan struct{}
+	result       result // complete after drain returns
+	reader       *os.File
+	copied       chan error
 }
 
-func (s *yieldingShell) drain() error {
+func (s *yieldingShell) drain(ctx context.Context) error {
 	<-s.exited
+	// Disarm process-group cancellation before releasing the timer on
+	// normal completion. Intentionally detached children may still exist.
+	defer s.stop()
+	if s.releaseGroup != nil {
+		defer s.releaseGroup()
+	}
 	// Match runCommand's WaitDelay for descendants that keep stdout open.
 	timer := time.AfterFunc(killGrace+time.Second, func() { s.reader.Close() })
 	defer timer.Stop()
-	err := <-s.copied
+	var err error
+	select {
+	case err = <-s.copied:
+	case <-ctx.Done():
+		s.stop()
+		err = <-s.copied
+	}
+	s.result.TimedOut = s.processCtx.Err() == context.DeadlineExceeded
 	if errors.Is(err, os.ErrClosed) {
 		return nil
 	}
 	return err
 }
 
-func (h managedCommand) runYielding(ctx context.Context, o runOpts, name string, args ...string) (result, error) {
+func (h managedCommand) runForeground(ctx context.Context, o runOpts, name string, args ...string) (result, error) {
 	if err := ctx.Err(); err != nil {
 		return result{}, err
 	}
@@ -89,28 +104,32 @@ func (h managedCommand) runYielding(ctx context.Context, o runOpts, name string,
 	s := &yieldingShell{
 		job: jobMeta{AgentSession: session.ID, Backend: "pipe", PID: p.pid, WindowsGroup: p.windowsGroup,
 			Command: h.command, Title: cleanJobTitle(h.title), Cwd: o.Dir, Started: start, Deadline: &deadline},
-		output: shellOutput{buf: newCapWriter(o.Max)}, stop: stop, exited: make(chan struct{}),
-		reader: reader, copied: make(chan error, 1),
+		output: shellOutput{buf: newCapWriter(o.Max)}, processCtx: processCtx, stop: stop, exited: make(chan struct{}),
+		reader: reader, copied: make(chan error, 1), releaseGroup: p.releaseGroup,
 	}
 	go func() {
 		_, err := io.Copy(&s.output, reader)
 		reader.Close()
 		s.copied <- err
 	}()
-	s.job.StartID, _ = processStartID(p.pid)
+	if h.yieldAfter > 0 {
+		s.job.StartID, _ = processStartID(p.pid)
+	}
 	go func() {
 		s.result.ExitCode = p.wait()
-		stop()
-		s.result.TimedOut = processCtx.Err() == context.DeadlineExceeded
 		close(s.exited)
 	}()
 
-	timer := time.NewTimer(time.Until(start.Add(h.yieldAfter)))
-	defer timer.Stop()
+	var yield <-chan time.Time
+	if h.yieldAfter > 0 {
+		timer := time.NewTimer(time.Until(start.Add(h.yieldAfter)))
+		defer timer.Stop()
+		yield = timer.C
+	}
 	select {
 	case <-s.exited:
 	case <-ctx.Done():
-	case <-timer.C:
+	case <-yield:
 		// A stateful shell must finish reading its private restore files.
 		// The process deadline also bounds a stalled startup.
 		err = awaitJobReady(ctx, o.ready, s.exited, nil)
@@ -122,8 +141,10 @@ func (h managedCommand) runYielding(ctx context.Context, o runOpts, name string,
 			}
 		}
 	}
-	stop()
-	err = errors.Join(err, s.drain())
+	if err != nil || ctx.Err() != nil {
+		stop()
+	}
+	err = errors.Join(err, s.drain(ctx))
 	s.result.Output = s.output.buf.String()
 	return s.result, err
 }
@@ -135,7 +156,7 @@ func (m *jobManager) publishShell(ctx context.Context, s *yieldingShell) (result
 	id, err := m.allocate(j.AgentSession)
 	if err != nil {
 		s.stop()
-		return result{}, errors.Join(err, s.drain())
+		return result{}, errors.Join(err, s.drain(ctx))
 	}
 	j.ID = id
 	publishing := flock.New(m.path(id, ".reap"))
@@ -151,7 +172,7 @@ func (m *jobManager) publishShell(ctx context.Context, s *yieldingShell) (result
 	}
 	if err != nil {
 		s.stop()
-		err = errors.Join(err, s.drain())
+		err = errors.Join(err, s.drain(ctx))
 		if log != nil {
 			log.Close()
 		}
@@ -161,7 +182,7 @@ func (m *jobManager) publishShell(ctx context.Context, s *yieldingShell) (result
 	}
 	done := make(chan struct{})
 	m.trackPipe(j, startedPipe{exited: s.exited, published: func() { _ = publishing.Close() }, wait: func() int {
-		if err := errors.Join(s.drain(), log.Close()); err != nil {
+		if err := errors.Join(s.drain(context.Background()), log.Close()); err != nil {
 			_ = os.WriteFile(m.path(id, ".logerr"), []byte(err.Error()), 0600)
 		}
 		if s.result.TimedOut {

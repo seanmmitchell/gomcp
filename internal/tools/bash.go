@@ -79,7 +79,6 @@ func (r *registry) addBash() {
 			return r.startBackground(ctx, in)
 		}
 		timeout := timeoutFor(in.Timeout, r.cfg.DefaultTimeout, r.cfg.MaxTimeout)
-		runner := run
 		allow := r.cfg.BackgroundOnTimeout && canHandoff
 		if in.BackgroundOnTimeout != nil {
 			allow = *in.BackgroundOnTimeout
@@ -96,7 +95,10 @@ func (r *registry) addBash() {
 		if in.BackgroundOnTimeout == nil && r.cfg.canYieldBash(timeout) {
 			handoff.yieldAfter = r.cfg.BashYieldAfter
 		}
-		if handoff.yieldAfter > 0 || handoff.limit > timeout {
+		// A hard stop owns the entire group even on calls too short to
+		// yield. Only a wait-until-timeout extension logs from launch.
+		runner := handoff.runForeground
+		if handoff.yieldAfter == 0 && handoff.limit > timeout {
 			runner = handoff.run
 		}
 		var (
@@ -137,7 +139,7 @@ func (r *registry) addBash() {
 			if rootSurvives {
 				note = "; root processes started with sudo may still be running"
 			}
-			return fmt.Sprintf("%s[stopped after %s timeout%s]", out, timeout, note), nil
+			return fmt.Sprintf("%s[stopped after %s timeout%s]", out, handoff.limit, note), nil
 		}
 		if ctx.Err() != nil {
 			// The output so far goes to the audit record as output (not in

@@ -28,12 +28,17 @@ the output exceeded `--max-output`. Subsequent output goes directly to the log.
 Use `background: true` to capture a full log from launch. A command that finishes
 inline creates no job and leaves older job records alone. After shell exit, gomcp
 allows up to three seconds for inherited stdout and stderr writers to finish.
-This requires `job_list`, `job_output` and `job_kill`, an execution limit longer than
+Stop and the execution deadline still apply to the process group during that wait,
+even for commands with a timeout of 10 seconds or less.
+
+Early handoff requires `job_list`, `job_output` and `job_kill`, an execution limit longer than
 the initial wait and a job maximum large enough for that limit. The server can adjust
 the wait with `--bash-yield-after` or disable it with `none`. If the normal reply would
 be clipped, early handoff returns only `job <id>`. Output budgets below 23 bytes
 disable early handoff to reserve space for any job ID. A stateful shell that is
 still restoring its session must finish that step before handoff.
+If the deadline expires during startup, the timeout message includes any extension
+the server granted.
 
 Cancelling the original Bash call before handoff stops the command. Once handed off,
 find it with `job_list`, read it with `job_output` and stop it with `job_kill`.

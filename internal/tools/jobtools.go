@@ -228,11 +228,11 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 		for i := len(jobs) - 1; i >= 0; i-- {
 			id := fmt.Sprintf("job %d", jobs[i].ID)
 			row := id + " " + states[i].short()
-			if b.Len() == 0 && len(row) > limit {
-				return id, nil
-			}
 			if b.Len()+len(row) > limit {
-				break
+				if b.Len()+len(id) > limit {
+					break
+				}
+				row = id
 			}
 			b.WriteString(row + "\n")
 		}

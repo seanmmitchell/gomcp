@@ -118,7 +118,9 @@ An explicit boolean keeps
 the call in the foreground until completion or its execution timeout. Native tools keep
 their own wait and handoff policies.
 
-Cancelling a foreground Bash call before handoff stops the command. After handoff,
+Cancelling a foreground Bash call before handoff stops the command. Stop and the
+execution deadline still apply while gomcp collects the last output from children
+of an exited shell, even when the timeout is too short for handoff. After handoff,
 cancelling a pending read leaves the job and its read position intact. An expired output
 wait reports the job's observed state separately from the wait. Use `job_kill` to stop a job.
 

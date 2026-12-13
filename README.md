@@ -295,6 +295,7 @@ and preserves its read position. Use `job_list` to recover a lost ID and `job_ki
 stop the work. Check `audit_log` for the original call before retrying.
 If the table would be clipped, `job_list` shows the newest IDs first in a compact
 list. Short `job_output` replies prioritize job state and read timeouts over titles.
+If only the status fits, the next poll can still read the pending output.
 
 Set `--bash-yield-after` or `GOMCP_BASH_YIELD_AFTER` to change the initial wait, or use
 `none` to disable early handoff. It requires `job_list`, `job_output` and `job_kill`,

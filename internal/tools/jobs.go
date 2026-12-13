@@ -111,7 +111,7 @@ func (j jobMeta) limit() time.Duration {
 	if j.Deadline == nil {
 		return 0
 	}
-	return j.Deadline.Sub(j.Started).Round(time.Second)
+	return j.Deadline.Sub(j.Started)
 }
 
 // tmuxPane and tmuxSession are exact tmux targets for a job's session.
@@ -598,6 +598,7 @@ func (m *jobManager) trackPipe(j *jobMeta, p startedPipe, reaped chan struct{}) 
 
 type startedPipe struct {
 	exited        <-chan struct{}
+	releaseGroup  func() // disarm group cancellation after inherited output drains
 	published     func() // release ownership of exit status publication
 	pid           int
 	windowsGroup  string
@@ -963,8 +964,6 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	m.advanceMark(j.ID, mark, size)
-
 	text := cleanTerminal(data)
 	header := fmt.Sprintf("[%s: %s; output bytes %d-%d", j.label(), st.Text, start, size)
 	if skipped > 0 {
@@ -992,34 +991,48 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	body := clip(strings.TrimRight(text, "\n"), o.Max)
 	// The outer tool clip keeps only the first and last half. A long title
 	// can otherwise hide the entire status, including a read timeout.
-	if n := o.ReplyLimit; n > 0 && len(header) > n/2 && len(header)+1+len(body) > n {
-		return compactOutput(j.ID, st, matched, waitExpired, body, n), nil
+	reply := header + "\n" + body
+	if n := o.ReplyLimit; n > 0 && len(header) > n/2 && len(reply) > n {
+		var shown bool
+		reply, shown = compactOutput(j.ID, st, matched, waitExpired, body, n)
+		if !shown && len(data) > 0 {
+			// A status-only reply must leave the bytes for a plain poll.
+			return reply, ctx.Err()
+		}
 	}
-	return header + "\n" + body, nil
+	if err := m.advanceMark(ctx, j.ID, mark, size); err != nil {
+		return "", err
+	}
+	return reply, nil
 }
 
-func compactOutput(id int, st jobState, matched, waitExpired bool, body string, limit int) string {
+// Prefer the state and actual output to repeating an ID the reader supplied.
+// The bool reports whether any of the body could be returned.
+func compactOutput(id int, st jobState, matched, waitExpired bool, body string, limit int) (string, bool) {
 	status := st.short()
 	switch {
 	case waitExpired:
 		status += "; output wait expired"
-	case matched:
+	case matched && len(status+"; matched") <= limit && !st.incomplete:
 		status += "; matched"
 	}
 	header := fmt.Sprintf("job %d: %s", id, status)
-	if len(header) > limit {
-		// The reader already has the ID. Even at the minimum automatic
-		// handoff budget it needs to distinguish a read from a job timeout.
-		header = strings.Replace(status, "output wait expired", "wait expired", 1)
+	if len(header)+1+len(body) > limit {
+		header = status
+		if len(header) > limit {
+			header = strings.Replace(status, "output wait expired", "wait expired", 1)
+		}
 	}
 	room := limit - len(header) - 1
-	if room < 4 {
-		return header
+	if len(body) <= room {
+		return header + "\n" + body, true
 	}
-	if len(body) > room {
-		body = "..." + strings.ToValidUTF8(body[len(body)-room+3:], "")
+	if room > 3 {
+		if tail := strings.ToValidUTF8(body[len(body)-room+3:], ""); tail != "" {
+			return header + "\n..." + tail, true
+		}
 	}
-	return header + "\n" + body
+	return header, false
 }
 
 // errBadMark is readMark's error for a read mark file that holds no byte
@@ -1063,24 +1076,37 @@ func (m *jobManager) readMark(id int) (int64, error) {
 // abandoned before its reply was delivered, or this one may be, and output
 // is better shown twice than never. A mark that holds no offset is
 // replaced, so reads without an offset work again.
-func (m *jobManager) advanceMark(id int, mark, size int64) {
+func (m *jobManager) advanceMark(ctx context.Context, id int, mark, size int64) error {
 	m.marks.Lock()
 	defer m.marks.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cur, err := m.readMark(id)
 	if !errors.Is(err, errBadMark) && (err != nil || cur != mark || size <= cur) {
-		return
+		return ctx.Err()
 	}
 	// Not for a job that another call has just removed.
 	if _, err := os.Stat(m.path(id, ".json")); err != nil {
-		return
+		return ctx.Err()
 	}
-	_ = writeAtomic(m.path(id, ".read"), []byte(strconv.FormatInt(size, 10)))
+	// Cursor persistence is best effort, but cancellation before the rename
+	// must leave the old position intact, including during a Windows retry.
+	err = writeAtomicContext(ctx, m.path(id, ".read"), []byte(strconv.FormatInt(size, 10)))
+	if err != nil {
+		return ctx.Err()
+	}
+	return nil
 }
 
 // writeAtomic replaces path with data through a temporary file and a
 // rename, so a reader in this or another gomcp process sees the old
 // content or the new, never a torn file.
 func writeAtomic(path string, data []byte) error {
+	return writeAtomicContext(context.Background(), path, data)
+}
+
+func writeAtomicContext(ctx context.Context, path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
@@ -1093,6 +1119,9 @@ func writeAtomic(path string, data []byte) error {
 		// On Windows the rename fails while another process has the file
 		// open: try again for a moment.
 		for try := 1; ; try++ {
+			if err = ctx.Err(); err != nil {
+				break
+			}
 			if err = os.Rename(f.Name(), path); err == nil || try == 5 {
 				break
 			}
