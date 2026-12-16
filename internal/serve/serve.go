@@ -148,6 +148,17 @@ func bearer(token string, log *slog.Logger, next http.Handler) http.Handler {
 	})
 }
 
+func canonicalHost(host string) string {
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	if !strings.Contains(host, ":") {
+		host = strings.TrimSuffix(host, ".")
+		if strings.HasSuffix(host, ".") {
+			return ""
+		}
+	}
+	return host
+}
+
 // hosts rejects requests whose Host header is not in allowed (any port).
 func hosts(allowed []string, log *slog.Logger, next http.Handler) http.Handler {
 	if len(allowed) == 0 {
@@ -161,15 +172,15 @@ func hosts(allowed []string, log *slog.Logger, next http.Handler) http.Handler {
 		if host, _, err := net.SplitHostPort(h); err == nil {
 			h = host
 		}
-		norm = append(norm, strings.ToLower(strings.Trim(h, "[]")))
+		norm = append(norm, canonicalHost(h))
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
-		host = strings.ToLower(strings.Trim(host, "[]"))
-		if !slices.Contains(norm, host) {
+		host = canonicalHost(host)
+		if host == "" || !slices.Contains(norm, host) {
 			log.Warn("rejected request for a host not in the allow-list", "host", r.Host, "remote", r.RemoteAddr)
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
