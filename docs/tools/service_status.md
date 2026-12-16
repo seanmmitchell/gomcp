@@ -17,6 +17,9 @@ Inspect a service or list services matching a state. Available in stateless and 
 
 ## Result and behavior
 
+If `systemctl show` exceeds the output limit, `service_status` returns an error. Narrow
+the unit glob or raise `--max-output` to retrieve complete properties.
+
 With systemd and a unit name, the report includes available unit properties and recent status
 output. An inactive unit is a valid result. A missing unit is an error. Without a name,
 systemd returns a table of matching loaded services and a count. Invalid unit names fail
