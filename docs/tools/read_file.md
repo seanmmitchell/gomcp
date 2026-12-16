@@ -17,6 +17,9 @@ Read a range of lines from a regular text file. Available in stateless and state
 
 ## Result and behavior
 
+For small output budgets, `read_file` reserves at most half for the footer. Large line
+limits can extend through the end of the file.
+
 Returns the lines as text. A partial result identifies the range and gives the next offset
 when more lines remain. A very long line may be truncated to fit the output budget. The tool
 emits LF after each returned line, including a final unterminated line, and replaces invalid
