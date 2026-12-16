@@ -204,8 +204,23 @@ type jobManager struct {
 }
 
 type pipeJob struct {
-	stdin io.WriteCloser
-	busy  atomic.Bool // a write to stdin is still waiting for the job to read
+	stdin  io.WriteCloser
+	closed atomic.Bool
+	busy   atomic.Bool // a write to stdin is still waiting for the job to read
+}
+
+func (p *pipeJob) closeInput() error {
+	if !p.busy.CompareAndSwap(false, true) {
+		return errors.New("the job has not read its earlier input yet (its stdin is full); try again later")
+	}
+	defer p.busy.Store(false)
+	if p.closed.Swap(true) {
+		return errors.New("the job has closed stdin")
+	}
+	if err := p.stdin.Close(); err != nil {
+		return fmt.Errorf("closing job stdin: %w", err)
+	}
+	return nil
 }
 
 // pipeInputWait is how long job_input waits for a pipe job to take its
@@ -220,6 +235,10 @@ var pipeInputWait = 5 * time.Second
 func (p *pipeJob) write(ctx context.Context, s string) error {
 	if !p.busy.CompareAndSwap(false, true) {
 		return errors.New("the job has not read its earlier input yet (its stdin is full); try again later")
+	}
+	if p.closed.Load() {
+		p.busy.Store(false)
+		return errors.New("the job has closed stdin")
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -1144,7 +1163,7 @@ func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bo
 	if p == nil {
 		return fmt.Errorf("job %d was started by another gomcp process; without tmux only that process can send it input", j.ID)
 	}
-	if p.stdin == nil {
+	if p.stdin == nil || p.closed.Load() {
 		return fmt.Errorf("job %d has closed stdin; use job_kill to signal it", j.ID)
 	}
 	if text != "" || enter {
@@ -1162,7 +1181,9 @@ func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bo
 				return err
 			}
 		case "C-d":
-			p.stdin.Close()
+			if err := p.closeInput(); err != nil {
+				return err
+			}
 		case "Enter":
 			if err := p.write(ctx, "\n"); err != nil {
 				return err
