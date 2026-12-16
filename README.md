@@ -213,6 +213,9 @@ gomcp serve --wait-mode allow --wait-targets 192.0.2.0/24,db.example.com
 gomcp serve --wait-mode block --wait-targets 169.254.169.254,fd00:ec2::254
 ```
 
+For IPv4-mapped IPv6 targets, use `/96` or longer. Write an IPv4 network directly as
+`192.0.2.0/24` or use `::ffff:192.0.2.0/120`.
+
 The deprecated `--wait-hosts` and `GOMCP_WAIT_HOSTS` still work. A legacy list alone selects
 `allow`. When migrating that list to `--wait-targets`, also set `--wait-mode allow` to keep
 the same reach. An explicit mode takes precedence, and `--wait-targets=` clears inherited targets.

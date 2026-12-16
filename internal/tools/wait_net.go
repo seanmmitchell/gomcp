@@ -142,6 +142,10 @@ func newNetPolicy(mode WaitMode, targets []string) (*netPolicy, error) {
 			if err != nil {
 				return nil, badWaitTarget(h)
 			}
+			// Masking a shorter prefix loses the IPv4 mapping marker.
+			if pfx.Addr().Is4In6() && pfx.Bits() < 96 {
+				return nil, fmt.Errorf("--wait-targets: %q needs /96 or longer for IPv4-mapped IPv6. Use an IPv4 CIDR for IPv4 addresses", h)
+			}
 			p.nets = append(p.nets, unmapPrefix(pfx.Masked()))
 		default:
 			if ip, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")); err == nil {
