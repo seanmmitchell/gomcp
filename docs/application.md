@@ -73,6 +73,9 @@ account through logs, process listings and readable files.
 
 ## Sessions and path resolution
 
+On FreeBSD, private-state checks require the kernel to identify the opened path with
+`F_KINFO`. Failure to obtain an absolute path causes the file operation to fail.
+
 Stateless calls start independent shells. The file tools expand `~` and resolve relative paths
 against the service user's home directory. Windows file tools accept local paths and refuse
 network shares, mapped network drives and device paths.

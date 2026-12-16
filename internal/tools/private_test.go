@@ -423,11 +423,11 @@ func TestSkipByIdentity(t *testing.T) {
 	}
 }
 
-// TestOpenedPath: on Linux, macOS and Windows the system gives the path of
+// TestOpenedPath: on Linux, macOS, FreeBSD and Windows the system gives the path of
 // an open file, which checkOpen checks.
 func TestOpenedPath(t *testing.T) {
 	switch runtime.GOOS {
-	case "linux", "darwin", "windows":
+	case "linux", "darwin", "freebsd", "windows":
 	default:
 		t.Skip("no path for an open file here")
 	}

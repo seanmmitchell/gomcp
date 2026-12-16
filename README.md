@@ -134,6 +134,9 @@ Kernel files and FUSE mounts that refuse in-place writes can require truncation,
 write can leave a short file. On macOS and FreeBSD the FUSE fallback requires `bash` to be enabled.
 On Linux a write may wait for an NFS or SMB lease holder to release the file.
 
+FreeBSD requires kernel support for `F_KINFO` when private-state checks apply. File tools
+refuse an opened path they cannot verify in that mode.
+
 Windows file tools reject UNC shares, mapped network drives, device paths and links or junctions
 to nonlocal volumes. A target can change between a path check and the open. The shell uses the
 service account's normal filesystem access.
