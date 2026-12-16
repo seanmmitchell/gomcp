@@ -156,6 +156,16 @@ type toolCall struct {
 
 func (toolCall) TableName() string { return "tool_calls" }
 
+// postgresKeyword recognizes a leading keyword in a libpq connection string.
+// Plain paths (including directories containing '=') remain valid.
+func postgresKeyword(key string) bool {
+	switch key {
+	case "user", "password", "host", "hostaddr", "port", "dbname", "database", "service", "servicefile", "passfile", "sslmode", "sslrootcert", "sslcert", "sslkey", "connect_timeout", "application_name", "options", "target_session_attrs", "channel_binding", "search_path", "client_encoding":
+		return true
+	}
+	return false
+}
+
 // Open connects to the database and migrates it to the current schema
 // (unless o.NoMigrate).
 func Open(ctx context.Context, o Options) (*Store, error) {
@@ -167,6 +177,13 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 	case "sqlite":
 		if o.DSN == "" {
 			return nil, errors.New("the SQLite audit database needs a file path")
+		}
+		// Reject connection strings before treating any credentials as path components.
+		value := strings.ToLower(strings.TrimSpace(o.DSN))
+		key, _, pair := strings.Cut(value, "=")
+		if strings.HasPrefix(value, "postgres://") || strings.HasPrefix(value, "postgresql://") ||
+			(pair && postgresKeyword(strings.TrimSpace(key))) {
+			return nil, errors.New("PostgreSQL connection string supplied for SQLite: set --audit-db postgres")
 		}
 		if err := prepareSQLiteFile(o.DSN); err != nil {
 			return nil, err

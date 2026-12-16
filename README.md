@@ -359,6 +359,7 @@ input. See [systemd installation and upgrades](#systemd-installation-and-upgrade
 
 gomcp records each tool call's host, client, arguments and start time, then adds the outcome,
 duration and up to 65,536 bytes of output. SQLite is the default at `<data-dir>/audit.db`.
+Set `--audit-db postgres` for PostgreSQL URLs and keyword connection strings.
 Use `audit_log` from MCP or run the CLI as the service user with the server's audit settings.
 
 ```sh

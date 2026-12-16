@@ -127,6 +127,7 @@ retrying. gomcp never replays an interrupted command.
 
 An audit receipt records a call's start, identity and arguments, then its outcome, duration and
 retained output. A record without a result can appear as `RUNNING`, `INTERRUPTED` or `UNFINISHED`.
+Set `--audit-db postgres` for PostgreSQL URLs and keyword connection strings.
 Startup requires the configured audit database to open successfully. After startup, call recording
 is best effort by default. With `--audit-required`, gomcp refuses a call whose start cannot be
 recorded. `audit_log` remains available and is itself recorded at completion. Combining
