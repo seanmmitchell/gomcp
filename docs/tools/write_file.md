@@ -24,6 +24,8 @@ already added. A permission or close error can arrive after all bytes were writt
 file and check its mode before retrying, especially before appending again. On Unix a write
 can clear set-user-ID or set-group-ID bits. Concurrent readers can see a partial write, and a
 crash or a filesystem that requires truncation can leave partial content.
+On macOS and FreeBSD, retrying a FUSE write with truncation requires either `bash` or
+`--audit-log-details` to be enabled.
 See [file writes and path handling](../../README.md#files-and-directories).
 
 ## Example arguments
