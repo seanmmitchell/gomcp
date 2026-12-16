@@ -406,6 +406,12 @@ If writing a result fails after recording the start, the execution process retri
 <details>
 <summary>Share a PostgreSQL audit database across hosts</summary>
 
+For a remote database, use `sslmode=verify-full` and the DNS name on the server certificate
+in both the owner and service DSNs. For example, a service credential could contain
+`postgres://audit_writer@db.example.org/gomcp?sslmode=verify-full&sslrootcert=/etc/gomcp/ca.pem`.
+Make the CA file readable by both services. Without an explicit SSL mode, the driver normally
+prefers TLS but can fall back to plaintext.
+
 Configure each host with its own database role. A shared credential lets any host use the
 permissions of every other host. The owner handles schema migrations. As a PostgreSQL superuser,
 create the owner and database.
