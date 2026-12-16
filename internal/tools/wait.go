@@ -27,7 +27,7 @@ type waitIn struct {
 	Closed   bool   `json:"closed,omitempty" jsonschema:"with port: wait until it stops accepting connections instead"`
 	URL      string `json:"url,omitempty" jsonschema:"http(s) URL: wait until a GET returns status"`
 	Status   int    `json:"status,omitempty" jsonschema:"with url: required status code (default: any 2xx)"`
-	Contains string `json:"contains,omitempty" jsonschema:"with url: the body must also contain this text"`
+	Contains string `json:"contains,omitempty" jsonschema:"with url: the first 1 MiB of the response body must contain this text"`
 	Insecure bool   `json:"insecure,omitempty" jsonschema:"with url: accept any TLS certificate (self-signed lab hosts)"`
 	File     string `json:"file,omitempty" jsonschema:"file path: wait until it exists, or with pattern until a new line matches"`
 	Journal  string `json:"journal,omitempty" jsonschema:"systemd unit: wait until a new journal entry for it matches pattern"`
