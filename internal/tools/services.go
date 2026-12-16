@@ -228,12 +228,18 @@ func (r *registry) journal(ctx context.Context, in journalIn) (string, error) {
 	if res.TimedOut {
 		return "", errors.New("journalctl timed out after 60s: narrow the query with unit, since or lines")
 	}
+	return journalEntries(res, in.Grep)
+}
+
+func journalEntries(res result, grep string) (string, error) {
 	out := strings.TrimRight(res.Output, "\n")
-	// journalctl --grep exits 1 when nothing matched.
-	if res.ExitCode != 0 && !(res.ExitCode == 1 && in.Grep != "") {
+	// Both a grep miss and a failed query can exit 1.
+	trimmed := strings.TrimSpace(out)
+	empty := trimmed == "" || trimmed == "-- No entries --"
+	if res.ExitCode != 0 && !(res.ExitCode == 1 && grep != "" && empty) {
 		return "", fmt.Errorf("journalctl exited with status %d: %s", res.ExitCode, out)
 	}
-	if out == "" {
+	if empty {
 		out = "-- No entries --"
 	}
 	return out, nil
