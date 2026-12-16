@@ -176,7 +176,7 @@ func (f durationFlag) Set(s string) error {
 	return nil
 }
 
-// checkEnv fails on a bad GOMCP_* duration or boolean whose flag was not
+// checkEnv fails on a bad GOMCP_* duration, integer or boolean whose flag was not
 // given on the command line, which would replace it.
 func (s *state) checkEnv(fs *flag.FlagSet) error {
 	set := map[string]bool{}
@@ -210,7 +210,7 @@ type state struct {
 	auditDB, auditDSN, auditDSNFile, auditRetain string
 	auditOutput                                  int
 	auditMigrate                                 bool
-	// envErrs are bad GOMCP_* duration and boolean values, by flag name:
+	// envErrs are bad GOMCP_* duration, integer and boolean values, by flag name:
 	// an error unless the flag is given on the command line (see checkEnv).
 	// envWarns are bad booleans that are only warned about (envWarnings).
 	envErrs  map[string]error
@@ -265,7 +265,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.tmuxSocket, "tmux-socket", "GOMCP_TMUX_SOCKET", "gomcp", "tmux server name (tmux -L) background jobs run on")
 	str(&o.jobBackend, "job-backend", "GOMCP_JOB_BACKEND", "auto", "background jobs run in tmux (attachable, interactive), as plain processes (pipe), or auto: tmux when installed")
 	str(&o.auditRetain, "audit-retention", "GOMCP_AUDIT_RETENTION", "", "delete audit records older than this, e.g. 90d (default: keep all)")
-	fs.IntVar(&o.auditOutput, "audit-output", envInt("GOMCP_AUDIT_OUTPUT", 65536), "most bytes of each call's output to keep in the audit log; 0 keeps none (GOMCP_AUDIT_OUTPUT)")
+	fs.IntVar(&o.auditOutput, "audit-output", o.envInt("audit-output", "GOMCP_AUDIT_OUTPUT", 65536), "most bytes of each call's output to keep in the audit log; 0 keeps none (GOMCP_AUDIT_OUTPUT)")
 	addStateFlags(fs, &o.state)
 	// A GOMCP_* boolean that is neither true nor false (systemd keeps a
 	// comment after a value as part of it) is an error (checkEnv) when the
@@ -289,7 +289,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	boolean(&o.auditRequired, "audit-required", "GOMCP_AUDIT_REQUIRED", true, "refuse every tool call but audit_log (which only reads the log) whose start cannot be recorded in the audit log, instead of running it unrecorded")
 	boolean(&o.auditAllHosts, "audit-log-all-hosts", "GOMCP_AUDIT_LOG_ALL_HOSTS", false, "let audit_log show the calls of every host sharing the audit database, not only this host's")
 	boolean(&o.auditLogDetails, "audit-log-details", "GOMCP_AUDIT_LOG_DETAILS", false, "let audit_log show the output, errors and arguments of every call on a server without bash (--read-only), which withholds them by default, and let its file tools open the data directory and audit database")
-	fs.IntVar(&o.maxOutput, "max-output", envInt("GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
+	fs.IntVar(&o.maxOutput, "max-output", o.envInt("max-output", "GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
 	// Durations take days too (7d). A bad GOMCP_* value is an error (checkEnv).
 	dur := func(p *time.Duration, flagName, env string, def time.Duration, none bool, help string) {
 		*p = def
@@ -744,11 +744,17 @@ func envBoolOr(key string, def bool) (bool, error) {
 	return def, fmt.Errorf("%s=%q: use true or false", key, v)
 }
 
-func envInt(key string, def int) int {
-	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil {
-		return n
+func (s *state) envInt(name, key string, def int) int {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return def
 	}
-	return def
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		s.envErrs[name] = fmt.Errorf("%s: expected a decimal integer", key)
+		return def
+	}
+	return n
 }
 
 // waitTargetsUnused warns about --wait-targets rules that nothing uses: with
