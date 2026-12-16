@@ -102,6 +102,12 @@ one).
 
 ## Cutting a release
 
+Before opening the release PR, check the `go` directive in `go.mod` against Go security
+releases for the standard library packages gomcp uses. If a fix requires a newer patch,
+raise the minimum on `dev` and update the README build instructions. Run `govulncheck ./...`
+with that minimum toolchain. CI and release builds read the version from `go.mod`, and the
+same minimum applies to `go install` from source.
+
 1. Open a pull request from `dev` into `main` titled `Release vX.Y.Z`, with
    the `skip-changelog` label. Describe what changed since the previous tag
    and any upgrade steps. Once the checks pass, merge it (merge commit).
