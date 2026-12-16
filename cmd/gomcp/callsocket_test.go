@@ -2,46 +2,28 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
-	"io"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
 
-// stubSystemctl points the package seams at a fake systemctl that prints the
-// given properties in order, one unit per call.
-func stubSystemctl(t *testing.T, props []string) string {
+// stubCallSocket replaces the systemd probes for the duration of a test. A
+// host map holds the systemctl output per unit; checksum is the answer the
+// hash check gives.
+func stubCallSocket(t *testing.T, host map[string]string, checksum bool) {
 	t.Helper()
-	dir := t.TempDir()
-	// The script prints the property block matching the unit name.
-	var body string
-	for i, name := range []string{"gomcp.service", "gomcp-calls.service", "gomcp-calls.socket"} {
-		body += "if [ \"$4\" = \"" + name + "\" ]; then printf '%s' '" + props[i] + "'; exit 0; fi\n"
+	oldProps, oldSum, oldRoot := unitProperties, checksumOK, unitRoot
+	unitProperties = func(_ context.Context, name string) (string, error) {
+		out, ok := host[name]
+		if !ok {
+			return "", errors.New("no such unit")
+		}
+		return out, nil
 	}
-	body += "exit 1\n"
-	script := filepath.Join(dir, "systemctl")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	sums := filepath.Join(dir, "call-units.sha256")
-	// Hash the stub for real: sha256sum --check fails on an empty list, and a
-	// made-up digest would never match.
-	sum, err := fileHash(script)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(sums, []byte(sum+"  "+script+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	oldSysctl, oldSums, oldRoot := systemctlPath, unitSums, unitRoot
-	systemctlPath, unitSums, unitRoot = script, sums, "/etc/systemd/system/"
-	t.Cleanup(func() { systemctlPath, unitSums, unitRoot = oldSysctl, oldSums, oldRoot })
-	return script
+	checksumOK = func(context.Context) bool { return checksum }
+	unitRoot = "/etc/systemd/system/"
+	t.Cleanup(func() { unitProperties, checksumOK, unitRoot = oldProps, oldSum, oldRoot })
 }
 
 // A site that adds a drop-in to either call unit (a KillMode, a Slice,
@@ -50,35 +32,48 @@ func stubSystemctl(t *testing.T, props []string) string {
 // client, which only sees a dead socket, and takes down bash, the file tools
 // and every host tool except guest_health.
 func TestCallSocketOtherSettingsIsRecoverable(t *testing.T) {
-	const stock = "FragmentPath=ROOTNAME\nDropInPaths=\nNeedDaemonReload=no\n"
-	const dropIn = "FragmentPath=ROOTNAME\nDropInPaths=/etc/systemd/system/NAME.d/x.conf\nNeedDaemonReload=no\n"
-	unit := func(body, name string) string {
-		out := strings.ReplaceAll(body, "ROOT", "/etc/systemd/system/")
-		return strings.ReplaceAll(out, "NAME", name)
-	}
 	names := []string{"gomcp.service", "gomcp-calls.service", "gomcp-calls.socket"}
 
+	// unit renders one systemctl property block for the named unit.
+	unit := func(name string, dropin bool) string {
+		drop := ""
+		if dropin {
+			drop = "/etc/systemd/system/" + name + ".d/x.conf"
+		}
+		return "FragmentPath=/etc/systemd/system/" + name + "\nDropInPaths=" + drop + "\nNeedDaemonReload=no\n"
+	}
+	stock := func() map[string]string {
+		host := map[string]string{}
+		for _, n := range names {
+			host[n] = unit(n, false)
+		}
+		return host
+	}
+
+	// which is the index of the unit that carries the drop-in, -1 for none.
 	cases := []struct {
-		name  string
-		which int // index of the unit that carries the drop-in, -1 for none
-		want  string
+		name   string
+		which  int
+		verify bool
+		want   string
 	}{
-		{name: "stock units keep the socket", which: -1, want: "/run/gomcp-calls/worker.sock"},
-		{name: "drop-in on the worker falls back", which: 1, want: ""},
-		{name: "drop-in on the front falls back", which: 0, want: ""},
-		{name: "drop-in on the socket falls back", which: 2, want: ""},
+		{name: "stock units keep the socket", which: -1, verify: true, want: "/run/gomcp-calls/worker.sock"},
+		{name: "drop-in on the front falls back", which: 0, verify: true},
+		{name: "drop-in on the worker falls back", which: 1, verify: true},
+		{name: "drop-in on the socket falls back", which: 2, verify: true},
+		{name: "stale checksum falls back", which: -1},
+		{name: "systemd unavailable falls back", which: -2, verify: true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			var props []string
-			for i, n := range names {
-				body := stock
-				if i == c.which {
-					body = dropIn
-				}
-				props = append(props, unit(body, n))
+			host := stock()
+			if c.which >= 0 {
+				host[names[c.which]] = unit(names[c.which], true)
 			}
-			stubSystemctl(t, props)
+			if c.which == -2 {
+				host = map[string]string{}
+			}
+			stubCallSocket(t, host, c.verify)
 			got, err := callSocket(context.Background(), "auto", slog.New(slog.DiscardHandler))
 			if got != c.want {
 				t.Errorf("callSocket = %q, want %q", got, c.want)
@@ -95,23 +90,36 @@ func TestCallSocketOtherSettingsIsRecoverable(t *testing.T) {
 
 // An explicit setting is returned as-is without probing systemd at all.
 func TestCallSocketExplicitSetting(t *testing.T) {
-	systemctlPath = "/nonexistent/systemctl"
+	unitProperties = func(context.Context, string) (string, error) {
+		t.Fatal("systemd must not be probed for an explicit setting")
+		return "", nil
+	}
 	got, err := callSocket(context.Background(), "/run/custom.sock", slog.New(slog.DiscardHandler))
 	if got != "/run/custom.sock" || err != nil {
 		t.Fatalf("callSocket = %q, %v", got, err)
 	}
 }
 
-// fileHash returns the hex SHA-256 of a file, for the sums fixture.
-func fileHash(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
+// stockUnit reads systemctl's property output; a drop-in path, another
+// fragment or a pending daemon reload all mean "not stock".
+func TestStockUnit(t *testing.T) {
+	const frag = "/etc/systemd/system/gomcp.service"
+	ok := "FragmentPath=" + frag + "\nDropInPaths=\nNeedDaemonReload=no\n"
+	if !stockUnit(ok, frag) {
+		t.Error("stock properties rejected")
 	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+	cases := map[string]string{
+		"drop-in":       "FragmentPath=" + frag + "\nDropInPaths=/x/y.conf\nNeedDaemonReload=no\n",
+		"other file":    "FragmentPath=/etc/systemd/system/other.service\nDropInPaths=\nNeedDaemonReload=no\n",
+		"needs reload":  "FragmentPath=" + frag + "\nDropInPaths=\nNeedDaemonReload=yes\n",
+		"missing props": "",
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	for name, props := range cases {
+		if stockUnit(props, frag) {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if !strings.Contains(ok, frag) {
+		t.Fatal("fixture lost the fragment path")
+	}
 }

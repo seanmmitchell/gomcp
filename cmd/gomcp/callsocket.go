@@ -9,13 +9,28 @@ import (
 	"time"
 )
 
-// Overridable so tests need neither systemd nor a stock installation.
+// Overridable so tests need neither systemd nor a stock installation. These
+// are functions rather than command paths: a suite path must hold on hosts
+// without /usr/bin (macOS) and on Windows, where a shebang script is not
+// executable on its own.
 var (
-	systemctlPath = "/usr/bin/systemctl"
-	sha256Path    = "/usr/bin/sha256sum"
-	unitRoot      = "/etc/systemd/system/"
-	unitSums      = "/etc/gomcp/call-units.sha256"
+	unitProperties = showUnitProperties
+	checksumOK     = unitsChecksumOK
+	unitRoot       = "/etc/systemd/system/"
+	unitSums       = "/etc/gomcp/call-units.sha256"
 )
+
+// showUnitProperties runs systemctl show for one unit.
+func showUnitProperties(ctx context.Context, name string) (string, error) {
+	out, err := exec.CommandContext(ctx, "/usr/bin/systemctl", "show", "--all", "--property=FragmentPath,DropInPaths,NeedDaemonReload", name).Output()
+	return string(out), err
+}
+
+// unitsChecksumOK reports whether the installed units still match the hashes
+// recorded at install time.
+func unitsChecksumOK(ctx context.Context) bool {
+	return exec.CommandContext(ctx, "/usr/bin/sha256sum", "--check", "--status", unitSums).Run() == nil
+}
 
 // errOtherSettings means the installed units are not the stock ones, so a
 // socket worker would not share the front's settings. It is recoverable: the
@@ -34,13 +49,13 @@ func callSocket(ctx context.Context, setting string, log *slog.Logger) (string, 
 	const socket = "/run/gomcp-calls/worker.sock"
 	ok := true
 	for _, name := range []string{"gomcp.service", "gomcp-calls.service", "gomcp-calls.socket"} {
-		out, err := exec.CommandContext(check, systemctlPath, "show", "--all", "--property=FragmentPath,DropInPaths,NeedDaemonReload", name).Output()
-		if err != nil || !stockUnit(string(out), unitRoot+name) {
+		out, err := unitProperties(check, name)
+		if err != nil || !stockUnit(out, unitRoot+name) {
 			ok = false
 			break
 		}
 	}
-	if ok && exec.CommandContext(check, sha256Path, "--check", "--status", unitSums).Run() == nil {
+	if ok && checksumOK(check) {
 		return socket, nil
 	}
 	return "", errOtherSettings
