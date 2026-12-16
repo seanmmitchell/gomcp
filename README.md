@@ -428,10 +428,11 @@ maintenance window. A host with `--audit-required` can refuse calls during a lon
 
 To limit waits during an initial attempt, add `lock_timeout=1s statement_timeout=4s` to
 the **owner's** keyword DSN, or append `?lock_timeout=1s&statement_timeout=4s` to a URL
-(use `&` if it already has query parameters). These example budgets apply per statement.
-The lock timeout limits acquisition only. The statement timeout can also interrupt the
-scan. A timeout aborts the affected transaction. If that happens, leave hosts paused and
-retry the migration with a longer statement timeout. Verify the schema before resuming
+(use `&` if it already has query parameters). The one-second limit applies separately to each lock
+acquisition attempt. The four-second limit applies to each statement, including the index
+scan. A timeout aborts the affected transaction. Keep hosts paused and resolve lock
+contention after a lock timeout. If the scan exceeds the statement budget, increase that
+budget for the maintenance window. Retry the migration and verify the schema before resuming
 traffic. Databases already at version 4 do not repeat the scan.
 
 ```sh
