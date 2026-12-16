@@ -265,8 +265,8 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.tmuxSocket, "tmux-socket", "GOMCP_TMUX_SOCKET", "gomcp", "tmux server name (tmux -L) background jobs run on")
 	str(&o.jobBackend, "job-backend", "GOMCP_JOB_BACKEND", "auto", "background jobs run in tmux (attachable, interactive), as plain processes (pipe), or auto: tmux when installed")
 	str(&o.auditRetain, "audit-retention", "GOMCP_AUDIT_RETENTION", "", "delete audit records older than this, e.g. 90d (default: keep all)")
-	fs.IntVar(&o.auditOutput, "audit-output", o.envInt("audit-output", "GOMCP_AUDIT_OUTPUT", 65536), "most bytes of each call's output to keep in the audit log; 0 keeps none (GOMCP_AUDIT_OUTPUT)")
 	addStateFlags(fs, &o.state)
+	fs.IntVar(&o.auditOutput, "audit-output", o.envInt("audit-output", "GOMCP_AUDIT_OUTPUT", 65536), "most bytes of each call's output to keep in the audit log; 0 keeps none (GOMCP_AUDIT_OUTPUT)")
 	// A GOMCP_* boolean that is neither true nor false (systemd keeps a
 	// comment after a value as part of it) is an error (checkEnv) when the
 	// flag turns on a protection: a typo must not leave --read-only or
