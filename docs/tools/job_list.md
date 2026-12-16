@@ -6,6 +6,8 @@ Find jobs and the IDs needed to read or control them. Available when `bash` and 
 
 | Name | JSON type | Required | Meaning |
 | --- | --- | --- | --- |
+| `state` | string | No | Only jobs in this state: running, exited, gone or unknown. Matched as a substring, case-insensitively. |
+| `limit` | integer | No | Most jobs to list, newest first. Default: every retained job. |
 | `session` | string | Stateful only | An open ID from `session_start`. Omit this field in stateless mode. |
 
 ## Result and behavior

@@ -26,8 +26,7 @@ func TestMain(m *testing.M) {
 	// missing-token check serve indefinitely.
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
-		name := strings.ToUpper(key)
-		if strings.HasPrefix(name, "GOMCP_") || name == "JOB_HANDOFF" || name == "CREDENTIALS_DIRECTORY" {
+		if isCLISetting(key) {
 			if err := os.Unsetenv(key); err != nil {
 				panic(err)
 			}
@@ -53,9 +52,20 @@ func TestCLIWithInheritedSettings(t *testing.T) {
 	}
 }
 
+// isCLISetting reports the variables TestMain unsets: the CLI's own settings
+// plus the systemd credential directory that supplies them.
+func isCLISetting(name string) bool {
+	name = strings.ToUpper(name)
+	return strings.HasPrefix(name, "GOMCP_") || name == "JOB_HANDOFF" || name == "CREDENTIALS_DIRECTORY"
+}
+
+// runArgs runs a command with a deadline: a regression that blocks would
+// otherwise hang the package until the go test timeout.
 func runArgs(args ...string) (int, string, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	var out, errb bytes.Buffer
-	code := run(context.Background(), args, &out, &errb)
+	code := run(ctx, args, &out, &errb)
 	return code, out.String(), errb.String()
 }
 
