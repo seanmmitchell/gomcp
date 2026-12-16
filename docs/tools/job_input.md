@@ -17,6 +17,9 @@ Send text or terminal keys to a running job and read its reply. Available when `
 
 ## Result and behavior
 
+For tmux jobs, `job_input` sends long text in UTF-8 chunks before Enter and named keys.
+If a later chunk fails, earlier text may already have reached the job.
+
 Text is sent first, followed by Enter unless suppressed, then any named keys. With keys alone
 there is no automatic Enter. With only an ID, the tool sends Enter. The reply starts at the
 end of the log observed before input is sent. Earlier unread bytes can therefore be

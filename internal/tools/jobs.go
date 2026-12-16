@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gofrs/flock"
 )
@@ -1102,6 +1103,25 @@ func readOpen(f *os.File, offset, limit int64) ([]byte, int64, int64, error) {
 // tmuxKey accepts tmux key names: C-c, M-x, Enter, Escape, Up, F1, ...
 var tmuxKey = regexp.MustCompile(`^([CMS]-)*[A-Za-z0-9]+$|^[[:punct:]]$`)
 
+// tmux packs each send-keys command into a bounded protocol message.
+func sendTmuxText(text string, send func(string) error) error {
+	const chunk = 4096
+	for len(text) > 0 {
+		n := min(chunk, len(text))
+		for n > 0 && n < len(text) && !utf8.RuneStart(text[n]) {
+			n--
+		}
+		if n == 0 {
+			return errors.New("invalid UTF-8 in job input")
+		}
+		if err := send(tmuxArg(text[:n])); err != nil {
+			return err
+		}
+		text = text[n:]
+	}
+	return nil
+}
+
 // input types text into the job, optionally followed by Enter, then keys.
 func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bool, keys []string) error {
 	for _, k := range keys {
@@ -1116,10 +1136,11 @@ func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bo
 		return fmt.Errorf("job %d is not running (%s)", j.ID, st.Text)
 	}
 	if j.Backend == "tmux" {
-		if text != "" {
-			if _, err := m.tmuxCmd(ctx, j, "send-keys", "-t", j.paneTarget(), "-l", "--", tmuxArg(text)); err != nil {
-				return err
-			}
+		if err := sendTmuxText(text, func(arg string) error {
+			_, err := m.tmuxCmd(ctx, j, "send-keys", "-t", j.paneTarget(), "-l", "--", arg)
+			return err
+		}); err != nil {
+			return err
 		}
 		if enter {
 			if _, err := m.tmuxCmd(ctx, j, "send-keys", "-t", j.paneTarget(), "Enter"); err != nil {
