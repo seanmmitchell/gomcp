@@ -241,6 +241,9 @@ func (r *registry) journal(ctx context.Context, in journalIn) (string, error) {
 
 // syslog is the journal fallback for hosts without journald.
 func (r *registry) syslog(ctx context.Context, in journalIn, lines int) (string, error) {
+	if strings.ContainsAny(in.Unit, "*?[") {
+		return "", errors.New("unit globs require journalctl. Use a literal unit name for syslog")
+	}
 	var path string
 	for _, p := range []string{"/var/log/syslog", "/var/log/messages"} {
 		if _, err := os.Stat(p); err == nil {

@@ -23,6 +23,8 @@ Read recent system logs under the service account's access policy. Available in 
 
 ## Result and behavior
 
+The `journal` syslog fallback rejects unit globs. Supply a literal unit name or use a host with `journalctl`.
+
 The server applies the whitespace setting to `grep` and validates the resulting expression
 with Go's regular expression engine. With `journalctl`, it passes that expression to
 `--grep` and returns the most recent matching entries in short ISO format.
