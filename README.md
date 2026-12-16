@@ -301,8 +301,10 @@ If the shell exits while children in its group still hold the output pipe,
 an automatic job can show `running (draining output)`. Its deadline and
 `job_kill` still apply during that wait.
 
-Set `--job-handoff` or `JOB_HANDOFF` to change the initial wait, or use
-`none` to disable early handoff. It requires `job_list`, `job_output` and `job_kill`,
+Set `--job-handoff` or `JOB_HANDOFF` to a wait of at least `5s`. Positive waits
+below `5s` fall back to the `15s` default. Use `0`, `0s` or `none` to disable early
+handoff and wait for completion or the execution timeout.
+Early handoff requires `job_list`, `job_output` and `job_kill`,
 an output budget of at least 23 bytes for a complete job ID,
 an execution timeout longer than the wait and a job maximum that covers that timeout.
 Passing `background_on_timeout` as either boolean waits for the execution deadline.

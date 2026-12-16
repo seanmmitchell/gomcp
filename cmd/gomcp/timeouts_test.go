@@ -51,25 +51,41 @@ func TestTimeoutFlags(t *testing.T) {
 	if o, err = parse("--background-on-timeout=false"); err != nil || o.toolsConfig(nil).BackgroundOnTimeout {
 		t.Errorf("flag did not override the handoff default: %v", err)
 	}
-	if o, err = parse("--job-handoff", "none"); err != nil || o.toolsConfig(nil).JobHandoff >= 0 {
-		t.Errorf("flag did not disable early handoff: %v", err)
-	}
-	t.Setenv("JOB_HANDOFF", "none")
-	if o, err = parse(); err != nil || o.toolsConfig(nil).JobHandoff >= 0 {
-		t.Errorf("JOB_HANDOFF=none did not disable early handoff: %v", err)
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+	}{
+		{"none", noLimit},
+		{"0", noLimit},
+		{"0s", noLimit},
+		{"1ms", 15 * time.Second},
+		{"4999ms", 15 * time.Second},
+		{"5s", 5 * time.Second},
+		{"5.5s", 5500 * time.Millisecond},
+	} {
+		t.Setenv("JOB_HANDOFF", tc.value)
+		o, err = parse()
+		if got := o.toolsConfig(nil).JobHandoff; err != nil || got != tc.want {
+			t.Errorf("JOB_HANDOFF=%s: got %v, %v, want %v", tc.value, got, err, tc.want)
+		}
+		t.Setenv("JOB_HANDOFF", "10s")
+		o, err = parse("--job-handoff", tc.value)
+		if got := o.toolsConfig(nil).JobHandoff; err != nil || got != tc.want {
+			t.Errorf("--job-handoff %s: got %v, %v, want %v", tc.value, got, err, tc.want)
+		}
 	}
 	t.Setenv("JOB_HANDOFF", "invalid")
 	if _, err = parse(); err == nil || !strings.Contains(err.Error(), "JOB_HANDOFF") {
 		t.Errorf("bad JOB_HANDOFF: %v", err)
 	}
-	if o, err = parse("--job-handoff", "750ms"); err != nil || o.toolsConfig(nil).JobHandoff != 750*time.Millisecond {
+	if o, err = parse("--job-handoff", "750ms"); err != nil || o.toolsConfig(nil).JobHandoff != 15*time.Second {
 		t.Errorf("flag did not replace bad JOB_HANDOFF: %v", err)
 	}
 	t.Setenv("JOB_HANDOFF", "")
 
 	// Bad values: an error, from a flag or from the environment, unless
 	// a flag replaces the bad variable.
-	for _, args := range [][]string{{"--timeout", "0"}, {"--timeout", "none"}, {"--wait-timeout", "-5m"}, {"--job-timeout", "soon"}} {
+	for _, args := range [][]string{{"--timeout", "0"}, {"--timeout", "none"}, {"--wait-timeout", "-5m"}, {"--job-timeout", "soon"}, {"--job-timeout", "0s"}, {"--job-handoff", "-1s"}} {
 		if _, err := parse(args...); err == nil {
 			t.Errorf("%v: no error", args)
 		}

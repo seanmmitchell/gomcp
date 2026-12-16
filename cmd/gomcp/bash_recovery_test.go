@@ -49,7 +49,7 @@ func TestBashHandoffWithoutAudit(t *testing.T) {
 		t.Skip("requires bash")
 	}
 	t.Setenv("GOMCP_CALL_SOCKET", "")
-	t.Setenv("JOB_HANDOFF", "300ms")
+	t.Setenv("JOB_HANDOFF", "5s")
 	for _, mode := range []string{"automatic", "explicit"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)

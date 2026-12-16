@@ -37,8 +37,10 @@ execution deadline. Use `job_kill` to stop remaining writers in the group.
 
 Early handoff requires `job_list`, `job_output` and `job_kill`, an execution limit longer than
 the initial wait and a job maximum large enough for that limit. The server can adjust
-the wait with `JOB_HANDOFF` or `--job-handoff`, or disable it with `none`. If the normal reply would
-be clipped, early handoff returns only `job <id>`. Output budgets below 23 bytes
+the wait with `JOB_HANDOFF` or `--job-handoff`. Positive waits below `5s` use the
+`15s` default. Set `0`, `0s` or `none` to disable early handoff and wait for completion
+or the execution timeout. If the normal reply would be clipped, early handoff
+returns only `job <id>`. Output budgets below 23 bytes
 disable early handoff to reserve space for any job ID. A stateful shell that is
 still restoring its session must finish that step before handoff.
 Closing a session after restoration leaves the active command eligible for handoff.

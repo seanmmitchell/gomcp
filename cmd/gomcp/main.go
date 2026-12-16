@@ -143,8 +143,9 @@ const noLimit time.Duration = -1
 // durationFlag is a duration flag that also takes days (7d) and, if none
 // is set, "none" or 0 for no limit.
 type durationFlag struct {
-	p    *time.Duration
-	none bool
+	p       *time.Duration
+	none    bool
+	handoff bool
 }
 
 func (f durationFlag) String() string {
@@ -167,7 +168,16 @@ func (f durationFlag) Set(s string) error {
 	if err != nil {
 		return err
 	}
-	if d == 0 {
+	if f.handoff {
+		// Zero disables early handoff. A shorter positive wait is a
+		// configuration mistake, so keep the normal foreground window.
+		switch {
+		case d == 0:
+			d = noLimit
+		case d < 5*time.Second:
+			d = tools.DefaultJobHandoff
+		}
+	} else if d == 0 {
 		if f.none {
 			return fmt.Errorf("bad duration %q: use e.g. 30m, 24h or 7d, or none", s)
 		}
@@ -294,7 +304,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	// Durations take days too (7d). A bad environment value is an error (checkEnv).
 	dur := func(p *time.Duration, flagName, env string, def time.Duration, none bool, help string) {
 		*p = def
-		f := durationFlag{p: p, none: none}
+		f := durationFlag{p: p, none: none, handoff: flagName == "job-handoff"}
 		if v, ok := os.LookupEnv(env); ok && strings.TrimSpace(v) != "" {
 			if err := f.Set(v); err != nil {
 				*p = def
@@ -304,7 +314,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 		fs.Var(f, flagName, help+" ("+env+")")
 	}
 	dur(&o.defaultTimeout, "timeout", "GOMCP_TIMEOUT", 15*time.Minute, false, "default bash timeout")
-	dur(&o.jobHandoff, "job-handoff", "JOB_HANDOFF", tools.DefaultJobHandoff, true, "return a job ID after this much foreground Bash execution without extending the deadline (none disables early handoff)")
+	dur(&o.jobHandoff, "job-handoff", "JOB_HANDOFF", tools.DefaultJobHandoff, true, "return a job ID after this much foreground Bash execution without extending the deadline (0, 0s or none disables early handoff, positive waits below 5s use 15s)")
 	boolean(&o.backgroundOnTimeout, "background-on-timeout", "GOMCP_BACKGROUND_ON_TIMEOUT", false, "by default continue eligible foreground Bash and native tool calls as jobs when their timeout expires")
 	dur(&o.maxTimeout, "max-timeout", "GOMCP_MAX_TIMEOUT", 24*time.Hour, false, "longest bash timeout a call may ask for")
 	dur(&o.waitTimeout, "wait-timeout", "GOMCP_WAIT_TIMEOUT", time.Minute, false, "default wait_for timeout")

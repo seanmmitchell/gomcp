@@ -105,8 +105,10 @@ idle limit is seven days and is enforced while a stateful server uses that direc
 | Foreground call with timeout handoff | A completed inline result if it finishes in time, otherwise a job ID when an extension is allowed. A handed-off shell command keeps its original closed stdin and uses pipes. |
 | Condition wait | Elapsed time and the observation that satisfied the condition, or a tool error at timeout. Monitoring a job with `wait_for` leaves that job running if the wait expires. |
 
-For [Bash](tools/bash.md), `--job-handoff` (`JOB_HANDOFF`, default `15s`,
-`none` to disable) controls the initial wait. Early handoff uses the same process
+For [Bash](tools/bash.md), `--job-handoff` (`JOB_HANDOFF`) controls the initial wait.
+Positive waits below `5s` fall back to the `15s` default. Values of `5s` or more
+apply as configured. Set `0`, `0s` or `none` to disable early handoff.
+Early handoff uses the same process
 and preserves the execution deadline, including any configured extension. It applies when
 `background_on_timeout` is omitted or null, the timeout exceeds the wait and fits the job
 maximum, `--max-output` is at least 23 bytes, and `job_list`, `job_output` and
