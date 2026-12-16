@@ -89,7 +89,12 @@ func openAudit(ctx context.Context, s state, maxOutput int, log *slog.Logger) (*
 		if s.dataDir == "" { // never ./audit.db
 			return nil, errors.New("no data directory for the audit database: set --data-dir or --audit-dsn")
 		}
-		dsn = filepath.Join(s.dataDir, "audit.db")
+		// A data directory is always a path, even if its first component
+		// looks like a PostgreSQL setting (for example, host=local).
+		dsn, err = filepath.Abs(filepath.Join(s.dataDir, "audit.db"))
+		if err != nil {
+			return nil, fmt.Errorf("resolving the default audit database path: %w", err)
+		}
 	}
 	st, err := audit.Open(ctx, audit.Options{Driver: s.auditDB, DataDir: s.dataDir, DSN: dsn, MaxOutput: maxOutput, MaxArgs: 256 << 10, NoMigrate: !s.auditMigrate, Logger: log})
 	if err != nil {

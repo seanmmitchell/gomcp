@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -155,6 +156,16 @@ type toolCall struct {
 }
 
 func (toolCall) TableName() string { return "tool_calls" }
+
+// postgresKeyword recognizes a leading keyword in a libpq connection string.
+// Plain paths (including directories containing '=') remain valid.
+func postgresKeyword(key string) bool {
+	switch key {
+	case "user", "password", "host", "hostaddr", "port", "dbname", "database", "service", "servicefile", "passfile", "sslmode", "sslrootcert", "sslcert", "sslkey", "connect_timeout", "application_name", "options", "target_session_attrs", "channel_binding", "search_path", "client_encoding":
+		return true
+	}
+	return false
+}
 
 // Open connects to the database and migrates it to the current schema
 // (unless o.NoMigrate).
@@ -319,6 +330,10 @@ func sqliteContended(err error) bool {
 	return false
 }
 
+// A server setting can precede the connection keywords. Look for two
+// assignments separated by whitespace, not just two '=' signs in a path.
+var postgresAssignments = regexp.MustCompile(`(?s)^[a-z_][a-z0-9_.]*\s*=.*\s+[a-z_][a-z0-9_.]*\s*=`)
+
 // prepareSQLiteFile creates the database file and its directory private
 // to the user (the log holds commands and their output). It refuses ones
 // that are not (see privfs): a symlink, another user's, a directory others
@@ -326,6 +341,12 @@ func sqliteContended(err error) bool {
 // read. SQLite gives the -wal and -shm files the database's mode; existing
 // ones are checked as well.
 func prepareSQLiteFile(path string) error {
+	value := strings.ToLower(strings.TrimSpace(path))
+	key, _, pair := strings.Cut(value, "=")
+	if strings.HasPrefix(value, "postgres://") || strings.HasPrefix(value, "postgresql://") ||
+		pair && (postgresKeyword(strings.TrimSpace(key)) || postgresAssignments.MatchString(value)) {
+		return errors.New("PostgreSQL connection string supplied for SQLite: set --audit-db postgres")
+	}
 	if err := privfs.MkdirAll(filepath.Dir(path)); err != nil {
 		return fmt.Errorf("audit database: %w", err)
 	}
