@@ -433,3 +433,35 @@ func TestInstructions(t *testing.T) {
 	contains(t, Instructions(h, Config{ReadOnly: true}, ""), "read-only", "wait_for")
 	contains(t, Instructions(h, Config{Audit: &memAudit{}}, ""), "Prefer bash background: true", "background_on_timeout", "wait_for timeout leaves the job running", "audit_log")
 }
+
+// Parallel use is the biggest lever on wall-clock time, and it is easy to
+// lose from the text: keep it stated, and stated as its own rule.
+func TestInstructionsAskForParallelWork(t *testing.T) {
+	h := Host{Hostname: "box", Home: "/home/localadmin"}
+	for _, cfg := range []Config{{Shell: []string{"bash", "-lc"}}, {ReadOnly: true}} {
+		got := Instructions(h, cfg, "")
+		contains(t, got, "Work in parallel where the work allows it", "issued together rather than one after another",
+			"with & and wait", "instead of idling")
+	}
+	// The dedicated-tool suffix carries the same idea, and only appears when a
+	// job can actually be read back.
+	cfg := statefulConfig(t)
+	cfg.JobBackend = "pipe"
+	cs := connect(t, cfg)
+	catalog, err := cs.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var suffixed int
+	for _, tool := range catalog.Tools {
+		if tool.Name == "job_output" || tool.Name == "bash" {
+			continue
+		}
+		if strings.Contains(tool.Description, "issue them in parallel") {
+			suffixed++
+		}
+	}
+	if suffixed == 0 {
+		t.Fatal("no dedicated tool carries the parallel hint")
+	}
+}

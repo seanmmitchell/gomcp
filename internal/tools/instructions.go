@@ -27,7 +27,8 @@ func Instructions(h Host, cfg Config, extra string) string {
 			b.WriteString("It has its own workspace directory, where its bash calls start. ")
 		}
 	}
-	jobs := "Prefer bash background: true when running commands, especially if the runtime is uncertain or the command is interactive. " +
+	jobs := "Prefer bash background: true when running commands, especially if the runtime is uncertain or the command is interactive, " +
+		"so the call does not block: the job then proceeds while you do other work, including other tool calls in parallel. " +
 		"Use foreground for quick results. Follow jobs with job_output, job_input and job_kill. " +
 		"Give background jobs a short title describing their purpose and include it with the id on every job_output call. " +
 		"The foreground timeout defaults to " + FormatDuration(cfg.DefaultTimeout) + " (at most " +
@@ -59,6 +60,13 @@ func Instructions(h Host, cfg Config, extra string) string {
 	if !cfg.ReadOnly && !slices.Contains(cfg.Disabled, "bash") && !slices.Contains(cfg.Disabled, "job_output") {
 		b.WriteString("For long searches, waits and host queries, use background: true on the dedicated tool itself, then read its result with job_output. ")
 	}
+	// Parallel use is the single biggest lever on wall-clock time, so it is
+	// stated as a rule of its own rather than implied by the job advice.
+	b.WriteString("Work in parallel where the work allows it. Each call waits for its own result, so independent calls " +
+		"(several reads, searches or host queries; unrelated commands) should be issued together rather than one after " +
+		"another, and one bash call should hold independent commands joined with & and wait rather than serial &&. " +
+		"If a step is long or its runtime uncertain, send it as a background job and let the wait for the next step " +
+		"cover it instead of idling; collect it with job_output when you need it. ")
 	if cfg.Audit != nil && !slices.Contains(cfg.Disabled, "audit_log") {
 		b.WriteString("Every tool call is recorded. After a server restart, use session_list in stateful mode and audit_log to find the original call and its result before submitting work again. ")
 	}
