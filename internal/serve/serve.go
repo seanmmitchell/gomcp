@@ -29,14 +29,24 @@ import (
 	"github.com/seanmmitchell/gomcp/internal/tools"
 )
 
+const (
+	DefaultHTTPReadTimeout              = 5 * time.Minute
+	DefaultHTTPMaxConnections           = 400
+	DefaultHTTPMaxConnectionsPerSession = 40
+)
+
 // HTTPOptions configures the HTTP transport.
 type HTTPOptions struct {
-	Addr         string   // listen address, e.g. 10.0.0.5:8765
-	Token        string   // required bearer token
-	AllowedHosts []string // permitted Host header names (port ignored); empty allows any
-	TLSCert      string   // optional certificate and key files for HTTPS
-	TLSKey       string
-	Logger       *slog.Logger
+	Addr                     string   // listen address, e.g. 10.0.0.5:8765
+	Token                    string   // required bearer token
+	AllowedHosts             []string // permitted Host header names (port ignored); empty allows any
+	TLSCert                  string   // optional certificate and key files for HTTPS
+	TLSKey                   string
+	ReadTimeout              time.Duration
+	MaxConnections           int
+	MaxConnectionsPerSession int
+	Stateful                 bool // GoMCP tool sessions are enabled
+	Logger                   *slog.Logger
 }
 
 // Stdio serves s on stdin/stdout until the client disconnects or ctx ends.
@@ -51,6 +61,9 @@ func Stdio(ctx context.Context, s *mcp.Server) error {
 // Handler returns the HTTP handler: /mcp behind the bearer token and the
 // host check, and /healthz.
 func Handler(s *mcp.Server, o HTTPOptions) (http.Handler, error) {
+	if o.ReadTimeout < 0 || o.MaxConnections < 0 || o.MaxConnectionsPerSession < 0 {
+		return nil, errors.New("HTTP read timeout and connection limits must be positive")
+	}
 	if o.Token == "" {
 		return nil, errors.New("an HTTP server needs a bearer token")
 	}
@@ -68,7 +81,15 @@ func Handler(s *mcp.Server, o HTTPOptions) (http.Handler, error) {
 		r.Header.Set(tools.RemoteHeader, r.RemoteAddr)
 		mcpHandler.ServeHTTP(w, r.WithContext(tools.WithRequest(r.Context())))
 	})
-	mux.Handle("/mcp", bearer(o.Token, o.Logger, withRemote))
+	var calls http.Handler = withRemote
+	if o.Stateful {
+		limit := o.MaxConnectionsPerSession
+		if limit == 0 {
+			limit = DefaultHTTPMaxConnectionsPerSession
+		}
+		calls = limitSessionCalls(s, limit, calls)
+	}
+	mux.Handle("/mcp", bearer(o.Token, o.Logger, calls))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("ok\n"))
@@ -90,12 +111,8 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{
-		Handler:           h,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       2 * time.Minute,
-		// No write timeout: a bash call may run for up to a day (--max-timeout).
-	}
+	ln = limitConnections(ln, o.MaxConnections)
+	srv := newHTTPServer(h, o.ReadTimeout)
 	scheme := "http"
 	if o.TLSCert != "" {
 		scheme = "https"
@@ -126,6 +143,19 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 		return err
 	}
 	return nil
+}
+
+func newHTTPServer(h http.Handler, readTimeout time.Duration) *http.Server {
+	if readTimeout == 0 {
+		readTimeout = DefaultHTTPReadTimeout
+	}
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: min(10*time.Second, readTimeout),
+		ReadTimeout:       readTimeout,
+		IdleTimeout:       2 * time.Minute,
+		// No write timeout: a bash call may run for up to a day (--max-timeout).
+	}
 }
 
 // bearer rejects requests without "Authorization: Bearer <token>".

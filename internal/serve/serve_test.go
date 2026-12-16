@@ -197,6 +197,57 @@ func TestAllowedHostsWithPort(t *testing.T) {
 	}
 }
 
+// Request uploads have a deadline. A tool may take much longer to respond.
+func TestHTTPServerTimeouts(t *testing.T) {
+	for _, tc := range []struct {
+		timeout, wantRead, wantHeader time.Duration
+	}{
+		{0, 5 * time.Minute, 10 * time.Second},
+		{3 * time.Second, 3 * time.Second, 3 * time.Second},
+		{30 * time.Second, 30 * time.Second, 10 * time.Second},
+	} {
+		srv := newHTTPServer(http.NotFoundHandler(), tc.timeout)
+		if srv.ReadTimeout != tc.wantRead || srv.ReadHeaderTimeout != tc.wantHeader || srv.WriteTimeout != 0 {
+			t.Errorf("configured %v: read %v, header %v, write %v; want %v, %v, 0", tc.timeout,
+				srv.ReadTimeout, srv.ReadHeaderTimeout, srv.WriteTimeout, tc.wantRead, tc.wantHeader)
+		}
+	}
+}
+
+func TestHTTPResponseAfterReadTimeout(t *testing.T) {
+	for _, proto := range []int{1, 2} {
+		t.Run("HTTP"+strconv.Itoa(proto), func(t *testing.T) {
+			const readTimeout = 500 * time.Millisecond
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				if err != nil || string(b) != "request" {
+					http.Error(w, "incomplete body", http.StatusBadRequest)
+					return
+				}
+				// Simulate work continuing after the request upload is complete.
+				time.Sleep(2 * readTimeout)
+				io.WriteString(w, "finished")
+			})
+			ts := httptest.NewUnstartedServer(handler)
+			ts.Config = newHTTPServer(handler, readTimeout)
+			ts.EnableHTTP2 = proto == 2
+			ts.StartTLS()
+			defer ts.Close()
+			client := ts.Client()
+			client.Timeout = 10 * time.Second
+			res, err := client.Post(ts.URL, "text/plain", strings.NewReader("request"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			b, err := io.ReadAll(res.Body)
+			if err != nil || res.ProtoMajor != proto || res.StatusCode != http.StatusOK || string(b) != "finished" {
+				t.Fatalf("got %s %s, body %q, error %v", res.Proto, res.Status, b, err)
+			}
+		})
+	}
+}
+
 func TestHTTPShutdown(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -206,14 +257,24 @@ func TestHTTPShutdown(t *testing.T) {
 	ln.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- HTTP(ctx, newServer(t), HTTPOptions{Addr: addr, Token: token}) }()
+	go func() { done <- HTTP(ctx, newServer(t), HTTPOptions{Addr: addr, Token: token, MaxConnections: 1}) }()
 
+	// Keep the health check connection idle and verify that it uses the
+	// listener's only slot before shutting down.
+	client := &http.Client{Transport: &http.Transport{}, Timeout: 5 * time.Second}
+	defer client.CloseIdleConnections()
+	url := "http://" + addr + "/healthz"
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		res, err := http.Get("http://" + addr + "/healthz")
+		res, err := client.Get(url)
 		if err == nil {
+			_, err = io.Copy(io.Discard, res.Body)
 			res.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -221,6 +282,12 @@ func TestHTTPShutdown(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	other := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
+	if res, err := other.Get(url); err == nil {
+		res.Body.Close()
+		t.Fatal("second HTTP connection accepted while the first was idle")
+	}
+	client.CloseIdleConnections()
 	cancel()
 	select {
 	case err := <-done:
