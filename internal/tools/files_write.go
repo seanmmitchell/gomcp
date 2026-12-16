@@ -1107,6 +1107,9 @@ func appendFile(ctx context.Context, path, target string, data []byte, o writeOp
 	if err := o.private.checkOpen(f); err != nil {
 		return err
 	}
+	if now, err := os.Lstat(target); err != nil || !os.SameFile(st, now) {
+		return movedErr(path)
+	}
 	if err := setModeBefore(f, o); err != nil {
 		return err
 	}
