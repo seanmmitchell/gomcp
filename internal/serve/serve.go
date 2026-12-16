@@ -118,7 +118,15 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 		scheme = "https"
 	}
 	if o.Logger != nil {
-		o.Logger.Info("serving MCP", "url", fmt.Sprintf("%s://%s/mcp", scheme, ln.Addr()))
+		// State the reachable address: a specific bind address leaves
+		// 127.0.0.1 uncovered, which otherwise surprises a probe.
+		o.Logger.Info("serving MCP", "url", fmt.Sprintf("%s://%s/mcp", scheme, ln.Addr()),
+			"health", fmt.Sprintf("%s://%s/healthz", scheme, ln.Addr()))
+		if host, _, err := net.SplitHostPort(ln.Addr().String()); err == nil && host != "" &&
+			host != "::" && host != "0.0.0.0" && !strings.HasPrefix(host, "127.") && host != "::1" {
+			o.Logger.Info("listening on this address only: 127.0.0.1 is not covered, so probe " +
+				ln.Addr().String() + " rather than loopback")
+		}
 	}
 
 	errc := make(chan error, 1)

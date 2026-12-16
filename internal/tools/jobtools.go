@@ -43,7 +43,10 @@ type jobKillIn struct {
 	Remove bool   `json:"remove,omitempty" jsonschema:"also delete the finished job's session and output"`
 }
 
-type jobListIn struct{}
+type jobListIn struct {
+	State string `json:"state,omitempty" jsonschema:"only jobs in this state: running, exited, gone or unknown"`
+	Limit int    `json:"limit,omitempty" jsonschema:"most jobs to list, newest first (default: every retained job)"`
+}
 
 func (r *registry) addJobs() {
 	add(r, &mcp.Tool{
@@ -76,7 +79,8 @@ func (r *registry) addJobs() {
 		Name:  "job_list",
 		Title: "List background jobs",
 		Description: "List background jobs across sessions and connections with id, title when supplied, state, exit code, age, " +
-			"time limit, working directory and command, plus the tmux command a person can use to watch each one.",
+			"time limit, working directory and command, plus the tmux command a person can use to watch each one. " +
+			"state narrows the list to one kind of job and limit keeps a long-lived server's listing short.",
 	}, false, r.jobList)
 }
 
@@ -167,10 +171,31 @@ func (r *registry) jobKill(ctx context.Context, in jobKillIn) (string, error) {
 	return r.jobs.kill(ctx, j, in.Signal, in.Remove)
 }
 
-func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
+func (r *registry) jobList(ctx context.Context, in jobListIn) (string, error) {
 	r.jobs.expire(ctx) // so no job past its limit is listed as running
 	jobs := r.jobs.list()
+	// Resolve every state before filtering so the state filter sees the same
+	// text a caller would.
+	states := make([]jobState, len(jobs))
+	for i, j := range jobs {
+		states[i] = r.jobs.state(ctx, j)
+	}
+	if want := strings.ToLower(strings.TrimSpace(in.State)); want != "" {
+		kept := jobs[:0]
+		for i, j := range jobs {
+			if strings.Contains(strings.ToLower(states[i].short()), want) {
+				kept = append(kept, j)
+			}
+		}
+		jobs = kept
+	}
+	if in.Limit > 0 && len(jobs) > in.Limit {
+		jobs = jobs[:in.Limit]
+	}
 	if len(jobs) == 0 {
+		if in.State != "" || in.Limit > 0 {
+			return "no background jobs match", nil
+		}
 		return "no background jobs (start one with bash and background: true)", nil
 	}
 	// Older jobs may have no session recorded. Show that alongside the current sessions.
@@ -193,10 +218,8 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	canAttach := tmuxJobs && have("tmux")
 	owners := make(map[string]map[string]string)
 	attached := false
-	states := make([]jobState, len(jobs))
 	for i, j := range jobs {
-		st := r.jobs.state(ctx, j)
-		states[i] = st
+		st := states[i]
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st))
 		if sessions {
 			fmt.Fprintf(tw, "\t%s", orDash(j.AgentSession))

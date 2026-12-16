@@ -540,11 +540,18 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 		return errors.New("--audit-required needs the audit log, which --audit-db turns off")
 	}
 	if workerService {
-		if os.Getenv("GOMCP_CALL_SOCKET") == "auto" && callSocket(ctx, "auto", log) == "" {
-			return errors.New("custom systemd settings require explicit configuration of both call units")
-		}
 		if o.auditOff() {
+			// A worker without audit has nothing to report and the transport
+			// would wait on no stream: fatal whatever the unit shape.
 			return errors.New("call-service needs the audit database")
+		}
+		if os.Getenv("GOMCP_CALL_SOCKET") == "auto" {
+			// The socket gives the worker its own unit, which is only right
+			// while both units keep the settings the front was started with.
+			// Otherwise run in this unit: same settings, coarser shutdown.
+			if _, err := callSocket(ctx, "auto", log); err != nil {
+				log.Warn("using same-unit call workers: " + err.Error())
+			}
 		}
 		store := newWorkerAudit(o.state, o.auditOutput, log)
 		defer store.close()
@@ -576,7 +583,11 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	if store != nil || jobsEnabled(cfg) {
 		socket := ""
 		if store != nil {
-			socket = callSocket(ctx, os.Getenv("GOMCP_CALL_SOCKET"), log)
+			if s, err := callSocket(ctx, os.Getenv("GOMCP_CALL_SOCKET"), log); err != nil {
+				log.Warn("using same-unit call workers: " + err.Error())
+			} else {
+				socket = s
+			}
 		}
 		client := newCallClient(ctx, cfg, o.state, socket, level)
 		defer client.close()
