@@ -15,6 +15,10 @@ account running gomcp determines which files, processes and services its clients
 | `gomcp audit` and `gomcp audit migrate` | Query recorded calls or create and upgrade the audit schema with the configured database credentials. |
 | `gomcp token` and `gomcp version` | Print a random 256-bit bearer token or the build version. |
 
+Stdio skips blank lines. Invalid JSON and nesting beyond 1,000 levels produce a `-32700`
+response with a null ID. The server continues reading subsequent lines. Oversized frames
+and transport I/O errors can still terminate the connection.
+
 Serve flags override their corresponding `GOMCP_*` variables. `gomcp serve -h` lists the flags,
 environment equivalents and defaults. Linux provides the full set of host inspections. Other
 platforms advertise the configured tools but may return a partial report, use a fallback helper,
