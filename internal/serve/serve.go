@@ -150,8 +150,11 @@ func bearer(token string, log *slog.Logger, next http.Handler) http.Handler {
 
 func canonicalHost(host string) string {
 	host = strings.ToLower(strings.Trim(host, "[]"))
-	if !strings.Contains(host, ":") && len(host) > 1 {
+	if !strings.Contains(host, ":") {
 		host = strings.TrimSuffix(host, ".")
+		if strings.HasSuffix(host, ".") {
+			return ""
+		}
 	}
 	return host
 }
@@ -177,7 +180,7 @@ func hosts(allowed []string, log *slog.Logger, next http.Handler) http.Handler {
 			host = h
 		}
 		host = canonicalHost(host)
-		if !slices.Contains(norm, host) {
+		if host == "" || !slices.Contains(norm, host) {
 			log.Warn("rejected request for a host not in the allow-list", "host", r.Host, "remote", r.RemoteAddr)
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
