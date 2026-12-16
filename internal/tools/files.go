@@ -141,7 +141,7 @@ func (r *registry) readFile(ctx context.Context, in readIn) (string, error) {
 	if limit <= 0 {
 		limit = 2000
 	}
-	budget := r.cfg.MaxOutput - 200 // room for the footer
+	budget := r.cfg.MaxOutput - min(200, r.cfg.MaxOutput/2) // leave room for text and a footer
 
 	var out strings.Builder
 	n, last, full := 0, 0, false // lines seen, last line returned, budget exhausted
@@ -157,7 +157,7 @@ func (r *registry) readFile(ctx context.Context, in readIn) (string, error) {
 			break
 		}
 		n++
-		if n >= offset && n < offset+limit && !full {
+		if n >= offset && n-offset < limit && !full {
 			text := strings.TrimRight(string(line), "\r\n")
 			if cut {
 				text += " …[line truncated]"
@@ -176,7 +176,7 @@ func (r *registry) readFile(ctx context.Context, in readIn) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if full || n >= offset+limit-1 {
+		if full || n-offset >= limit-1 {
 			// Count the remaining lines without keeping them.
 			rest, err := countLines(ctx, br)
 			if err != nil {
