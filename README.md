@@ -420,6 +420,21 @@ REVOKE CONNECT ON DATABASE gomcp FROM PUBLIC;
 
 Run the migration using the owner's DSN initially and after each upgrade.
 
+**Upgrading from schema versions 1–3.** PostgreSQL migration 00004 adds `finished_at`
+and builds a partial index in the same transaction. It holds an exclusive table lock while
+scanning `tool_calls`, even when all existing timestamps are null. On a large shared store,
+schedule this migration before rolling out new servers. Pause calls on all hosts for the
+maintenance window. A host with `--audit-required` can refuse calls during a long wait.
+
+To limit waits during an initial attempt, add `lock_timeout=1s statement_timeout=4s` to
+the **owner's** keyword DSN, or append `?lock_timeout=1s&statement_timeout=4s` to a URL
+(use `&` if it already has query parameters). The one-second limit applies separately to each lock
+acquisition attempt. The four-second limit applies to each statement, including the index
+scan. A timeout aborts the affected transaction. Keep hosts paused and resolve lock
+contention after a lock timeout. If the scan exceeds the statement budget, increase that
+budget for the maintenance window. Retry the migration and verify the schema before resuming
+traffic. Databases already at version 4 do not repeat the scan.
+
 ```sh
 gomcp audit migrate --audit-db postgres --audit-dsn-file owner-dsn
 ```
