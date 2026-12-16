@@ -3,7 +3,7 @@
 // Over HTTP the MCP endpoint is /mcp (stateless streamable HTTP). Every
 // request to it must carry "Authorization: Bearer <token>"; the token is
 // compared in constant time. /healthz answers "ok" without a token, for
-// load balancers and monitoring. An optional Host allow-list guards
+// load balancers and monitoring. A Host allow-list guards
 // against DNS rebinding.
 //
 // The server is stateless: a tool call runs in the request that carries
@@ -33,7 +33,7 @@ import (
 type HTTPOptions struct {
 	Addr         string   // listen address, e.g. 10.0.0.5:8765
 	Token        string   // required bearer token
-	AllowedHosts []string // permitted Host header names (port ignored); empty allows any
+	AllowedHosts []string // permitted Host header names (port ignored); empty derives local names
 	TLSCert      string   // optional certificate and key files for HTTPS
 	TLSKey       string
 	Logger       *slog.Logger
@@ -73,7 +73,12 @@ func Handler(s *mcp.Server, o HTTPOptions) (http.Handler, error) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	return hosts(o.AllowedHosts, o.Logger, mux), nil
+	allowed := o.AllowedHosts
+	if len(allowed) == 0 {
+		allowed = defaultHosts(o.Addr)
+		o.Logger.Info("using default HTTP hosts", "hosts", allowed)
+	}
+	return hosts(allowed, o.Logger, mux), nil
 }
 
 // HTTP serves s over streamable HTTP until ctx ends, then shuts down
@@ -172,6 +177,10 @@ func hosts(allowed []string, log *slog.Logger, next http.Handler) http.Handler {
 		if !slices.Contains(norm, host) {
 			log.Warn("rejected request for a host not in the allow-list", "host", r.Host, "remote", r.RemoteAddr)
 			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if r.URL.Path != "/healthz" && !validOrigin(r.Header.Values("Origin"), norm) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
 		next.ServeHTTP(w, r)

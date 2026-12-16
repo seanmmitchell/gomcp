@@ -15,6 +15,12 @@ account running gomcp determines which files, processes and services its clients
 | `gomcp audit` and `gomcp audit migrate` | Query recorded calls or create and upgrade the audit schema with the configured database credentials. |
 | `gomcp token` and `gomcp version` | Print a random 256-bit bearer token or the build version. |
 
+The default HTTP list contains the bind host (local interface addresses for wildcard binds),
+machine hostname, `localhost`, `127.0.0.1` and `::1`. Explicit `--allowed-hosts` replaces it.
+On `/mcp`, a present Origin must be one HTTP or HTTPS origin with a listed hostname.
+Origin matching ignores one trailing DNS dot. An explicit port must be an integer from 0 to 65535.
+A disallowed Origin returns 403 before bearer authentication. Clients may omit Origin.
+
 Serve flags override their corresponding `GOMCP_*` variables. `gomcp serve -h` lists the flags,
 environment equivalents and defaults. Linux provides the full set of host inspections. Other
 platforms advertise the configured tools but may return a partial report, use a fallback helper,
