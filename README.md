@@ -378,7 +378,8 @@ The server must open its configured audit database to start. Once running, it re
 a best-effort basis by default. Set `--audit-required` to refuse calls whose start cannot be
 recorded. The `audit_log` tool remains available to inspect the database. `--audit-retention 90d`
 prunes completed calls older than 90 days at startup and then every six hours. It keeps
-unfinished receipts. On PostgreSQL, automatic pruning covers only the current host.
+unfinished receipts. Use `0` or `none` to keep all records. Surrounding whitespace is ignored.
+On PostgreSQL, automatic pruning covers only the current host.
 
 <details>
 <summary>Audit privacy and storage failures</summary>

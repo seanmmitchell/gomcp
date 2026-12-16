@@ -123,7 +123,7 @@ retrying. gomcp never replays an interrupted command.
 | --- | --- |
 | Jobs and output | `<data-dir>/jobs`. At job launch, gomcp prunes older records beyond the most recent 50 confirmed finished jobs. Jobs of unknown state are retained. |
 | Sessions | `<data-dir>/sessions`. Exported values can include credentials. Shell workspaces default to `~/gomcp-workspaces/<id>`. |
-| Audit database | SQLite at `<data-dir>/audit.db` by default. PostgreSQL can collect records from multiple hosts. Completed records are retained unless a retention period is configured. |
+| Audit database | SQLite at `<data-dir>/audit.db` by default. PostgreSQL can collect records from multiple hosts. Startup validates `--audit-retention` before opening the store. Empty, `0` and `none` retain completed records indefinitely. |
 
 An audit receipt records a call's start, identity and arguments, then its outcome, duration and
 retained output. A record without a result can appear as `RUNNING`, `INTERRUPTED` or `UNFINISHED`.
