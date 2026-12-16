@@ -359,7 +359,6 @@ input. See [systemd installation and upgrades](#systemd-installation-and-upgrade
 
 gomcp records each tool call's host, client, arguments and start time, then adds the outcome,
 duration and up to 65,536 bytes of output. SQLite is the default at `<data-dir>/audit.db`.
-Set `--audit-db postgres` for PostgreSQL URLs and keyword connection strings.
 Use `audit_log` from MCP or run the CLI as the service user with the server's audit settings.
 
 ```sh
@@ -406,6 +405,8 @@ If writing a result fails after recording the start, the execution process retri
 
 <details>
 <summary>Share a PostgreSQL audit database across hosts</summary>
+
+Set `--audit-db postgres` for PostgreSQL URLs and keyword connection strings.
 
 Configure each host with its own database role. A shared credential lets any host use the
 permissions of every other host. The owner handles schema migrations. As a PostgreSQL superuser,

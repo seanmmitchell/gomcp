@@ -178,13 +178,6 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 		if o.DSN == "" {
 			return nil, errors.New("the SQLite audit database needs a file path")
 		}
-		// Reject connection strings before treating any credentials as path components.
-		value := strings.ToLower(strings.TrimSpace(o.DSN))
-		key, _, pair := strings.Cut(value, "=")
-		if strings.HasPrefix(value, "postgres://") || strings.HasPrefix(value, "postgresql://") ||
-			(pair && postgresKeyword(strings.TrimSpace(key))) {
-			return nil, errors.New("PostgreSQL connection string supplied for SQLite: set --audit-db postgres")
-		}
 		if err := prepareSQLiteFile(o.DSN); err != nil {
 			return nil, err
 		}
@@ -343,6 +336,15 @@ func sqliteContended(err error) bool {
 // read. SQLite gives the -wal and -shm files the database's mode; existing
 // ones are checked as well.
 func prepareSQLiteFile(path string) error {
+	// Connection strings can start with a server setting before the usual
+	// host or user. Reject multiple assignments even with an unfamiliar key.
+	value := strings.ToLower(strings.TrimSpace(path))
+	key, rest, pair := strings.Cut(value, "=")
+	key = strings.TrimSpace(key)
+	multiple := strings.Contains(rest, "=") && strings.ContainsAny(rest, " \t\r\n") && !strings.ContainsAny(key, "/\\")
+	if strings.HasPrefix(value, "postgres://") || strings.HasPrefix(value, "postgresql://") || pair && (postgresKeyword(key) || multiple) {
+		return errors.New("PostgreSQL connection string supplied for SQLite: set --audit-db postgres")
+	}
 	if err := privfs.MkdirAll(filepath.Dir(path)); err != nil {
 		return fmt.Errorf("audit database: %w", err)
 	}
