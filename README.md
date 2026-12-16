@@ -512,6 +512,12 @@ corresponding `token` or `audit-dsn` credential from systemd. For `gomcp audit` 
 
 ### Systemd installation and upgrades
 
+For HTTPS, pass both `--tls-cert /etc/gomcp/tls.crt` and `--tls-key /etc/gomcp/tls.key`
+to the installer. Use absolute paths without spaces and give the service account read
+access. For an existing installation, edit `GOMCP_TLS_CERT` and `GOMCP_TLS_KEY` in the
+kept environment file. Alternatively, terminate TLS at a reverse proxy and bind gomcp
+to loopback. The `--allow` firewall limits connections but leaves HTTP traffic unencrypted.
+
 Edit `/etc/gomcp/gomcp.env` to configure an installed service. Unix release archives include
 the [example environment file](https://github.com/seanmmitchell/gomcp/blob/dev/deploy/systemd/gomcp.env.example)
 and [systemd units](https://github.com/seanmmitchell/gomcp/tree/dev/deploy/systemd) under `deploy/systemd/`.

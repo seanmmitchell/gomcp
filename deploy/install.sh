@@ -7,6 +7,8 @@
 #   --user NAME       account the tools run as (default: $SUDO_USER)
 #   --listen ADDR     address:port to serve on (default: this host's first IPv4 address, port 8765);
 #                     with a kept gomcp.env it must equal its GOMCP_HTTP, unless --force
+#   --tls-cert PATH   absolute certificate chain path (requires --tls-key)
+#   --tls-key PATH    absolute private key path readable by the service
 #   --allow IP        client (IPv4 or IPv6) allowed through the nftables firewall
 #                     (repeat for more); replaces the allow-list of an earlier install
 #   --no-firewall     remove the firewall an earlier install set up
@@ -31,6 +33,8 @@ set -eu
 
 user="${SUDO_USER:-}"
 listen=""
+tls_cert=""
+tls_key=""
 allow=""
 binary=""
 force=0
@@ -46,6 +50,8 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 	--user) user="${2:?--user needs a name}"; shift 2 ;;
 	--listen) listen="${2:?--listen needs address:port}"; shift 2 ;;
+	--tls-cert) tls_cert="${2:?--tls-cert needs a path}"; shift 2 ;;
+	--tls-key) tls_key="${2:?--tls-key needs a path}"; shift 2 ;;
 	--allow) allow="$allow${allow:+, }${2:?--allow needs an IP}"; shift 2 ;;
 	--no-firewall) nofw=1; shift ;;
 	--binary) binary="${2:?--binary needs a path}"; shift 2 ;;
@@ -96,6 +102,16 @@ if [ -z "$binary" ]; then
 fi
 [ -n "$binary" ] && [ -x "$binary" ] || die "no gomcp binary found; pass --binary"
 
+# New paths go on individual systemd EnvironmentFile lines.
+for path in "$tls_cert" "$tls_key"; do
+	case "$path" in
+	'') ;;
+	*[!a-zA-Z0-9_./+-]*) die "use simple absolute paths without spaces for TLS files" ;;
+	/*) ;;
+	*) die "TLS paths must be absolute" ;;
+	esac
+done
+
 # A kept gomcp.env decides the address gomcp listens on, so the firewall
 # below must guard that port, not --listen or the default.
 if [ -f "$env_file" ] && [ "$force" -ne 1 ]; then
@@ -107,6 +123,16 @@ if [ -f "$env_file" ] && [ "$force" -ne 1 ]; then
 		die "--listen $listen differs from GOMCP_HTTP=$kept in $env_file; pass --force to replace the file"
 	fi
 	listen="$kept"
+	kept_cert="$(sed -n 's/^[[:space:]]*GOMCP_TLS_CERT[[:space:]]*=[[:space:]]*//p' "$env_file" | tail -n 1 | tr -d "\"' \t\r")"
+	kept_key="$(sed -n 's/^[[:space:]]*GOMCP_TLS_KEY[[:space:]]*=[[:space:]]*//p' "$env_file" | tail -n 1 | tr -d "\"' \t\r")"
+	if [ -n "$tls_cert$tls_key" ] && { [ "$tls_cert" != "$kept_cert" ] || [ "$tls_key" != "$kept_key" ]; }; then
+		die "TLS options differ from $env_file, edit the file or pass --force to replace it"
+	fi
+	tls_cert="$kept_cert"
+	tls_key="$kept_key"
+fi
+if [ -n "$tls_cert$tls_key" ]; then
+	[ -n "$tls_cert" ] && [ -n "$tls_key" ] || die "TLS needs both --tls-cert and --tls-key"
 fi
 
 # Default listen address: the first global IPv4 address.
@@ -154,7 +180,16 @@ case "$host" in
 esac
 fqdn="$(hostname -f 2>/dev/null || true)"
 [ -n "$fqdn" ] && [ "$fqdn" != "$(hostname)" ] && hosts="$hosts,$fqdn"
-url="http://$url_host:$port"
+scheme=http
+if [ -n "$tls_cert" ]; then
+	scheme=https
+else
+	case "$host" in
+	localhost | 127.0.0.1 | '[::1]') ;;
+	*) echo "install.sh: warning: HTTP bearer tokens and traffic will be unencrypted" >&2 ;;
+	esac
+fi
+url="$scheme://$url_host:$port"
 
 unit_src="$here/systemd/gomcp.service"
 env_src="$here/systemd/gomcp.env.example"
@@ -268,6 +303,9 @@ if [ ! -f "$env_file" ] || [ "$force" -eq 1 ]; then
 	(umask 077 && sed -e "s|^GOMCP_HTTP=.*|GOMCP_HTTP=$listen|" \
 		-e "s|^GOMCP_ALLOWED_HOSTS=.*|GOMCP_ALLOWED_HOSTS=$hosts|" \
 		"$env_src" >"$env_file.new")
+	if [ -n "$tls_cert" ]; then
+		printf '\nGOMCP_TLS_CERT=%s\nGOMCP_TLS_KEY=%s\n' "$tls_cert" "$tls_key" >>"$env_file.new"
+	fi
 	mv -f "$env_file.new" "$env_file"
 else
 	echo "Keeping $env_file, listening on $listen (--force replaces it)"
