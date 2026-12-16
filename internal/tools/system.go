@@ -35,7 +35,7 @@ type Host struct {
 	Load            [3]float64
 	LoadOK          bool
 	MemTotal        int64 // bytes; 0 if unknown
-	MemAvailable    int64
+	MemAvailable    int64 // bytes, negative when unknown
 	SwapTotal       int64
 	SwapFree        int64
 	DiskTotal       int64 // of /, bytes; 0 if unknown
@@ -87,17 +87,24 @@ func ReadHost(ctx context.Context) Host {
 			}
 		}
 	}
-	mem := readKV("/proc/meminfo", ":")
-	kb := func(k string) int64 {
-		n, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(mem[k]), " kB"), 10, 64)
-		return n * 1024
-	}
-	h.MemTotal, h.MemAvailable = kb("MemTotal"), kb("MemAvailable")
-	h.SwapTotal, h.SwapFree = kb("SwapTotal"), kb("SwapFree")
+	h.readMemory(readKV("/proc/meminfo", ":"))
 	if total, free, used, ok := diskUsage("/"); ok {
 		h.DiskTotal, h.DiskFree, h.DiskUsedPercent = total, free, used
 	}
 	return h
+}
+
+func (h *Host) readMemory(mem map[string]string) {
+	kb := func(k string) int64 {
+		n, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(mem[k]), " kB"), 10, 64)
+		return n * 1024
+	}
+	h.MemTotal = kb("MemTotal")
+	h.MemAvailable = -1
+	if n, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimSpace(mem["MemAvailable"]), " kB"), 10, 64); err == nil && n >= 0 {
+		h.MemAvailable = n * 1024
+	}
+	h.SwapTotal, h.SwapFree = kb("SwapTotal"), kb("SwapFree")
 }
 
 // Summary describes the host in one sentence for the server instructions.
@@ -136,6 +143,18 @@ func readKV(path, sep string) map[string]string {
 		}
 	}
 	return m
+}
+
+func (h Host) memoryStatus() (string, string) {
+	if h.MemAvailable < 0 {
+		return humanSize(h.MemTotal) + "B total (available unknown)", ""
+	}
+	pct := 100 * float64(h.MemAvailable) / float64(h.MemTotal)
+	var warning string
+	if pct < 10 {
+		warning = fmt.Sprintf("only %.0f%% of memory available", pct)
+	}
+	return fmt.Sprintf("%sB available of %sB (%.0f%% free)", humanSize(h.MemAvailable), humanSize(h.MemTotal), pct), warning
 }
 
 type healthIn struct{}
@@ -180,10 +199,10 @@ func (r *registry) health(ctx context.Context, _ healthIn) (string, error) {
 		field("cpus", strconv.Itoa(h.CPUs))
 	}
 	if h.MemTotal > 0 {
-		pct := 100 * float64(h.MemAvailable) / float64(h.MemTotal)
-		field("memory", fmt.Sprintf("%sB available of %sB (%.0f%% free)", humanSize(h.MemAvailable), humanSize(h.MemTotal), pct))
-		if pct < 10 {
-			warn = append(warn, fmt.Sprintf("only %.0f%% of memory available", pct))
+		memory, warning := h.memoryStatus()
+		field("memory", memory)
+		if warning != "" {
+			warn = append(warn, warning)
 		}
 		if h.SwapTotal > 0 {
 			used := h.SwapTotal - h.SwapFree
