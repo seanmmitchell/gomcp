@@ -34,7 +34,7 @@ escaped whitespace and whitespace-only queries retain their meaning in every whi
 The display keeps the first 300 bytes of the line on a UTF-8 boundary
 and adds a marker when clipped, so the matching text can fall outside the displayed excerpt.
 If a line exceeds the 1 MiB scanner limit, the rest of that file goes unsearched and the file
-counts as skipped. An empty pattern, invalid regular expression or malformed glob fails the call.
+counts as skipped. An empty pattern, invalid regular expression or malformed glob fails the call. Glob validation covers the entire filter, even after a wildcard.
 The summary reports when the output budget or match limit stops the search.
 
 With `background: true`, the initial result is a job ID. Read the completed report or diagnostic

@@ -266,6 +266,14 @@ func (w *walker) walk(dir walkDir, path string, depth int) error {
 
 var errEnough = errors.New("enough results")
 
+// Match can stop at a mismatched chunk before checking later chunks.
+// For syntax checking, replace stars with an ordinary character so the
+// entire pattern forms one chunk. Inside a class or escape both are literals.
+func validateGlob(pattern string) error {
+	_, err := filepath.Match(strings.ReplaceAll(pattern, "*", "x"), "")
+	return err
+}
+
 func (r *registry) findFiles(ctx context.Context, in findIn) (string, error) {
 	root, err := filePathIn(r.dir(ctx), in.Path)
 	if err != nil {
@@ -280,7 +288,7 @@ func (r *registry) findFiles(ctx context.Context, in findIn) (string, error) {
 		pattern = strings.ToLower(pattern)
 	}
 	if pattern != "" {
-		if _, err := filepath.Match(pattern, ""); err != nil {
+		if err := validateGlob(pattern); err != nil {
 			return "", fmt.Errorf("bad glob %q: %w", in.Name, err)
 		}
 	}
@@ -381,7 +389,7 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 		return "", fmt.Errorf("bad pattern: %w (set literal to search for plain text)", err)
 	}
 	if in.Glob != "" {
-		if _, err := filepath.Match(in.Glob, ""); err != nil {
+		if err := validateGlob(in.Glob); err != nil {
 			return "", fmt.Errorf("bad glob %q: %w", in.Glob, err)
 		}
 	}
