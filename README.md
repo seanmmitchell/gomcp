@@ -512,6 +512,7 @@ corresponding `token` or `audit-dsn` credential from systemd. For `gomcp audit` 
 
 ### Systemd installation and upgrades
 
+Use brackets for IPv6, for example `--listen '[::1]:8765'` or `GOMCP_HTTP=[::1]:8765`.
 Edit `/etc/gomcp/gomcp.env` to configure an installed service. Unix release archives include
 the [example environment file](https://github.com/seanmmitchell/gomcp/blob/dev/deploy/systemd/gomcp.env.example)
 and [systemd units](https://github.com/seanmmitchell/gomcp/tree/dev/deploy/systemd) under `deploy/systemd/`.

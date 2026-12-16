@@ -5,7 +5,7 @@
 #
 # Options:
 #   --user NAME       account the tools run as (default: $SUDO_USER)
-#   --listen ADDR     address:port to serve on (default: this host's first IPv4 address, port 8765);
+#   --listen ADDR     address:port to serve on, e.g. [::1]:8765 (default: this host's first IPv4 address, port 8765);
 #                     with a kept gomcp.env it must equal its GOMCP_HTTP, unless --force
 #   --allow IP        client (IPv4 or IPv6) allowed through the nftables firewall
 #                     (repeat for more); replaces the allow-list of an earlier install
@@ -124,6 +124,10 @@ case "$listen" in
 *:*) ;;
 *) die "the listen address '$listen' needs host:port (from --listen or GOMCP_HTTP in $env_file)" ;;
 esac
+case "$host" in
+'['*']') ;;
+*:*) die "IPv6 listen addresses need brackets, for example [::1]:8765" ;;
+esac
 case "$port" in
 '' | 0* | *[!0-9]*) die "no valid port in the listen address '$listen' (from --listen or GOMCP_HTTP in $env_file)" ;;
 esac
@@ -138,7 +142,7 @@ addresses() {
 # (0.0.0.0, ::, or none) accepts connections on every address, so clients
 # may name any of them.
 case "$host" in
-'' | 0.0.0.0 | '[::]' | '::' | '*')
+'' | 0.0.0.0 | '[::]' | '*')
 	hosts="$(addresses | paste -sd, -)"
 	hosts="${hosts:+$hosts,}localhost,127.0.0.1,::1,$(hostname)"
 	url_host="$(addresses | head -n 1)"
