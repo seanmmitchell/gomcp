@@ -49,6 +49,7 @@ dist: ## build release archives and SHA256SUMS for every platform into dist/
 		echo "  $$name"; \
 		mkdir -p "dist/$$name"; \
 		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch GOARM=$$arm $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o "dist/$$name/gomcp$$ext" ./cmd/gomcp; \
+		GO="$(GO)" bash scripts/notices.sh "$$os" "$$arch" "$$arm" "dist/$$name/THIRD_PARTY_NOTICES" ; \
 		cp -R README.md LICENSE docs "dist/$$name/"; \
 		if [ "$$os" = windows ]; then \
 			(cd dist && zip -qr "$$name.zip" "$$name"); \
