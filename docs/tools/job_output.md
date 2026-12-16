@@ -18,6 +18,9 @@ Read a job's output stream or capture its visible terminal. Available when `bash
 
 ## Result and behavior
 
+Background logs have no size cap. `job_list` and `job_output` stream reads warn at 1 GiB.
+Remove finished jobs with `job_kill` and `remove: true` to reclaim space.
+
 Both stream and screen headers show the saved launch title when available, even if a caller
 omits the title or supplies a different one. gomcp normalizes whitespace and escapes
 control characters before clipping a long display title at 100 bytes on a UTF-8 boundary

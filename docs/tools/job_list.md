@@ -10,6 +10,8 @@ Find jobs and the IDs needed to read or control them. Available when `bash` and 
 
 ## Result and behavior
 
+A warning in the state column identifies logs of at least 1 GiB. There is no size cap.
+
 Lists jobs in the shared data directory across clients and sessions. The table includes ID,
 state, age, time limit, working directory and command. The working directory and command
 display control characters as escapes such as `\n` and `\t`. A running job shows the time left,

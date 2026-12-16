@@ -195,6 +195,9 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	attached := false
 	for _, j := range jobs {
 		st := r.jobs.state(ctx, j)
+		if info, err := os.Stat(r.jobs.path(j.ID, ".log")); err == nil && info.Size() >= largeJobLog {
+			st.Text += " (warning: log at least 1 GiB, no size cap)"
+		}
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st))
 		if sessions {
 			fmt.Fprintf(tw, "\t%s", orDash(j.AgentSession))

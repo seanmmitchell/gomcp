@@ -940,12 +940,17 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 			header += "; wait_for not matched yet"
 		}
 	}
+	if size >= largeJobLog {
+		header += "; warning: log at least 1 GiB, no size cap"
+	}
 	header += fmt.Sprintf("; next offset %d]", size)
 	if text == "" {
 		text = "(no new output)"
 	}
 	return header + "\n" + clip(strings.TrimRight(text, "\n"), o.Max), nil
 }
+
+var largeJobLog int64 = 1 << 30 // lowered in tests to avoid creating large files
 
 // errBadMark is readMark's error for a read mark file that holds no byte
 // offset: an older gomcp, which wrote it in place, died or ran out of disk
