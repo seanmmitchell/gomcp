@@ -21,7 +21,8 @@ platforms advertise the configured tools but may return a partial report, use a 
 or report an unsupported operation. [Installation and configuration](../README.md#configuration)
 
 On systemd 247 and later, `deploy/install.sh` enables the `audit-dsn` credential in both the
-transport and call-worker units when `/etc/gomcp/audit-dsn` exists. It regenerates these units
+transport and call-worker units when `/etc/gomcp/audit-dsn` exists. The installer requires brackets around IPv6 listen addresses, including those in a kept environment file.
+It regenerates these units
 from the shipped templates on installation and upgrade.
 
 ## Discovery and invocation
