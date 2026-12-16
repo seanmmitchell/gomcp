@@ -31,9 +31,8 @@ func TestReadOnlyServeKeepsOutOfState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperServe$")
-	cmd.Env = append(os.Environ(), "GOMCP_AUDIT_LOG_DETAILS=", "GOMCP_TEST_HELPER_SERVE="+strings.Join([]string{"serve",
-		"--read-only", "--data-dir", dir, "--audit-dsn", db, "--log-level", "error"}, "\n"))
+	cmd := exec.Command(os.Args[0], "serve", "--read-only", "--data-dir", dir, "--audit-dsn", db, "--log-level", "error")
+	cmd.Env = append(os.Environ(), "GOMCP_TEST_MAIN=1")
 	stdin, _ := cmd.StdinPipe()
 	stdout, _ := cmd.StdoutPipe()
 	var stderr strings.Builder
