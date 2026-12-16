@@ -134,7 +134,7 @@ func (p privateState) holds(q string) bool {
 // name check let through, if it is gomcp's private state or lies in it: a
 // symlink along the name can have changed in between. It compares the
 // open file with the private paths, and checks the path the system gives
-// for it (on Linux, macOS and Windows), which finds a file inside the data
+// for it (on Linux, macOS, FreeBSD and Windows), which finds a file inside the data
 // directory as well.
 func (p privateState) checkOpen(f *os.File) error { return p.checkOpenIn(f, nil) }
 
@@ -159,6 +159,9 @@ func (p privateState) checkOpenIn(f *os.File, cleared map[string]bool) error {
 	}
 	real, ok := openedPath(f)
 	if !ok || !filepath.IsAbs(real) {
+		if runtime.GOOS == "freebsd" {
+			return fmt.Errorf("cannot verify opened path for %s against private state", name)
+		}
 		return nil
 	}
 	if cleared[filepath.Dir(real)] {

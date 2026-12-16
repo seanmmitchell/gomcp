@@ -17,6 +17,8 @@ Read a range of lines from a regular text file. Available in stateless and state
 
 ## Result and behavior
 
+On FreeBSD with private-state checks enabled, an unverifiable open file returns an error.
+
 Returns the lines as text. A partial result identifies the range and gives the next offset
 when more lines remain. A very long line may be truncated to fit the output budget. The tool
 emits LF after each returned line, including a final unterminated line, and replaces invalid
