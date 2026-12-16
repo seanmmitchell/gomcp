@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"io"
 	"os"
 	"sync"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // The SDK decoder stops permanently after a syntax error. Validate one
@@ -57,8 +59,15 @@ func (r *frameReader) Read(p []byte) (int, error) {
 		if len(line) == 0 {
 			continue
 		}
-		if !json.Valid(line) || tooDeep(line) {
-			if _, err := io.WriteString(r.out, `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}`+"\n"); err != nil {
+		var reply string
+		switch {
+		case !json.Valid(line) || tooDeep(line):
+			reply = `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}`
+		case !validEnvelope(line):
+			reply = `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}`
+		}
+		if reply != "" {
+			if _, err := io.WriteString(r.out, reply+"\n"); err != nil {
 				return 0, err
 			}
 			continue
@@ -69,6 +78,37 @@ func (r *frameReader) Read(p []byte) (int, error) {
 	n := copy(p, r.pending)
 	r.pending = r.pending[n:]
 	return n, nil
+}
+
+// Decode before the SDK queues any batch members. A bad member or repeated
+// call ID would otherwise end the read loop and leave a partial batch.
+func validEnvelope(line []byte) bool {
+	if line[0] != '[' {
+		_, err := jsonrpc.DecodeMessage(line)
+		return err == nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(line))
+	if _, err := dec.Token(); err != nil || !dec.More() {
+		return false
+	}
+	seen := make(map[jsonrpc.ID]bool)
+	var raw json.RawMessage
+	for dec.More() {
+		if dec.Decode(&raw) != nil {
+			return false
+		}
+		msg, err := jsonrpc.DecodeMessage(raw)
+		if err != nil {
+			return false
+		}
+		if req, ok := msg.(*jsonrpc.Request); ok && req.IsCall() {
+			if seen[req.ID] {
+				return false
+			}
+			seen[req.ID] = true
+		}
+	}
+	return true
 }
 
 // Match the SDK's 1000-container limit. Syntax is already valid, so a

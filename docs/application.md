@@ -16,8 +16,11 @@ account running gomcp determines which files, processes and services its clients
 | `gomcp token` and `gomcp version` | Print a random 256-bit bearer token or the build version. |
 
 Stdio skips blank lines. Invalid JSON and nesting beyond 1,000 levels produce a `-32700`
-response with a null ID. The server continues reading subsequent lines. Oversized frames
-and transport I/O errors can still terminate the connection.
+response with a null ID. An undecodable JSON-RPC envelope, an empty batch or duplicate
+call IDs within a batch produce a single `-32600` response with a null ID. The server
+discards the whole line and continues reading. Oversized frames, protocol violations
+such as batching after negotiating a version without batch support, and transport I/O
+errors can still terminate the connection.
 
 Serve flags override their corresponding `GOMCP_*` variables. `gomcp serve -h` lists the flags,
 environment equivalents and defaults. Linux provides the full set of host inspections. Other
