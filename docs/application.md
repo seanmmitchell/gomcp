@@ -16,7 +16,7 @@ account running gomcp determines which files, processes and services its clients
 | `gomcp token` and `gomcp version` | Print a random 256-bit bearer token or the build version. |
 
 Serve flags override their corresponding `GOMCP_*` variables. `gomcp serve -h` lists the flags,
-environment equivalents and defaults. Linux provides the full set of host inspections. Other
+environment equivalents and defaults. Usage text omits token and audit DSN values. Linux provides the full set of host inspections. Other
 platforms advertise the configured tools but may return a partial report, use a fallback helper,
 or report an unsupported operation. [Installation and configuration](../README.md#configuration)
 

@@ -505,7 +505,8 @@ sudo rules to the inspection commands and arguments the service needs. If sudo p
 `timeout` wrapper, gomcp uses it to stop the helper and its descendants. If the wrapper is
 unavailable or sudo refuses it, gomcp runs the authorized helper directly.
 
-Prefer credential files for the bearer token and PostgreSQL DSN. For values from the environment,
+Prefer credential files for the bearer token and PostgreSQL DSN. Help omits
+`GOMCP_TOKEN` and `GOMCP_AUDIT_DSN` values. For values from the environment,
 a direct value takes precedence over a file. With neither set, `gomcp serve` reads the
 corresponding `token` or `audit-dsn` credential from systemd. For `gomcp audit` and
 `gomcp audit migrate`, supply the DSN flag or environment setting when the database needs one.
