@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -193,6 +194,22 @@ func TestAllowedHostsWithPort(t *testing.T) {
 		req.Host = host
 		if got := status(t, req); got != want {
 			t.Errorf("Host %s: status %d, want %d", host, got, want)
+		}
+	}
+}
+
+func TestListenerWarning(t *testing.T) {
+	for _, tc := range []struct {
+		addr, cert string
+		warn       bool
+	}{
+		{"127.0.0.1", "", false}, {"::1", "", false}, {"192.0.2.10", "", true}, {"::", "", true}, {"0.0.0.0", "", true}, {"192.0.2.10", "cert.pem", false},
+	} {
+		var log strings.Builder
+		o := HTTPOptions{Logger: slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelWarn})), TLSCert: tc.cert}
+		o.warnPlaintext(net.ParseIP(tc.addr))
+		if strings.Contains(log.String(), "unencrypted") != tc.warn {
+			t.Errorf("%+v: %q", tc, log.String())
 		}
 	}
 }

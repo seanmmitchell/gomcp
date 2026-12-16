@@ -101,9 +101,7 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 		scheme = "https"
 	}
 	if o.Logger != nil {
-		if o.TLSCert == "" && !ln.Addr().(*net.TCPAddr).IP.IsLoopback() {
-			o.Logger.Warn("HTTP bearer tokens and traffic are unencrypted on this non-loopback listener. Configure TLS or use a loopback proxy")
-		}
+		o.warnPlaintext(ln.Addr().(*net.TCPAddr).IP)
 		o.Logger.Info("serving MCP", "url", fmt.Sprintf("%s://%s/mcp", scheme, ln.Addr()))
 	}
 
@@ -129,6 +127,12 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 		return err
 	}
 	return nil
+}
+
+func (o HTTPOptions) warnPlaintext(ip net.IP) {
+	if o.TLSCert == "" && !ip.IsLoopback() {
+		o.Logger.Warn("HTTP bearer tokens and traffic are unencrypted on this non-loopback listener. Configure TLS or use a loopback proxy")
+	}
 }
 
 // bearer rejects requests without "Authorization: Bearer <token>".
