@@ -422,6 +422,10 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	if err := o.checkEnv(fs); err != nil {
 		return err
 	}
+	retention, err := parseRetention(o.auditRetain)
+	if err != nil {
+		return err
+	}
 	for _, w := range o.takeWaitTargets(givenFlags(fs)) {
 		o.waitWarns = append(o.waitWarns, w)
 	}
@@ -526,9 +530,7 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	if store != nil {
 		defer store.Close()
 		cfg.Audit = store
-		if err := startRetention(ctx, store, o.auditRetain, log); err != nil {
-			return err
-		}
+		startRetention(ctx, store, retention, log)
 	}
 	// Drain local handlers and transport waiters before closing their audit
 	// connection. Accepted work has its own process and audit connection.
