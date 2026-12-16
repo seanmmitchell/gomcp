@@ -607,6 +607,10 @@ func cmdTools(args []string, stdout, stderr io.Writer) error {
 		}
 		return errUsage
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "gomcp tools: unexpected argument %q\n", fs.Arg(0))
+		return errUsage
+	}
 	if err := o.checkEnv(fs); err != nil {
 		return err
 	}
