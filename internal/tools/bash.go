@@ -27,7 +27,8 @@ var bashAsRoot = isRoot
 func (r *registry) addBash() {
 	shell := strings.Join(r.cfg.Shell, " ")
 	canHandoff := r.enabled("job_output", false)
-	jobs := "Prefer background: true, especially for long-running or interactive commands. " +
+	jobs := "Prefer background: true, especially for long-running or interactive commands, so the call does not block " +
+		"while the job runs: you can start other jobs or tool calls in parallel and collect this one later. " +
 		"The command becomes a job (in tmux when installed, so a person can watch) that " +
 		"you read with job_output, type into with job_input and stop with job_kill. " + handoffHelp(r.cfg) + " " + jobLimitText(r.cfg)
 	if !canHandoff {
@@ -48,14 +49,16 @@ func (r *registry) addBash() {
 		}
 	}
 	state := "Each call is a fresh non-interactive shell: cd and exported variables do not persist, so chain " +
-		"commands with && or pass cwd."
+		"commands with && or pass cwd. Independent commands are better run together in one call with & and wait " +
+		"than as separate serial calls."
 	switch {
 	case r.cfg.stateful() && posixShell(r.cfg.Shell):
 		state = "Each call is a non-interactive shell that starts in your session's working directory with the " +
 			"variables your session exported. A foreground result with an exit code keeps shell state for the next call: cd, export, unset and " +
 			"`source venv/bin/activate` carry over, like one terminal (shell variables that are not exported, " +
 			"functions, aliases and shell options do not), and the result says when the session's directory " +
-			"changed. cwd runs one call elsewhere without moving the session."
+			"changed. cwd runs one call elsewhere without moving the session. Independent commands are better " +
+			"run together in one call with & and wait than as separate serial calls."
 	case r.cfg.stateful():
 		state = "Each call is a fresh non-interactive shell that starts in your session's working directory; this " +
 			"shell keeps no change of directory or environment between calls, so do the steps that need one in a " +
