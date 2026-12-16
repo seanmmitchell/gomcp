@@ -227,6 +227,7 @@ func addStateFlags(fs *flag.FlagSet, s *state) {
 	str(&s.dataDir, "data-dir", "GOMCP_DATA_DIR", defaultDataDir(), "directory for background jobs and the SQLite audit database")
 	str(&s.auditDB, "audit-db", "GOMCP_AUDIT_DB", "sqlite", "audit database: sqlite, postgres or off")
 	str(&s.auditDSN, "audit-dsn", "GOMCP_AUDIT_DSN", "", "SQLite file (default <data-dir>/audit.db) or PostgreSQL URL; prefer --audit-dsn-file for passwords")
+	fs.Lookup("audit-dsn").DefValue = "" // Keep the environment value out of usage text.
 	str(&s.auditDSNFile, "audit-dsn-file", "GOMCP_AUDIT_DSN_FILE", "", "file holding the audit DSN")
 	// false protects the schema, so another value is an error (checkEnv):
 	// a typo must not migrate with a role meant only to use it.
@@ -246,6 +247,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	}
 	str(&o.http, "http", "GOMCP_HTTP", "", "serve streamable HTTP on this address, e.g. 10.0.0.5:8765 (default: stdio)")
 	str(&o.token, "token", "GOMCP_TOKEN", "", "bearer token HTTP clients must send; prefer --token-file")
+	fs.Lookup("token").DefValue = "" // Keep the environment value out of usage text.
 	str(&o.tokenFile, "token-file", "GOMCP_TOKEN_FILE", "", "file holding the bearer token")
 	str(&o.allowedHosts, "allowed-hosts", "GOMCP_ALLOWED_HOSTS", "", "comma-separated Host header names to accept over HTTP (default: any)")
 	str(&o.tlsCert, "tls-cert", "GOMCP_TLS_CERT", "", "TLS certificate file: serve HTTPS")
