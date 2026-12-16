@@ -48,6 +48,8 @@ For tools available in both modes, examples use stateless arguments. Add the ope
 when required by the stateful schema. The default output budget is 100,000 bytes. Clipping can
 retain the beginning and end with an omission marker between them, so the returned text can
 exceed the budget. Individual tools document their limits and cursors.
+For pipe jobs, `job_input` refuses `C-d` while a write is pending. Retry after the job
+reads its earlier input. Once stdin closes, later input is rejected.
 
 Directory listings, file metadata and search result paths display control characters as escapes
 such as `\n` for a newline and `\t` for a tab. The job list uses the same convention for

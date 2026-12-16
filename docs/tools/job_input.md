@@ -17,6 +17,9 @@ Send text or terminal keys to a running job and read its reply. Available when `
 
 ## Result and behavior
 
+For pipe jobs, `job_input` refuses `C-d` while a write is pending. Retry after the job
+reads its earlier input. Once stdin closes, later input is rejected.
+
 Text is sent first, followed by Enter unless suppressed, then any named keys. With keys alone
 there is no automatic Enter. With only an ID, the tool sends Enter. The reply starts at the
 end of the log observed before input is sent. Earlier unread bytes can therefore be
