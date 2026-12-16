@@ -48,6 +48,8 @@ For tools available in both modes, examples use stateless arguments. Add the ope
 when required by the stateful schema. The default output budget is 100,000 bytes. Clipping can
 retain the beginning and end with an omission marker between them, so the returned text can
 exceed the budget. Individual tools document their limits and cursors.
+With auditing enabled, gomcp records calls refused during shutdown even when the tool
+would normally run in the call worker.
 
 Directory listings, file metadata and search result paths display control characters as escapes
 such as `\n` for a newline and `\t` for a tab. The job list uses the same convention for

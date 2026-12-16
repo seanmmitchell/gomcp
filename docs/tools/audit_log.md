@@ -19,6 +19,9 @@ Query recorded calls and retrieve the retained result of a particular call. Avai
 
 ## Result and behavior
 
+With auditing enabled, gomcp records calls refused during shutdown even when the tool
+would normally run in the call worker.
+
 List results are ordered by descending record ID. Repeat the same filters with the footer's
 `before_id` to continue. Each page evaluates `since` relative to its request time. A record can
 age out or finish between pages. If a row exceeds the output budget, the tool can return just

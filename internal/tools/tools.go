@@ -551,7 +551,10 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 			ctx, done, beginErr := r.cfg.Calls.begin(ctx)
 			defer done()
 			if beginErr != nil {
-				return nil, nil, beginErr
+				// Shutdown is permanent. The local handler will see the same
+				// refusal and record it without invoking the tool or worker.
+				_, err = handle(ctx, req, in, call)
+				return nil, nil, err
 			}
 			out, err = r.cfg.Forward(ctx, call)
 		} else {
