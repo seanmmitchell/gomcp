@@ -41,7 +41,7 @@ type HTTPOptions struct {
 
 // Stdio serves s on stdin/stdout until the client disconnects or ctx ends.
 func Stdio(ctx context.Context, s *mcp.Server) error {
-	err := s.Run(ctx, &mcp.StdioTransport{})
+	err := s.Run(ctx, stdioTransport())
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}

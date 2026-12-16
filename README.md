@@ -27,6 +27,10 @@ code in its checkout. If you installed a release, use the README at its tag and 
 
 ## Connect a client
 
+Stdio accepts one JSON message per line. Malformed JSON or nesting beyond 1,000 levels
+produces a parse error (`-32700`). An undecodable JSON-RPC envelope returns an invalid
+request error (`-32600`). The next line can continue the session.
+
 ### Claude Code over SSH
 
 Copy the extracted binary to the remote user's home directory and register the SSH command on
