@@ -28,6 +28,9 @@ Wait until a host condition is true, a matching line appears, or a job finishes.
 
 ## Result and behavior
 
+For `wait_for` file patterns, a new-lines-only wait skips the remainder of a line already
+in progress. Use `existing: true` to include earlier text.
+
 Supply exactly one of `service`, `port`, `url`, `file`, `journal` or `job`. For example, a URL
 and a status code form one condition. A journal wait requires a pattern. File and job patterns
 normally watch newly written lines. A job pattern requires `job_output` and leaves its read

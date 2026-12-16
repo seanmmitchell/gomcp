@@ -48,6 +48,8 @@ For tools available in both modes, examples use stateless arguments. Add the ope
 when required by the stateful schema. The default output budget is 100,000 bytes. Clipping can
 retain the beginning and end with an omission marker between them, so the returned text can
 exceed the budget. Individual tools document their limits and cursors.
+For `wait_for` file patterns, a new-lines-only wait skips the remainder of a line already
+in progress. Use `existing: true` to include earlier text.
 
 Directory listings, file metadata and search result paths display control characters as escapes
 such as `\n` for a newline and `\t` for a tab. The job list uses the same convention for

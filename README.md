@@ -497,6 +497,9 @@ service user a private directory. On Unix, gomcp checks ownership, permissions a
 using its state, audit database and session workspaces. A service account without a home or
 state directory needs an explicit `--data-dir`.
 
+For `wait_for` file patterns, a new-lines-only wait skips the remainder of a line already
+in progress. Use `existing: true` to include earlier text.
+
 The CLI defaults to running helpers as the service user. The installer's example environment
 enables `GOMCP_SUDO=true`. With `--sudo`, a non-root server with `sudo` installed uses
 `sudo -n` for service status (`systemctl` or `service`), journal queries (`journalctl`)

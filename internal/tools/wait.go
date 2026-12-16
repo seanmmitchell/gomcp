@@ -382,6 +382,7 @@ func waitFile(in waitIn, pattern *regexp.Regexp, private privateState) (waitChec
 		if f != nil {
 			t.offset, t.id = st.Size(), st
 			t.mark = markAt(f, t.offset)
+			t.midLine = len(t.mark) > 0 && t.mark[len(t.mark)-1] != '\n'
 			f.Close()
 		}
 	}
