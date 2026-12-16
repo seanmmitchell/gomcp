@@ -132,6 +132,10 @@ is best effort by default. With `--audit-required`, gomcp refuses a call whose s
 recorded. `audit_log` remains available and is itself recorded at completion. Combining
 `--audit-required` with `--audit-db off` is a startup error.
 
+The guard compares the data root, jobs and sessions directories and SQLite files by identity.
+It cannot identify every hard link to a file beneath those directories or a separate mount
+of a nested directory. Keep private files and subdirectories out of shared paths.
+
 Servers without shell access restrict reads of their own private state, withhold output and
 sensitive arguments in audit results and disable audit text searches. `--audit-log-details`
 enables full audit queries and lets the file tools access this server's data directory, SQLite
