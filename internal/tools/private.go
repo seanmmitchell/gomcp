@@ -63,6 +63,11 @@ func (r *registry) private() privateState {
 		}
 		if runtime.GOOS == "windows" && pp.info != nil && pp.info.IsDir() {
 			if f, err := os.Open(pp.path); err == nil {
+				// os.Stat can defer loading the file ID until SameFile.
+				// Snapshot the directory identity while its handle is open.
+				if info, err := f.Stat(); err == nil {
+					pp.info = info
+				}
 				pp.final, _ = openedPath(f)
 				f.Close()
 			}
