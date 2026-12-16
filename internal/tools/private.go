@@ -40,10 +40,10 @@ func (r *registry) private() privateState {
 	if r.cfg.DataDir != "" {
 		// The SQLite audit database gomcp keeps there by default is
 		// compared by identity too: a hard link, or /dev/fd/N on macOS,
-		// is another name for it. So is the jobs directory, which a bind
-		// mount can show by another name.
+		// is another name for it. The jobs and sessions directories
+		// can also appear under other names through bind mounts.
 		db := filepath.Join(r.cfg.DataDir, "audit.db")
-		paths = append(paths, filepath.Join(r.cfg.DataDir, "jobs"), db, db+"-wal", db+"-shm", db+"-journal")
+		paths = append(paths, filepath.Join(r.cfg.DataDir, "jobs"), filepath.Join(r.cfg.DataDir, "sessions"), db, db+"-wal", db+"-shm", db+"-journal")
 	}
 	var p privateState
 	for _, path := range paths {

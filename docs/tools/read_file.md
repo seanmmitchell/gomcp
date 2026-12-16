@@ -22,6 +22,9 @@ when more lines remain. A very long line may be truncated to fit the output budg
 emits LF after each returned line, including a final unterminated line, and replaces invalid
 UTF-8. An empty file returns `(empty file)`.
 
+Keep job logs and session files private. Hard links to individual files outside the protected
+directory can still expose their contents. See [audit privacy](../../README.md#audit-log).
+
 A missing or unreadable path, a directory, a special file, a binary-looking file, or an offset
 past the end of a nonempty file produces an error. Offsets count lines, unlike the byte offsets
 used by [job_output](job_output.md).

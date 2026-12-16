@@ -388,6 +388,9 @@ A server without `bash` withholds all output and errors, hides sensitive tool ar
 disables `contains` searches and restricts file-tool access to its own state and audit files.
 `--audit-log-details` grants access to those details and files. Other servers' data directories,
 system logs and process listings can still expose data the service account is allowed to read.
+The guard recognizes aliases of the jobs and sessions directories, and hard links to SQLite
+files. Avoid exposing individual job logs, session files or nested directories through hard
+links or separate mounts. Those aliases can escape the directory checks.
 For a separate trust boundary, use a dedicated OS account with a private state directory. Check
 its journal access and consider `--disable list_processes,service_status` where process command
 lines are sensitive.
