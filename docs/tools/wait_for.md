@@ -42,6 +42,8 @@ file can appear during the wait. If the service account lacks permission to insp
 or read a file for a pattern, the wait returns the permission error.
 
 Job patterns scan the selected range, skipping individual lines longer than 8 MiB.
+If Bash clipped output before handoff, they also skip the omission marker and
+any lines cut by it.
 They match terminal-cleaned lines both with and without their LF or CRLF ending, so
 `ready$` and `ready\s` can match the same completed line. A growing prompt can match
 before a newline arrives. If a line was already in progress when a new-only wait

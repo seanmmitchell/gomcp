@@ -18,7 +18,7 @@ Read a job's output stream or capture its visible terminal. Available when `bash
 
 ## Result and behavior
 
-Both stream and screen headers show the saved launch title when available, even if a caller
+Full stream and screen headers show the saved launch title when available, even if a caller
 omits the title or supplies a different one. gomcp normalizes whitespace and escapes
 control characters before clipping a long display title at 100 bytes on a UTF-8 boundary
 and appending an omission marker. An ID alone
@@ -27,6 +27,8 @@ also works for jobs created before titles were supported.
 Stream results include job state, the requested byte range, the next offset and terminal-cleaned
 output. Each poll reads at most the newest `4 × max_bytes` raw bytes in the range. The regex
 runs on that window before display clipping. CRLF becomes LF during terminal cleanup.
+If Bash clipped output before handoff, pattern matching skips the omission
+marker and the lines it cut. A match cannot span the gap.
 Use `(?m)^ready$` to match line boundaries in the window. A stream read normally moves
 the shared cursor to the observed end, including skipped bytes. A cancelled poll leaves
 the cursor alone. Concurrent reads can overlap. To track a reader's own position, pass
@@ -35,7 +37,16 @@ resume after an invalid saved cursor. To find a line outside the stream window, 
 [wait_for](wait_for.md) with `job`, `pattern` and `existing: true`.
 
 A stream wait returns the output and job state even if its regex misses or the deadline
-expires. For a running job or one whose state is unknown, the header says
+expires. When a positive wait runs out, the header reports `output wait expired` and the
+wait duration alongside the observed job state. A job marked `running` continues with its
+original deadline. Read the same ID again or use `job_kill` to stop it.
+When the server budget would clip a stream header, a compact reply preserves the
+state and reports `output wait expired` or `wait expired`. It can omit the title,
+ID, duration, offsets, match details and some output. When only the status fits,
+the cursor stays put. Poll again without `wait` or `wait_for` to make more room
+for output. `timed out` means the execution limit was
+reached. An `output incomplete` notice indicates an error recording the stream.
+For a missed regex on a running job or one whose state is unknown, the full header says
 `wait_for not matched yet`. Screen mode returns the current tmux pane
 immediately and leaves the stream cursor unchanged. An unknown job, invalid regex or unavailable
 pane produces a tool error.

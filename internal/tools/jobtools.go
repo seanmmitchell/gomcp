@@ -127,7 +127,7 @@ func (r *registry) jobOutput(ctx context.Context, in jobOutputIn) (string, error
 	if in.Wait > 0 || until != nil {
 		wait = r.waitDuration(in.Wait, 30)
 	}
-	return r.jobs.output(ctx, j, outputOpts{Offset: in.Offset, Wait: wait, Until: until, Screen: in.Screen, Max: maxBytes})
+	return r.jobs.output(ctx, j, outputOpts{Offset: in.Offset, Wait: wait, Until: until, Screen: in.Screen, Max: maxBytes, ReplyLimit: r.cfg.MaxOutput})
 }
 
 func (r *registry) jobInput(ctx context.Context, in jobInputIn) (string, error) {
@@ -156,7 +156,7 @@ func (r *registry) jobInput(ctx context.Context, in jobInputIn) (string, error) 
 	if err := r.jobs.input(ctx, j, in.Input, enter, in.Keys); err != nil {
 		return "", err
 	}
-	return r.jobs.output(ctx, j, outputOpts{Offset: &from, Wait: r.waitDuration(in.Wait, 2), Until: until, Max: r.cfg.MaxOutput})
+	return r.jobs.output(ctx, j, outputOpts{Offset: &from, Wait: r.waitDuration(in.Wait, 2), Until: until, Max: r.cfg.MaxOutput, ReplyLimit: r.cfg.MaxOutput})
 }
 
 func (r *registry) jobKill(ctx context.Context, in jobKillIn) (string, error) {
@@ -193,8 +193,10 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	canAttach := tmuxJobs && have("tmux")
 	owners := make(map[string]map[string]string)
 	attached := false
-	for _, j := range jobs {
+	states := make([]jobState, len(jobs))
+	for i, j := range jobs {
 		st := r.jobs.state(ctx, j)
+		states[i] = st
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st))
 		if sessions {
 			fmt.Fprintf(tw, "\t%s", orDash(j.AgentSession))
@@ -218,7 +220,25 @@ func (r *registry) jobList(ctx context.Context, _ jobListIn) (string, error) {
 	} else if !tmuxJobs && !r.jobs.tmux {
 		b.WriteString("[no tmux: jobs are plain processes; install tmux for attachable, interactive jobs]")
 	}
-	return strings.TrimRight(b.String(), "\n"), nil
+	table := strings.TrimRight(b.String(), "\n")
+	if limit := r.cfg.MaxOutput; limit > 0 && len(table) > limit {
+		// A clipped table can contain only the column names and footer.
+		// Keep the newest job IDs intact for a reconnecting reader.
+		b.Reset()
+		for i := len(jobs) - 1; i >= 0; i-- {
+			id := fmt.Sprintf("job %d", jobs[i].ID)
+			row := id + " " + states[i].short()
+			if b.Len()+len(row) > limit {
+				if b.Len()+len(id) > limit {
+					break
+				}
+				row = id
+			}
+			b.WriteString(row + "\n")
+		}
+		return strings.TrimSpace(b.String()), nil
+	}
+	return table, nil
 }
 
 // The job list has already verified the pane of a running job. An exit file
@@ -271,12 +291,11 @@ func jobLimitText(cfg Config) string {
 	def, max := cfg.JobTimeout, cfg.JobMaxTimeout
 	switch {
 	case def < 0:
-		return "A job runs until it ends or is stopped; timeout gives it a time limit."
+		return "An immediate job runs until it ends or is stopped. Use timeout to give it a time limit."
 	case max > 0:
-		return fmt.Sprintf("A job is stopped after %s, or after timeout seconds (at most %s).", FormatDuration(def), FormatDuration(max))
+		return fmt.Sprintf("An immediate job is stopped after %s, or after timeout seconds (at most %s).", FormatDuration(def), FormatDuration(max))
 	}
-	return fmt.Sprintf("A job is stopped after %s, or after timeout seconds; timeout -1 lets it run with no limit, "+
-		"for something that must keep going after your work is done.", FormatDuration(def))
+	return fmt.Sprintf("An immediate job is stopped after %s, or after timeout seconds. Use timeout -1 for no limit.", FormatDuration(def))
 }
 
 // jobLimit is the time limit of a job started with timeout sec (0: the
