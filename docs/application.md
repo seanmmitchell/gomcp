@@ -20,6 +20,10 @@ environment equivalents and defaults. Linux provides the full set of host inspec
 platforms advertise the configured tools but may return a partial report, use a fallback helper,
 or report an unsupported operation. [Installation and configuration](../README.md#configuration)
 
+A non-loopback HTTP listener logs a warning when serving without TLS. The installer accepts
+`--tls-cert` and `--tls-key` together and displays an HTTPS endpoint when the effective
+environment file specifies TLS.
+
 On systemd 247 and later, `deploy/install.sh` enables the `audit-dsn` credential in both the
 transport and call-worker units when `/etc/gomcp/audit-dsn` exists. It regenerates these units
 from the shipped templates on installation and upgrade.
