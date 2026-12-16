@@ -19,6 +19,13 @@ for the **host running gomcp**. Releases cover Linux (amd64, arm64, armv7, 386),
 Windows (amd64, arm64), and FreeBSD (amd64). Linux supports the full tool set. On other systems
 the shell and file tools work, while host inspection depends on the utilities available.
 
+For releases built with provenance attestations, verify the downloaded archive before
+extracting it. Replace `ARCHIVE` with the path to your ZIP or tarball.
+
+```sh
+gh attestation verify ARCHIVE --repo seanmmitchell/gomcp
+```
+
 To install the latest tagged release with Go, run
 `go install github.com/seanmmitchell/gomcp/cmd/gomcp@latest`. This README describes the
 code in its checkout. If you installed a release, use the README at its tag and run

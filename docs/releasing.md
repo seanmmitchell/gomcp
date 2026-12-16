@@ -114,6 +114,7 @@ one).
 
 3. The [Release workflow](https://github.com/seanmmitchell/gomcp/blob/dev/.github/workflows/release.yml) checks that the
    tagged commit is on `main`, runs the tests, cross-builds the archives for
-   every platform in the Makefile without any cache, and publishes them with
+   every platform in the Makefile without any cache, attests the archives listed in
+   `dist/SHA256SUMS` using GitHub Actions build provenance, and publishes them with
    `SHA256SUMS` and notes generated from the merged pull requests, grouped
    by label ([`.github/release.yml`](https://github.com/seanmmitchell/gomcp/blob/dev/.github/release.yml)).
