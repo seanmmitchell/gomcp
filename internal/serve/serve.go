@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -188,7 +189,30 @@ func validOrigin(values []string, allowed []string) bool {
 	if err != nil || u.User != nil || u.Path != "" || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return false
 	}
-	return slices.Contains(allowed, strings.ToLower(u.Hostname()))
+	if strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return false
+		}
+	}
+	// Either side may use an absolute DNS name. Keep IPv6 literals intact.
+	name := originName(strings.ToLower(u.Hostname()))
+	return name != "" && slices.ContainsFunc(allowed, func(h string) bool {
+		return originName(h) == name
+	})
+}
+
+func originName(h string) string {
+	if strings.Contains(h, ":") {
+		return h
+	}
+	h = strings.TrimSuffix(h, ".")
+	if strings.HasSuffix(h, ".") {
+		return ""
+	}
+	return h
 }
 
 // hosts rejects requests whose Host header is not in allowed (any port).

@@ -31,6 +31,7 @@ HTTP defaults to the listen host, the machine hostname and loopback names. A wil
 includes local interface addresses. Set `--allowed-hosts` to replace this list, including
 any DNS aliases or browser origins you intend to use. Supply hostnames without schemes.
 On `/mcp`, an HTTP or HTTPS Origin must have a listed hostname when present.
+Origin comparisons ignore one trailing DNS dot and accept an optional port from 0 to 65535.
 The SDK also enforces a loopback Host on loopback connections.
 
 ### Claude Code over SSH

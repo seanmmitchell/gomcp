@@ -10,7 +10,7 @@ account running gomcp determines which files, processes and services its clients
 | --- | --- |
 | `gomcp` or `gomcp serve` | Serves MCP on stdin and stdout by default. Diagnostics go to stderr. An SSH client can launch one instance per connection. |
 | `gomcp serve --http <address>` | Serves stateless streamable HTTP at `/mcp`. Requests need `Authorization: Bearer <token>`. The bearer check returns HTTP 401 for missing or incorrect credentials. On connections to a loopback address, the MCP SDK also requires a loopback Host header and returns HTTP 403 otherwise. TLS requires both `--tls-cert` and `--tls-key`. |
-| `GET /healthz` | On the HTTP listener, returns `ok` followed by a newline without bearer authentication. The Host allow-list applies before authentication on both endpoints. It compares hostnames case-insensitively, ignores ports and returns HTTP 403 for a disallowed host. |
+| `GET /healthz` | On the HTTP listener, returns `ok` followed by a newline without bearer authentication. A configured Host allow-list applies before authentication on both endpoints. It compares hostnames case-insensitively, ignores ports and returns HTTP 403 for a disallowed host. |
 | `gomcp tools` | Lists tool names and whether the supplied configuration enables them. |
 | `gomcp audit` and `gomcp audit migrate` | Query recorded calls or create and upgrade the audit schema with the configured database credentials. |
 | `gomcp token` and `gomcp version` | Print a random 256-bit bearer token or the build version. |
@@ -18,6 +18,7 @@ account running gomcp determines which files, processes and services its clients
 The default HTTP list contains the bind host (local interface addresses for wildcard binds),
 machine hostname, `localhost`, `127.0.0.1` and `::1`. Explicit `--allowed-hosts` replaces it.
 On `/mcp`, a present Origin must be one HTTP or HTTPS origin with a listed hostname.
+Origin matching ignores one trailing DNS dot. An explicit port must be an integer from 0 to 65535.
 A disallowed Origin returns 403 before bearer authentication. Clients may omit Origin.
 
 Serve flags override their corresponding `GOMCP_*` variables. `gomcp serve -h` lists the flags,
