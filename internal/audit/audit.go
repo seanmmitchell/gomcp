@@ -168,6 +168,10 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 		if o.DSN == "" {
 			return nil, errors.New("the SQLite audit database needs a file path")
 		}
+		value := strings.ToLower(strings.TrimSpace(o.DSN))
+		if strings.HasPrefix(value, "file:") || value == ":memory:" || strings.Contains(o.DSN, "?") {
+			return nil, errors.New("the SQLite audit DSN must be a plain file path without URI options or in-memory databases")
+		}
 		if err := prepareSQLiteFile(o.DSN); err != nil {
 			return nil, err
 		}
