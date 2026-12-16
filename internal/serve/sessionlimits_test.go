@@ -22,7 +22,7 @@ func sessionTestCall(id int, session string) string {
 }
 
 func sessionTestRequest(body string) *http.Request {
-	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "http://localhost/mcp", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -97,7 +97,8 @@ func TestHandlerSessionCallAdmission(t *testing.T) {
 }
 
 func TestSessionLimitPreservesLoopbackHostCheck(t *testing.T) {
-	h, err := Handler(newServer(t), HTTPOptions{Token: token, Stateful: true, MaxConnectionsPerSession: 1})
+	// Let the request reach the SDK's loopback check even with a Host allow-list.
+	h, err := Handler(newServer(t), HTTPOptions{Token: token, Stateful: true, MaxConnectionsPerSession: 1, AllowedHosts: []string{"example.com"}})
 	if err != nil {
 		t.Fatal(err)
 	}
