@@ -549,10 +549,18 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 		cmd.Env = append(cmd.Environ(), j.vars...)
 	}
 	setProcessGroup(cmd)
-	p, err := start(cmd, logf)
-	if err != nil {
+	// A different process can observe the process exit before trackPipe
+	// publishes its result. Keep the job in the finishing state until then.
+	publishing := flock.New(m.path(j.ID, ".reap"))
+	if err := publishing.Lock(); err != nil {
 		return err
 	}
+	p, err := start(cmd, logf)
+	if err != nil {
+		_ = publishing.Close()
+		return err
+	}
+	p.published = func() { _ = publishing.Close() }
 	j.PID = p.pid
 	reaped := make(chan struct{})
 	if p.finishStartup != nil {
