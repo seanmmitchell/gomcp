@@ -316,10 +316,8 @@ func (m *jobManager) allocate(session string) (int, error) {
 		}
 		// Write and rename, so another process never reads a torn file.
 		tmp := filepath.Join(m.dir, fmt.Sprintf("next.%d.tmp", id))
-		if err := os.WriteFile(tmp, []byte(strconv.Itoa(id+1)), 0o600); err == nil {
-			if os.Rename(tmp, filepath.Join(m.dir, "next")) != nil {
-				_ = os.Remove(tmp)
-			}
+		if err := os.WriteFile(tmp, []byte(strconv.Itoa(id+1)), 0o600); err != nil || os.Rename(tmp, filepath.Join(m.dir, "next")) != nil {
+			_ = os.Remove(tmp)
 		}
 		return id, nil
 	}
@@ -1330,7 +1328,7 @@ func (m *jobManager) removeFiles(id int) {
 	// writeAtomic's temporary files, left by a gomcp that died mid-write.
 	entries, _ := os.ReadDir(m.dir)
 	for _, e := range entries {
-		if tmp, _ := filepath.Match(strconv.Itoa(id)+".read.*.tmp", e.Name()); tmp {
+		if tmp, _ := filepath.Match(strconv.Itoa(id)+".*.tmp", e.Name()); tmp {
 			_ = os.Remove(filepath.Join(m.dir, e.Name()))
 		}
 	}
