@@ -27,6 +27,12 @@ code in its checkout. If you installed a release, use the README at its tag and 
 
 ## Connect a client
 
+HTTP defaults to the listen host, the machine hostname and loopback names. A wildcard bind
+includes local interface addresses. Set `--allowed-hosts` to replace this list, including
+any DNS aliases or browser origins you intend to use. Supply hostnames without schemes.
+On `/mcp`, an HTTP or HTTPS Origin must have a listed hostname when present.
+The SDK also enforces a loopback Host on loopback connections.
+
 ### Claude Code over SSH
 
 Copy the extracted binary to the remote user's home directory and register the SSH command on
