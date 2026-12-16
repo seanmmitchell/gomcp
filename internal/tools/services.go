@@ -78,6 +78,9 @@ func (r *registry) serviceStatus(ctx context.Context, in serviceIn) (string, err
 		if err != nil {
 			return "", err
 		}
+		if res.TimedOut {
+			return serviceReport("service", res, o.Timeout), nil
+		}
 		return fmt.Sprintf("%s\n[service exit code %d]", strings.TrimRight(res.Output, "\n"), res.ExitCode), nil
 	}
 
@@ -150,11 +153,22 @@ func (r *registry) serviceStatus(ctx context.Context, in serviceIn) (string, err
 	}
 	// systemctl status exits 3 for an inactive unit: not an error here.
 	res, err := run(ctx, o, "systemctl", "status", "--no-pager", "--full", "--lines="+strconv.Itoa(min(lines, 1000)), "--", in.Name)
-	if err == nil && res.Output != "" {
+	if err == nil && (res.Output != "" || res.TimedOut) {
 		b.WriteString("\n")
-		b.WriteString(strings.TrimRight(res.Output, "\n"))
+		b.WriteString(serviceReport("systemctl status", res, o.Timeout))
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+func serviceReport(name string, res result, limit time.Duration) string {
+	text := strings.TrimRight(res.Output, "\n")
+	if res.TimedOut {
+		if text != "" {
+			text += "\n"
+		}
+		text += fmt.Sprintf("[%s timed out after %s, output may be incomplete]", name, limit)
+	}
+	return text
 }
 
 // parseShowBlocks splits `systemctl show` output into one map of

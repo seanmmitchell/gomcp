@@ -17,6 +17,9 @@ Inspect a service or list services matching a state. Available in stateless and 
 
 ## Result and behavior
 
+When `systemctl status` or `service` reaches its 30-second limit, `service_status` marks
+the output as potentially incomplete, even if the helper returned no text.
+
 With systemd and a unit name, the report includes available unit properties and recent status
 output. An inactive unit is a valid result. A missing unit is an error. Without a name,
 systemd returns a table of matching loaded services and a count. Invalid unit names fail
