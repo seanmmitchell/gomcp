@@ -60,18 +60,27 @@ func (r *registry) networkInfo(ctx context.Context, in networkIn) (string, error
 	}
 
 	o := runOpts{Timeout: 15 * time.Second, Max: r.cfg.MaxOutput / 2}
-	section := func(title string, cmds ...[]string) {
+	section := func(title string, cmds ...[]string) string {
+		var diagnostic string
 		for _, c := range cmds {
 			if !have(c[0]) {
 				continue
 			}
 			out, err := output(ctx, o, c[0], c[1:]...)
-			if err != nil || strings.TrimSpace(out) == "" {
+			if err != nil {
+				diagnostic = fmt.Sprintf("%s failed: %v", strings.Join(c, " "), err)
+				continue
+			}
+			if strings.TrimSpace(out) == "" {
+				if diagnostic == "" {
+					diagnostic = strings.Join(c, " ") + " returned no output"
+				}
 				continue
 			}
 			fmt.Fprintf(&b, "\n== %s (%s) ==\n%s\n", title, strings.Join(c, " "), strings.TrimRight(out, "\n"))
-			return
+			return ""
 		}
+		return diagnostic
 	}
 	switch runtime.GOOS {
 	case "linux":
@@ -108,9 +117,12 @@ func (r *registry) networkInfo(ctx context.Context, in networkIn) (string, error
 			cmds = [][]string{{"ss", "-tunap"}, {"netstat", "-tunap"}, {"netstat", "-an"}}
 		}
 		before := b.Len()
-		section(sockets+" sockets", cmds...)
+		diagnostic := section(sockets+" sockets", cmds...)
 		if b.Len() == before {
-			b.WriteString("\n== sockets ==\n(neither ss nor netstat is available)\n")
+			if diagnostic == "" {
+				diagnostic = "neither ss nor netstat is available"
+			}
+			fmt.Fprintf(&b, "\n== sockets ==\n(%s)\n", diagnostic)
 		}
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
