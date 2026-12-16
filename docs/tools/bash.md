@@ -20,6 +20,9 @@ Foreground calls combine stdout and stderr and end with the numeric exit code or
 notice. A command that exits nonzero still returns a normal shell result. An empty command or
 a shell that cannot be started produces a tool error. Foreground stdin is closed.
 
+Job logs have no configured size cap. Monitor disk usage and redirect high-volume output
+to storage with a rotation policy. `job_list` and stream reads warn at 1 GiB.
+
 Immediate background execution returns a job ID and reads the initial output, advancing the
 job's shared cursor. Check this reply for any prompt before waiting for more output. An
 eligible timeout handoff returns the ID of the same command. It uses pipes and retains closed
