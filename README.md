@@ -369,6 +369,9 @@ gomcp audit --session s1a2b3c4d5e6f
 gomcp audit --id 42                      # one call and its retained output
 ```
 
+The CLI validates `--since` before opening the database. With `--id`, the duration must
+still be valid but does not filter the result.
+
 The MCP tool searches the last seven days by default. It returns 50 matches per page (maximum
 1,000). If the footer gives a `before_id`, repeat the same filters with that cursor. A record
 without a result shows `RUNNING` while its execution process is alive, `INTERRUPTED` when it
