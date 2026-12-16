@@ -48,7 +48,7 @@ type searchIn struct {
 	Pattern    string `json:"pattern" jsonschema:"RE2 regular expression (or plain text with literal) to look for in each line"`
 	Path       string `json:"path,omitempty" jsonschema:"file or directory to search (default: the home directory)"`
 	Glob       string `json:"glob,omitempty" jsonschema:"only search files whose base name matches this glob, e.g. *.py"`
-	IgnoreCase bool   `json:"ignore_case,omitempty" jsonschema:"case-insensitive match"`
+	IgnoreCase bool   `json:"ignore_case,omitempty" jsonschema:"match the content pattern case-insensitively. The filename glob stays case-sensitive"`
 	Literal    bool   `json:"literal,omitempty" jsonschema:"treat pattern as plain text, not a regular expression"`
 	MaxResults int    `json:"max_results,omitempty" jsonschema:"most matching lines to return (default 200, at most 100000)"`
 }
