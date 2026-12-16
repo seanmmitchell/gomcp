@@ -125,6 +125,10 @@ retrying. gomcp never replays an interrupted command.
 | Sessions | `<data-dir>/sessions`. Exported values can include credentials. Shell workspaces default to `~/gomcp-workspaces/<id>`. |
 | Audit database | SQLite at `<data-dir>/audit.db` by default. PostgreSQL can collect records from multiple hosts. Set `--audit-db postgres` for PostgreSQL connection strings. Completed records are retained unless a retention period is configured. |
 
+SQLite rejects PostgreSQL URLs, recognized connection keywords and multiple
+space-separated assignments. Use an explicit path such as `./host=local.db`
+for a filename that resembles a connection string.
+
 An audit receipt records a call's start, identity and arguments, then its outcome, duration and
 retained output. A record without a result can appear as `RUNNING`, `INTERRUPTED` or `UNFINISHED`.
 Startup requires the configured audit database to open successfully. After startup, call recording

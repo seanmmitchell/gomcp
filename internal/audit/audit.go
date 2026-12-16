@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -329,6 +330,10 @@ func sqliteContended(err error) bool {
 	return false
 }
 
+// A server setting can precede the connection keywords. Look for two
+// assignments separated by whitespace, not just two '=' signs in a path.
+var postgresAssignments = regexp.MustCompile(`(?s)^[a-z_][a-z0-9_.]*\s*=.*\s+[a-z_][a-z0-9_.]*\s*=`)
+
 // prepareSQLiteFile creates the database file and its directory private
 // to the user (the log holds commands and their output). It refuses ones
 // that are not (see privfs): a symlink, another user's, a directory others
@@ -336,13 +341,10 @@ func sqliteContended(err error) bool {
 // read. SQLite gives the -wal and -shm files the database's mode; existing
 // ones are checked as well.
 func prepareSQLiteFile(path string) error {
-	// Connection strings can start with a server setting before the usual
-	// host or user. Reject multiple assignments even with an unfamiliar key.
 	value := strings.ToLower(strings.TrimSpace(path))
-	key, rest, pair := strings.Cut(value, "=")
-	key = strings.TrimSpace(key)
-	multiple := strings.Contains(rest, "=") && strings.ContainsAny(rest, " \t\r\n") && !strings.ContainsAny(key, "/\\")
-	if strings.HasPrefix(value, "postgres://") || strings.HasPrefix(value, "postgresql://") || pair && (postgresKeyword(key) || multiple) {
+	key, _, pair := strings.Cut(value, "=")
+	if strings.HasPrefix(value, "postgres://") || strings.HasPrefix(value, "postgresql://") ||
+		pair && (postgresKeyword(strings.TrimSpace(key)) || postgresAssignments.MatchString(value)) {
 		return errors.New("PostgreSQL connection string supplied for SQLite: set --audit-db postgres")
 	}
 	if err := privfs.MkdirAll(filepath.Dir(path)); err != nil {

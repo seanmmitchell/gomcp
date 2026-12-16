@@ -2,6 +2,7 @@ package audit
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -21,9 +22,12 @@ func TestRejectPostgresAsSQLite(t *testing.T) {
 	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
 		t.Fatalf("left files %v, error %v", files, err)
 	}
-	st, err := Open(t.Context(), Options{Driver: "sqlite", DSN: "logs=local.db"})
-	if err != nil {
-		t.Fatal(err)
+	for _, path := range []string{"logs=local.db", filepath.Join("logs=local", "archive=one two.db"), "audit run=one part=two.db", "./host=local.db"} {
+		st, err := Open(t.Context(), Options{Driver: "sqlite", DSN: path})
+		if err != nil {
+			t.Errorf("%q: %v", path, err)
+			continue
+		}
+		st.Close()
 	}
-	st.Close()
 }
