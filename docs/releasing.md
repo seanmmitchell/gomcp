@@ -100,6 +100,13 @@ asks the Go module proxy for that version, `proxy.golang.org` and
 `sum.golang.org` record it for good (`go install …@latest` picks the highest
 one).
 
+## Archive contents
+
+`make dist` includes `THIRD_PARTY_NOTICES` alongside `LICENSE` in every ZIP and tarball.
+`scripts/notices.sh` uses the target platform to list linked modules and collects their
+license and notice files along with the Go toolchain license. Review notices when updating
+dependencies, especially for additional licenses embedded below module roots.
+
 ## Cutting a release
 
 1. Open a pull request from `dev` into `main` titled `Release vX.Y.Z`, with
