@@ -440,23 +440,27 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 
 	// systemd's LoadCredential (247+) hands the root-only token and DSN
 	// files to the service in $CREDENTIALS_DIRECTORY.
-	if err := pickSecret(fs, "token", &o.token, &o.tokenFile, "token"); err != nil {
-		return err
-	}
 	if err := pickSecret(fs, "audit-dsn", &o.auditDSN, &o.auditDSNFile, "audit-dsn"); err != nil {
 		return err
 	}
-	token, err := readToken(o.token, o.tokenFile)
-	if err != nil {
-		return err
-	}
-	if o.http == "" && (token != "" || o.tlsCert != "" || o.allowedHosts != "") {
-		log.Warn("--token, --tls-cert and --allowed-hosts only apply with --http; serving stdio")
-	}
-	if o.http != "" && token == "" {
-		return errors.New("--http needs a bearer token: set --token-file (create one with `gomcp token`) or GOMCP_TOKEN")
-	}
+	var token string
+	var err error
+	if !workerService {
+		if err := pickSecret(fs, "token", &o.token, &o.tokenFile, "token"); err != nil {
+			return err
+		}
+		token, err = readToken(o.token, o.tokenFile)
+		if err != nil {
+			return err
+		}
+		if o.http == "" && (token != "" || o.tlsCert != "" || o.tlsKey != "" || o.allowedHosts != "") {
+			log.Warn("--token, --tls-cert, --tls-key and --allowed-hosts only apply with --http; serving stdio")
+		}
+		if o.http != "" && token == "" {
+			return errors.New("--http needs a bearer token: set --token-file (create one with `gomcp token`) or GOMCP_TOKEN")
+		}
 
+	}
 	cfg := o.toolsConfig(log)
 	if err := tools.CheckWaitRules(cfg.WaitMode, cfg.WaitTargets); err != nil {
 		return err
