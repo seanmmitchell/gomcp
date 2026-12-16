@@ -15,6 +15,9 @@ Inspect local interfaces, routes, DNS configuration and sockets. Available in st
 
 ## Result and behavior
 
+When socket helpers are installed but fail, `network_info` includes a diagnostic in the
+sockets section. A successful fallback still supplies the listing.
+
 The report starts with the hostname and interface addresses, link state, MTU and MAC address
 where available. Route, DNS and socket sections depend on the OS and installed helpers.
 When `ss` or a compatible `netstat` is available, listening sockets can include process owners.
