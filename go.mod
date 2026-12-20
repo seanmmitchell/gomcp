@@ -10,7 +10,7 @@ require (
 	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/pressly/goose/v3 v3.30.2
 	github.com/segmentio/encoding v0.5.4
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	gorm.io/driver/postgres v1.6.3
 	gorm.io/gorm v1.31.2
 )
