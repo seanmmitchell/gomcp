@@ -14,6 +14,7 @@ func TestRejectPostgresAsSQLite(t *testing.T) {
 		"sslpassword=example-value", "sslnegotiation=postgres", "sslcertmode=require", "sslsni=1",
 		"krbspn=example-value", "krbsrvname=example-value", "min_protocol_version=3.0",
 		"max_protocol_version=3.2", "require_auth=scram-sha-256",
+		"statement_cache_capacity=64", "description_cache_capacity=128", "default_query_exec_mode=exec",
 	} {
 		st, err := Open(t.Context(), Options{Driver: "sqlite", DSN: dsn})
 		if err == nil {

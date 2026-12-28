@@ -157,13 +157,14 @@ type toolCall struct {
 
 func (toolCall) TableName() string { return "tool_calls" }
 
-// postgresKeyword recognizes a leading keyword in a libpq connection string.
+// postgresKeyword recognizes connection keywords used by PostgreSQL and pgx.
 // Plain paths (including directories containing '=') remain valid.
 func postgresKeyword(key string) bool {
 	switch key {
 	case "user", "password", "host", "hostaddr", "port", "dbname", "database", "service", "servicefile", "passfile",
 		"sslmode", "sslrootcert", "sslcert", "sslkey", "sslcertmode", "sslnegotiation", "sslpassword", "sslsni",
 		"krbspn", "krbsrvname", "min_protocol_version", "max_protocol_version", "require_auth",
+		"statement_cache_capacity", "description_cache_capacity", "default_query_exec_mode",
 		"connect_timeout", "application_name", "options", "target_session_attrs", "channel_binding", "search_path", "client_encoding":
 		return true
 	}

@@ -197,7 +197,8 @@ remain accessible through `job_list` using the same data directory.
 | Sessions | `<data-dir>/sessions`. Exported values can include credentials. Shell workspaces default to `~/gomcp-workspaces/<id>`. |
 | Audit database | SQLite at `<data-dir>/audit.db` by default. PostgreSQL can collect records from multiple hosts. Set `--audit-db postgres` for PostgreSQL connection strings. Completed records are retained unless a retention period is configured. |
 
-SQLite rejects PostgreSQL URLs, recognized connection keywords (including `sslpassword`) and multiple
+SQLite rejects PostgreSQL URLs, recognized PostgreSQL and pgx connection
+keywords (including `sslpassword` and `statement_cache_capacity`) and multiple
 space-separated assignments. Use an explicit path such as `./host=local.db`
 for a filename that resembles a connection string.
 
