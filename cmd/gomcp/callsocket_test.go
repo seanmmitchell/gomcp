@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/seanmmitchell/gomcp/internal/tools"
 )
 
 // stubCallSocket replaces the systemd probes for the duration of a test. A
@@ -13,7 +18,7 @@ import (
 // hash check gives.
 func stubCallSocket(t *testing.T, host map[string]string, checksum bool) {
 	t.Helper()
-	oldProps, oldSum, oldRoot := unitProperties, checksumOK, unitRoot
+	oldProps, oldSum := unitProperties, checksumOK
 	unitProperties = func(_ context.Context, name string) (string, error) {
 		out, ok := host[name]
 		if !ok {
@@ -22,15 +27,10 @@ func stubCallSocket(t *testing.T, host map[string]string, checksum bool) {
 		return out, nil
 	}
 	checksumOK = func(context.Context) bool { return checksum }
-	unitRoot = "/etc/systemd/system/"
-	t.Cleanup(func() { unitProperties, checksumOK, unitRoot = oldProps, oldSum, oldRoot })
+	t.Cleanup(func() { unitProperties, checksumOK = oldProps, oldSum })
 }
 
-// A site that adds a drop-in to either call unit (a KillMode, a Slice,
-// resource limits) is no longer "stock". That must degrade to same-unit
-// workers rather than refusing to start: a refusal is invisible from the
-// client, which only sees a dead socket, and takes down bash, the file tools
-// and every host tool except guest_health.
+// A modified unit must keep the transport's worker in the same control group.
 func TestCallSocketOtherSettingsIsRecoverable(t *testing.T) {
 	names := []string{"gomcp.service", "gomcp-calls.service", "gomcp-calls.socket"}
 
@@ -74,7 +74,7 @@ func TestCallSocketOtherSettingsIsRecoverable(t *testing.T) {
 				host = map[string]string{}
 			}
 			stubCallSocket(t, host, c.verify)
-			got, err := callSocket(context.Background(), "auto", slog.New(slog.DiscardHandler))
+			got, err := callSocket(t.Context(), "auto")
 			if got != c.want {
 				t.Errorf("callSocket = %q, want %q", got, c.want)
 			}
@@ -90,11 +90,13 @@ func TestCallSocketOtherSettingsIsRecoverable(t *testing.T) {
 
 // An explicit setting is returned as-is without probing systemd at all.
 func TestCallSocketExplicitSetting(t *testing.T) {
+	old := unitProperties
+	t.Cleanup(func() { unitProperties = old })
 	unitProperties = func(context.Context, string) (string, error) {
 		t.Fatal("systemd must not be probed for an explicit setting")
 		return "", nil
 	}
-	got, err := callSocket(context.Background(), "/run/custom.sock", slog.New(slog.DiscardHandler))
+	got, err := callSocket(t.Context(), "/run/custom.sock")
 	if got != "/run/custom.sock" || err != nil {
 		t.Fatalf("callSocket = %q, %v", got, err)
 	}
@@ -119,7 +121,81 @@ func TestStockUnit(t *testing.T) {
 			t.Errorf("%s accepted", name)
 		}
 	}
-	if !strings.Contains(ok, frag) {
-		t.Fatal("fixture lost the fragment path")
+}
+
+func TestCallServiceRejectsUnverifiedUnits(t *testing.T) {
+	stubCallSocket(t, nil, false)
+	t.Setenv("GOMCP_CALL_SOCKET", "auto")
+	code, _, diag := runArgs("call-service", "--data-dir", privateDir(t))
+	if code != 1 || !strings.Contains(diag, "explicit configuration of both call units") || strings.Contains(diag, "using same-unit") {
+		t.Fatalf("unverified service: %d %q", code, diag)
+	}
+}
+
+func TestCallWorkerStartsPrivate(t *testing.T) {
+	stubCallSocket(t, nil, false)
+	var logs bytes.Buffer
+	cfg := tools.Config{Logger: slog.New(slog.NewTextHandler(&logs, nil))}
+	client := newCallClient(t.Context(), cfg, state{}, "auto", slog.LevelError)
+	defer client.close()
+	if client.socket != "" || !strings.Contains(logs.String(), "using same-unit") {
+		t.Fatalf("custom startup: socket %q, log %s", client.socket, logs.String())
+	}
+}
+
+func TestCallWorkerRechecksUnits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	host := make(map[string]string)
+	for _, unit := range []string{"gomcp.service", "gomcp-calls.service", "gomcp-calls.socket"} {
+		host[unit] = "FragmentPath=" + unitRoot + unit + "\nDropInPaths=\nNeedDaemonReload=no\n"
+	}
+	stubCallSocket(t, host, true)
+	var logs bytes.Buffer
+	cfg := tools.Config{DataDir: privateDir(t), Transport: "stdio", Logger: slog.New(slog.NewTextHandler(&logs, nil))}
+	settings := state{dataDir: cfg.DataDir, auditDB: "sqlite", auditMigrate: true}
+	store, err := openAudit(ctx, settings, 1024, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cfg.Audit, cfg.AuditRequired = store, true
+	client := newCallClient(ctx, cfg, settings, "auto", slog.LevelError)
+	defer client.close()
+	if client.socket != "auto" {
+		t.Fatalf("stock units lost automatic selection: %q", client.socket)
+	}
+
+	// A drop-in arrives after startup. Each new stream must use a child
+	// and send it the local configuration before the first invocation.
+	host["gomcp-calls.service"] += "DropInPaths=/etc/systemd/system/gomcp-calls.service.d/local.conf\n"
+	args, err := json.Marshal(map[string]string{"path": t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := range 2 {
+		logs.Reset()
+		_, err := client.run(ctx, tools.Invocation{Tool: "list_directory", Arguments: args})
+		if err != nil || !strings.Contains(logs.String(), "using same-unit") {
+			t.Fatalf("connection %d: %v, %s", attempt, err, logs.String())
+		}
+		rows, err := store.Query(ctx, tools.AuditQuery{Tool: "list_directory"})
+		if err != nil || len(rows) != attempt+1 || !rows[0].OK {
+			t.Fatalf("connection %d: receipts %+v, %v", attempt, rows, err)
+		}
+		if attempt == 0 {
+			client.mu.Lock()
+			stream := client.stream
+			client.mu.Unlock()
+			if stream == nil {
+				t.Fatal("missing stream")
+			}
+			stream.conn.Close()
+			untilRestart(t, func() bool {
+				client.mu.Lock()
+				defer client.mu.Unlock()
+				return client.stream == nil
+			})
+		}
 	}
 }

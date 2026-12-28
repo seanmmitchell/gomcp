@@ -541,17 +541,12 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	}
 	if workerService {
 		if o.auditOff() {
-			// A worker without audit has nothing to report and the transport
-			// would wait on no stream: fatal whatever the unit shape.
 			return errors.New("call-service needs the audit database")
 		}
-		if os.Getenv("GOMCP_CALL_SOCKET") == "auto" {
-			// The socket gives the worker its own unit, which is only right
-			// while both units keep the settings the front was started with.
-			// Otherwise run in this unit: same settings, coarser shutdown.
-			if _, err := callSocket(ctx, "auto", log); err != nil {
-				log.Warn("using same-unit call workers: " + err.Error())
-			}
+		// Only the transport can start a child in its own control group.
+		// A socket-activated service is already in a separate unit.
+		if _, err := callSocket(ctx, os.Getenv("GOMCP_CALL_SOCKET")); err != nil {
+			return fmt.Errorf("custom systemd settings require explicit configuration of both call units: %w", err)
 		}
 		store := newWorkerAudit(o.state, o.auditOutput, log)
 		defer store.close()
@@ -583,11 +578,7 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	if store != nil || jobsEnabled(cfg) {
 		socket := ""
 		if store != nil {
-			if s, err := callSocket(ctx, os.Getenv("GOMCP_CALL_SOCKET"), log); err != nil {
-				log.Warn("using same-unit call workers: " + err.Error())
-			} else {
-				socket = s
-			}
+			socket = os.Getenv("GOMCP_CALL_SOCKET")
 		}
 		client := newCallClient(ctx, cfg, o.state, socket, level)
 		defer client.close()

@@ -3,21 +3,20 @@ package main
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"os/exec"
 	"strings"
 	"time"
 )
 
-// Overridable so tests need neither systemd nor a stock installation. These
-// are functions rather than command paths: a suite path must hold on hosts
-// without /usr/bin (macOS) and on Windows, where a shebang script is not
-// executable on its own.
+const (
+	unitRoot = "/etc/systemd/system/"
+	unitSums = "/etc/gomcp/call-units.sha256"
+)
+
+// Tests supply systemd's answers without requiring an installed service.
 var (
 	unitProperties = showUnitProperties
 	checksumOK     = unitsChecksumOK
-	unitRoot       = "/etc/systemd/system/"
-	unitSums       = "/etc/gomcp/call-units.sha256"
 )
 
 // showUnitProperties runs systemctl show for one unit.
@@ -40,7 +39,7 @@ var errOtherSettings = errors.New("installed systemd units are customized or cou
 // Only the stock installed units automatically hand work across cgroups.
 // A site that applies equivalent restrictions to both can select the socket
 // explicitly. Otherwise children keep the front's namespace and OS policy.
-func callSocket(ctx context.Context, setting string, log *slog.Logger) (string, error) {
+func callSocket(ctx context.Context, setting string) (string, error) {
 	if setting != "auto" {
 		return setting, nil
 	}

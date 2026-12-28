@@ -81,15 +81,31 @@ type workerStream struct {
 }
 
 func newCallClient(server context.Context, cfg tools.Config, audit state, socket string, level slog.Level) *callClient {
+	// Never promote a transport that started with unverified settings
+	// to a separate worker, even if the unit files change again later.
+	if _, err := callSocket(server, socket); err != nil {
+		if cfg.Logger != nil {
+			cfg.Logger.Warn("using same-unit call workers", "reason", err)
+		}
+		socket = ""
+	}
 	server, stop := context.WithCancel(server)
 	return &callClient{server: server, stop: stop, writer: make(chan struct{}, 1), cfg: workerConfig{Config: cfg, AuditDB: audit.auditDB, AuditDSN: audit.auditDSN, AuditOutput: audit.auditOutput, LogLevel: level}, socket: socket}
 }
 
 func (c *callClient) connect(ctx context.Context) (*workerStream, error) {
 	var conn io.ReadWriteCloser
-	var err error
-	if c.socket != "" {
-		conn, err = (&net.Dialer{}).DialContext(ctx, "unix", c.socket)
+	// A running transport can outlive a unit change. Check again before
+	// opening a stream, never after sending any part of an invocation.
+	socket, err := callSocket(ctx, c.socket)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil && c.cfg.Config.Logger != nil {
+		c.cfg.Config.Logger.Warn("using same-unit call workers", "reason", err)
+	}
+	if socket != "" {
+		conn, err = (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	} else {
 		conn, err = startCallWorker()
 	}
@@ -100,7 +116,7 @@ func (c *callClient) connect(ctx context.Context) (*workerStream, error) {
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	enc, dec := json.NewEncoder(conn), json.NewDecoder(conn)
-	if c.socket == "" {
+	if socket == "" {
 		if err := enc.Encode(c.cfg); err != nil {
 			return fail(err)
 		}

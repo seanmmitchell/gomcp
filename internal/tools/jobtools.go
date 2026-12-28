@@ -44,8 +44,8 @@ type jobKillIn struct {
 }
 
 type jobListIn struct {
-	State string `json:"state,omitempty" jsonschema:"only jobs in this state: running, exited, gone or unknown"`
-	Limit int    `json:"limit,omitempty" jsonschema:"most jobs to list, newest first (default: every retained job)"`
+	State string `json:"state,omitempty" jsonschema:"case-insensitive substring of the short state, such as running, exited or unknown; gone matches missing tmux sessions"`
+	Limit int    `json:"limit,omitempty" jsonschema:"maximum number of matching jobs, newest first (0: all)"`
 }
 
 func (r *registry) addJobs() {
@@ -80,7 +80,7 @@ func (r *registry) addJobs() {
 		Title: "List background jobs",
 		Description: "List background jobs across sessions and connections with id, title when supplied, state, exit code, age, " +
 			"time limit, working directory and command, plus the tmux command a person can use to watch each one. " +
-			"state narrows the list to one kind of job and limit keeps a long-lived server's listing short.",
+			"Filter by a case-insensitive state substring and set limit to show the newest matches first.",
 	}, false, r.jobList)
 }
 
@@ -172,36 +172,40 @@ func (r *registry) jobKill(ctx context.Context, in jobKillIn) (string, error) {
 }
 
 func (r *registry) jobList(ctx context.Context, in jobListIn) (string, error) {
+	if in.Limit < 0 {
+		return "", errors.New("limit must be nonnegative")
+	}
 	r.jobs.expire(ctx) // so no job past its limit is listed as running
-	jobs := r.jobs.list()
-	// Resolve every state before filtering so the state filter sees the same
-	// text a caller would.
-	states := make([]jobState, len(jobs))
-	for i, j := range jobs {
-		states[i] = r.jobs.state(ctx, j)
+	all := r.jobs.list()
+	if in.Limit > 0 {
+		slices.Reverse(all)
 	}
-	if want := strings.ToLower(strings.TrimSpace(in.State)); want != "" {
-		kept := jobs[:0]
-		for i, j := range jobs {
-			if strings.Contains(strings.ToLower(states[i].short()), want) {
-				kept = append(kept, j)
-			}
+	want := strings.ToLower(strings.TrimSpace(in.State))
+	type row struct {
+		job   jobMeta
+		state jobState
+	}
+	var jobs []row
+	sessions, tmuxJobs, titles := r.cfg.stateful(), false, false
+	for _, j := range all {
+		st := r.jobs.state(ctx, j)
+		if want != "" && !st.matchesListFilter(want) {
+			continue
 		}
-		jobs = kept
-	}
-	if in.Limit > 0 && len(jobs) > in.Limit {
-		jobs = jobs[:in.Limit]
+		jobs = append(jobs, row{j, st})
+		sessions = sessions || j.AgentSession != ""
+		tmuxJobs = tmuxJobs || j.Backend == "tmux"
+		titles = titles || j.Title != ""
+		if len(jobs) == in.Limit {
+			break
+		}
 	}
 	if len(jobs) == 0 {
-		if in.State != "" || in.Limit > 0 {
+		if want != "" || in.Limit > 0 {
 			return "no background jobs match", nil
 		}
 		return "no background jobs (start one with bash and background: true)", nil
 	}
-	// Older jobs may have no session recorded. Show that alongside the current sessions.
-	sessions := r.cfg.stateful() || slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.AgentSession != "" })
-	tmuxJobs := slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.Backend == "tmux" })
-	titles := slices.ContainsFunc(jobs, func(j jobMeta) bool { return j.Title != "" })
 	var b strings.Builder
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 	header := "ID\tSTATE\tAGE\tLIMIT"
@@ -218,8 +222,8 @@ func (r *registry) jobList(ctx context.Context, in jobListIn) (string, error) {
 	canAttach := tmuxJobs && have("tmux")
 	owners := make(map[string]map[string]string)
 	attached := false
-	for i, j := range jobs {
-		st := states[i]
+	for _, item := range jobs {
+		j, st := item.job, item.state
 		fmt.Fprintf(tw, "%d\t%s\t%s\t%s", j.ID, st.Text, duration(time.Since(j.Started)), limitText(j, st))
 		if sessions {
 			fmt.Fprintf(tw, "\t%s", orDash(j.AgentSession))
@@ -248,9 +252,12 @@ func (r *registry) jobList(ctx context.Context, in jobListIn) (string, error) {
 		// A clipped table can contain only the column names and footer.
 		// Keep the newest job IDs intact for a reconnecting reader.
 		b.Reset()
-		for i := len(jobs) - 1; i >= 0; i-- {
-			id := fmt.Sprintf("job %d", jobs[i].ID)
-			row := id + " " + states[i].short()
+		if in.Limit == 0 {
+			slices.Reverse(jobs)
+		}
+		for _, item := range jobs {
+			id := fmt.Sprintf("job %d", item.job.ID)
+			row := id + " " + item.state.short()
 			if b.Len()+len(row) > limit {
 				if b.Len()+len(id) > limit {
 					break
@@ -262,6 +269,12 @@ func (r *registry) jobList(ctx context.Context, in jobListIn) (string, error) {
 		return strings.TrimSpace(b.String()), nil
 	}
 	return table, nil
+}
+
+func (st jobState) matchesListFilter(want string) bool {
+	// A missing tmux session is "gone" in the table and "ended" in compact output.
+	return strings.Contains(st.short(), want) ||
+		(strings.HasPrefix(st.Text, "gone ") && strings.Contains("gone", want))
 }
 
 // The job list has already verified the pane of a running job. An exit file
