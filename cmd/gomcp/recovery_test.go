@@ -30,6 +30,8 @@ func restartClient(t *testing.T, ctx context.Context, args ...string) (*mcp.Clie
 func restartClientLogged(t *testing.T, ctx context.Context, stderr io.Writer, args ...string) (*mcp.ClientSession, *exec.Cmd) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], append([]string{"serve"}, args...)...)
+	// TestMain cleared the host's settings, so what is here is the test's own
+	// (t.Setenv) and must reach the child.
 	cmd.Env = append(os.Environ(), "GOMCP_TEST_MAIN=1")
 	cmd.Stderr = stderr
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "restart-test", Version: "1"}, nil).Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)

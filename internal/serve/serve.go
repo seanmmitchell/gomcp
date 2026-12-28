@@ -17,7 +17,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -118,7 +117,7 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 		scheme = "https"
 	}
 	if o.Logger != nil {
-		o.Logger.Info("serving MCP", "url", fmt.Sprintf("%s://%s/mcp", scheme, ln.Addr()))
+		logHTTPListener(o.Logger, scheme, ln.Addr())
 	}
 
 	errc := make(chan error, 1)
@@ -143,6 +142,14 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 		return err
 	}
 	return nil
+}
+
+func logHTTPListener(log *slog.Logger, scheme string, addr net.Addr) {
+	base := scheme + "://" + addr.String()
+	log.Info("serving MCP", "url", base+"/mcp", "health", base+"/healthz")
+	if tcp, ok := addr.(*net.TCPAddr); ok && !tcp.IP.IsUnspecified() && !tcp.IP.Equal(net.IPv4(127, 0, 0, 1)) {
+		log.Info("listener does not cover 127.0.0.1", "health", base+"/healthz")
+	}
 }
 
 func newHTTPServer(h http.Handler, readTimeout time.Duration) *http.Server {

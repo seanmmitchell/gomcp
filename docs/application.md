@@ -15,6 +15,9 @@ account running gomcp determines which files, processes and services its clients
 | `gomcp audit` and `gomcp audit migrate` | Query recorded calls or create and upgrade the audit schema with the configured database credentials. |
 | `gomcp token` and `gomcp version` | Print a random 256-bit bearer token or the build version. |
 
+At startup the HTTP server logs the MCP and health URLs. A specific bind address other
+than `127.0.0.1` also produces a notice that the listener leaves `127.0.0.1` uncovered.
+
 The HTTP listener accepts up to 400 open TCP connections per process, including connections
 in TLS negotiation, uploads and idle keep-alives. At capacity it closes each new socket
 before dispatching a request. In stateful mode, up to 40 concurrent HTTP tool calls can
@@ -54,6 +57,11 @@ worker must agree on tool settings. A worker from before `--job-handoff` rejects
 forwarded calls from the updated transport even with default settings. Follow the
 [systemd upgrade steps](../README.md#systemd-installation-and-upgrades) to let jobs
 finish and update both services together.
+
+With `GOMCP_CALL_SOCKET=auto`, the transport verifies the installed units at startup and
+before each new worker connection. It starts a worker in its own unit if verification fails.
+A transport that starts with custom units stays in this mode. The separate service requires
+stock units for automatic activation. An explicit socket path still selects that socket.
 
 ## Discovery and invocation
 
@@ -169,7 +177,10 @@ hold the pipe open. Its execution deadline still applies.
 Shell and native tool calls can supply a short `title` when starting a job or handing one
 off. Full launch replies, the [job list](tools/job_list.md) and output headers show the saved title.
 Compact replies prioritize job IDs, status and read timeouts.
-Clients can repeat it alongside the job ID so a pending read identifies the work.
+Clients can repeat the title alongside the job ID so a pending read identifies the work.
+
+`job_list` accepts a case-insensitive `state` substring. A positive `limit` selects the
+newest matching jobs first. Omit it or use zero for every match.
 
 Use [job_output](tools/job_output.md) to collect results, [job_input](tools/job_input.md) for
 interactive input and [job_kill](tools/job_kill.md) to signal a job. Immediate background jobs

@@ -545,11 +545,13 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 		return errors.New("--audit-required needs the audit log, which --audit-db turns off")
 	}
 	if workerService {
-		if os.Getenv("GOMCP_CALL_SOCKET") == "auto" && callSocket(ctx, "auto", log) == "" {
-			return errors.New("custom systemd settings require explicit configuration of both call units")
-		}
 		if o.auditOff() {
 			return errors.New("call-service needs the audit database")
+		}
+		// Only the transport can start a child in its own control group.
+		// A socket-activated service is already in a separate unit.
+		if _, err := callSocket(ctx, os.Getenv("GOMCP_CALL_SOCKET")); err != nil {
+			return fmt.Errorf("custom systemd settings require explicit configuration of both call units: %w", err)
 		}
 		store := newWorkerAudit(o.state, o.auditOutput, log)
 		defer store.close()
@@ -581,7 +583,7 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	if store != nil || jobsEnabled(cfg) {
 		socket := ""
 		if store != nil {
-			socket = callSocket(ctx, os.Getenv("GOMCP_CALL_SOCKET"), log)
+			socket = os.Getenv("GOMCP_CALL_SOCKET")
 		}
 		client := newCallClient(ctx, cfg, o.state, socket, level)
 		defer client.close()
