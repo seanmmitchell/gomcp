@@ -443,6 +443,9 @@ The MCP tool searches the last seven days by default. It returns 50 matches per 
 without a result shows `RUNNING` while its execution process is alive, `INTERRUPTED` when it
 has exited, or `UNFINISHED` when gomcp cannot determine its state.
 
+With auditing enabled, gomcp records calls refused during shutdown even when the tool
+would normally run in the call worker.
+
 The server must open its configured audit database to start. Once running, it records calls on
 a best-effort basis by default. Set `--audit-required` to refuse calls whose start cannot be
 recorded. The `audit_log` tool remains available to inspect the database. `--audit-retention 90d`

@@ -206,6 +206,9 @@ remain accessible through `job_list` using the same data directory.
 The `gomcp audit` command validates `--since` before opening the database. With `--id`,
 the duration still has to be valid but does not filter the result.
 
+With auditing enabled, gomcp records calls refused during shutdown even when the tool
+would normally run in the call worker.
+
 An audit receipt records a call's start, identity and arguments, then its outcome, duration and
 retained output. A record without a result can appear as `RUNNING`, `INTERRUPTED` or `UNFINISHED`.
 Startup requires the configured audit database to open successfully. After startup, call recording
