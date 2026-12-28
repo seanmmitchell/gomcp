@@ -752,7 +752,7 @@ func (m *jobManager) exitState(j jobMeta) (jobState, bool) {
 		sig := code - 128
 		if b, err := os.ReadFile(m.path(j.ID, ".signal")); err == nil && bytes.Equal(b, signalRecord(j.Started, sig)) {
 			st.signal = exitSignalName(sig)
-			st.Text = fmt.Sprintf("killed by %s (exit code %d)", st.signal, code)
+			st.Text += " (killed by " + st.signal + ")"
 		}
 	}
 	return st, true

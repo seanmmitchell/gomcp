@@ -54,7 +54,7 @@ func TestPipeSignalStatus(t *testing.T) {
 				id := jobID(t, ok(t, cs, "bash", args))
 				contains(t, ok(t, cs, "job_output", map[string]any{"id": id, "offset": 0, "wait_for": "ready", "wait": 5}), "ready")
 				msg := ok(t, cs, "job_kill", map[string]any{"id": id, "signal": sig})
-				want := fmt.Sprintf("killed by SIG%s (exit code %d)", sig, code)
+				want := fmt.Sprintf("exited %d (killed by SIG%s)", code, sig)
 				contains(t, msg, want)
 				// Another registry can only recover the cause from disk.
 				peer := connect(t, cfg)

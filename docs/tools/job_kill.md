@@ -15,7 +15,7 @@ Signal a job's process group and optionally discard the job record. Available wh
 
 Returns the signal action and observed state. A process can handle a signal and keep running.
 If a Unix pipe job dies from a signal, the state names the observed cause,
-for example `killed by SIGTERM (exit code 143)`. A tmux wrapper may report
+for example `exited 143 (killed by SIGTERM)`. A tmux wrapper may report
 only the numeric status. A handled signal can result in an ordinary exit.
 On Windows every supported signal requests forceful termination. For a handed-off shell
 command with a recorded Windows job object, gomcp verifies that the shell belongs to
