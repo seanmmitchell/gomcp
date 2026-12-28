@@ -18,17 +18,23 @@ func defaultHosts(addr string) []string {
 	if err != nil {
 		return allowed
 	}
-	// HTTP clients strip the IPv6 interface zone from the Host header.
-	literal, _, scoped := strings.Cut(host, "%")
+	// The listener URL uses the canonical IP. A scoped URL may keep its
+	// zone in Origin even when the HTTP client drops it from Host.
+	literal, zone, scoped := strings.Cut(host, "%")
 	ip := net.ParseIP(literal)
 	if host != "" && !ip.IsUnspecified() {
 		allowed = append(allowed, host)
-		// The listener URL uses the canonical IP even when the bind address did not.
-		if ip != nil && scoped {
+		if ip == nil {
+			return allowed
+		}
+		if scoped {
 			allowed = append(allowed, literal)
 		}
-		if ip != nil && ip.String() != literal {
-			allowed = append(allowed, ip.String())
+		if canonical := ip.String(); canonical != literal {
+			allowed = append(allowed, canonical)
+			if scoped {
+				allowed = append(allowed, canonical+"%"+zone)
+			}
 		}
 		return allowed
 	}

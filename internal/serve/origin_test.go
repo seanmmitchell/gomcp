@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -139,6 +140,40 @@ func TestListenerURL(t *testing.T) {
 		}
 		if _, err := http.NewRequest(http.MethodPost, got, nil); err != nil {
 			t.Error(err)
+		}
+	}
+}
+
+func TestAdvertisedOrigin(t *testing.T) {
+	for _, zone := range []string{"3", "test0"} {
+		addr := "[fe80:0:0:0:0:0:0:1%" + zone + "]:8765"
+		tcp, err := net.ResolveTCPAddr("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := Handler(newServer(t), HTTPOptions{Addr: addr, Token: token})
+		if err != nil {
+			t.Fatal(err)
+		}
+		endpoint := listenerURL("https", tcp)
+		req, err := http.NewRequest(http.MethodPost, endpoint, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", strings.TrimSuffix(endpoint, "/mcp"))
+		var wire bytes.Buffer
+		if err := req.Write(&wire); err != nil {
+			t.Fatal(err)
+		}
+		incoming, err := http.ReadRequest(bufio.NewReader(&wire))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, incoming)
+		incoming.Body.Close()
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("bind %s Host %s Origin %s got %d", addr, incoming.Host, incoming.Header.Get("Origin"), w.Code)
 		}
 	}
 }
