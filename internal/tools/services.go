@@ -78,7 +78,7 @@ func (r *registry) serviceStatus(ctx context.Context, in serviceIn) (string, err
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("%s\n[service exit code %d]", strings.TrimRight(res.Output, "\n"), res.ExitCode), nil
+		return serviceReport("service", res, o.Timeout), nil
 	}
 
 	if in.Name == "" {
@@ -153,11 +153,24 @@ func (r *registry) serviceStatus(ctx context.Context, in serviceIn) (string, err
 	}
 	// systemctl status exits 3 for an inactive unit: not an error here.
 	res, err := run(ctx, o, "systemctl", "status", "--no-pager", "--full", "--lines="+strconv.Itoa(min(lines, 1000)), "--", in.Name)
-	if err == nil && res.Output != "" {
+	if err == nil {
 		b.WriteString("\n")
-		b.WriteString(strings.TrimRight(res.Output, "\n"))
+		b.WriteString(serviceReport("systemctl status", res, o.Timeout))
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+func serviceReport(name string, res result, limit time.Duration) string {
+	text := strings.TrimRight(res.Output, "\n")
+	if res.TimedOut {
+		if text != "" {
+			text += "\n"
+		}
+		text += fmt.Sprintf("[%s timed out after %s, output may be incomplete]", name, limit)
+	} else if name == "service" {
+		text += fmt.Sprintf("\n[service exit code %d]", res.ExitCode)
+	}
+	return text
 }
 
 // capWriter puts this marker on its own line. Real property lines contain '='.

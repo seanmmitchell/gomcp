@@ -58,6 +58,9 @@ environment equivalents and defaults. Usage text omits bearer token and audit DS
 If `GOMCP_JOB_HANDOFF` is present, `serve`, `call-service` and `tools` ignore it and
 warn on stderr even when `JOB_HANDOFF` or `--job-handoff` supplies the actual wait.
 
+When `systemctl status` or `service` reaches its 30-second limit, `service_status` marks
+the output as potentially incomplete, even if the helper returned no text.
+
 If `systemctl show` exceeds the output limit, `service_status` returns an error. Narrow
 the unit glob or raise `--max-output` to retrieve complete properties.
 

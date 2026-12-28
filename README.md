@@ -122,6 +122,9 @@ sockets section. A successful fallback still supplies the listing.
 | [`network_info`](docs/tools/network_info.md) | Network view of this host: interfaces with their addresses, MAC and MTU, routes, DNS resolvers, and listening sockets with their processes (ss), or all connections. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `sockets`, `title`, `background`, `background_on_timeout`, `timeout` |
 | [`list_packages`](docs/tools/list_packages.md) | List installed packages and their versions from the system package manager (dpkg, rpm, pacman, apk or Homebrew, whichever is present). Filter by name to check whether a tool is installed. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `filter`, `limit`, `title`, `background`, `background_on_timeout`, `timeout` |
 
+When `systemctl status` or `service` reaches its 30-second limit, `service_status` marks
+the output as potentially incomplete, even if the helper returned no text.
+
 If `systemctl show` exceeds the output limit, `service_status` returns an error. Narrow
 the unit glob or raise `--max-output` to retrieve complete properties.
 
