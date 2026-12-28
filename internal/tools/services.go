@@ -113,10 +113,13 @@ func (r *registry) serviceStatus(ctx context.Context, in serviceIn) (string, err
 	if err != nil {
 		return "", err
 	}
+	units, err := checkedShowBlocks(props)
+	if err != nil {
+		return "", err
+	}
 	// A glob (ssh*) shows every loaded unit it matches, one block of
 	// properties each, separated by a blank line; none is printed when
 	// nothing matches.
-	units := parseShowBlocks(props)
 	if len(units) == 0 || len(units) == 1 && units[0]["LoadState"] == "not-found" {
 		return "", fmt.Errorf("unit %s not found (list services with an empty name)", in.Name)
 	}
@@ -157,6 +160,16 @@ func (r *registry) serviceStatus(ctx context.Context, in serviceIn) (string, err
 	return strings.TrimRight(b.String(), "\n"), nil
 }
 
+// capWriter puts this marker on its own line. Real property lines contain '='.
+var showClipped = regexp.MustCompile(`(?m)^\.\.\. \[[0-9]+ bytes elided\] \.\.\.$`)
+
+func checkedShowBlocks(props string) ([]map[string]string, error) {
+	if showClipped.MatchString(props) {
+		return nil, errors.New("systemctl show reached the output limit: narrow the unit name or increase --max-output")
+	}
+	return parseShowBlocks(props), nil
+}
+
 // parseShowBlocks splits `systemctl show` output into one map of
 // properties per unit.
 func parseShowBlocks(out string) []map[string]string {
@@ -175,6 +188,14 @@ func parseShowBlocks(out string) []map[string]string {
 		kv[k] = v
 	}
 	return units
+}
+
+const noJournalEntries = "-- No entries --"
+
+func (r *registry) journalOptions() runOpts {
+	// Classify an empty grep result before the tool's output budget clips
+	// the marker. Allow either LF or CRLF from the helper.
+	return runOpts{Timeout: 60 * time.Second, Max: max(r.cfg.MaxOutput, len(noJournalEntries+"\r\n")), Sudo: r.sudo()}
 }
 
 func (r *registry) journal(ctx context.Context, in journalIn) (string, error) {
@@ -221,20 +242,26 @@ func (r *registry) journal(ctx context.Context, in journalIn) (string, error) {
 	if in.Kernel {
 		args = append(args, "--dmesg")
 	}
-	res, err := run(ctx, runOpts{Timeout: 60 * time.Second, Max: r.cfg.MaxOutput, Sudo: r.sudo()}, "journalctl", args...)
+	res, err := run(ctx, r.journalOptions(), "journalctl", args...)
 	if err != nil {
 		return "", err
 	}
 	if res.TimedOut {
 		return "", errors.New("journalctl timed out after 60s: narrow the query with unit, since or lines")
 	}
+	return journalEntries(res, in.Grep)
+}
+
+func journalEntries(res result, grep string) (string, error) {
 	out := strings.TrimRight(res.Output, "\n")
-	// journalctl --grep exits 1 when nothing matched.
-	if res.ExitCode != 0 && !(res.ExitCode == 1 && in.Grep != "") {
+	// Both a grep miss and a failed query can exit 1.
+	trimmed := strings.TrimSpace(out)
+	empty := trimmed == "" || trimmed == noJournalEntries
+	if res.ExitCode != 0 && !(res.ExitCode == 1 && grep != "" && empty) {
 		return "", fmt.Errorf("journalctl exited with status %d: %s", res.ExitCode, out)
 	}
-	if out == "" {
-		out = "-- No entries --"
+	if empty {
+		out = noJournalEntries
 	}
 	return out, nil
 }

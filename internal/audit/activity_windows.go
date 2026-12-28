@@ -2,6 +2,7 @@ package audit
 
 import (
 	"errors"
+	"os"
 
 	"golang.org/x/sys/windows"
 )
@@ -16,6 +17,18 @@ func openActivityProbe(path string) (windows.Handle, error) {
 	return windows.CreateFile(name, windows.GENERIC_READ,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+}
+
+// Lstat and DirEntry.Info defer looking up a Windows file ID until SameFile,
+// when the path may already refer to a replacement. Capture it by handle.
+func activityFileInfo(path string) (os.FileInfo, error) {
+	handle, err := openActivityProbe(path)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(handle), path)
+	defer f.Close()
+	return f.Stat()
 }
 
 func activityFileLocked(path string) bool {

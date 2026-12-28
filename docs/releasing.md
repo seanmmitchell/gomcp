@@ -100,6 +100,13 @@ asks the Go module proxy for that version, `proxy.golang.org` and
 `sum.golang.org` record it for good (`go install …@latest` picks the highest
 one).
 
+## Audit migration review
+
+For a shared PostgreSQL table, check how long each migration holds its strongest lock.
+Keep a short schema change separate from a long index build. For a concurrent index,
+plan for interrupted builds and invalid indexes before retrying. Document a maintenance
+window for any upgrade that blocks audit traffic. Preserve migrations that have shipped.
+
 ## Cutting a release
 
 1. Open a pull request from `dev` into `main` titled `Release vX.Y.Z`, with
@@ -114,6 +121,7 @@ one).
 
 3. The [Release workflow](https://github.com/seanmmitchell/gomcp/blob/dev/.github/workflows/release.yml) checks that the
    tagged commit is on `main`, runs the tests, cross-builds the archives for
-   every platform in the Makefile without any cache, and publishes them with
+   every platform in the Makefile without any cache, attests the archives listed in
+   `dist/SHA256SUMS` using GitHub Actions build provenance, and publishes them with
    `SHA256SUMS` and notes generated from the merged pull requests, grouped
    by label ([`.github/release.yml`](https://github.com/seanmmitchell/gomcp/blob/dev/.github/release.yml)).

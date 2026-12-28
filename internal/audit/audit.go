@@ -168,6 +168,10 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 		if o.DSN == "" {
 			return nil, errors.New("the SQLite audit database needs a file path")
 		}
+		value := strings.ToLower(strings.TrimSpace(o.DSN))
+		if strings.HasPrefix(value, "file:") || value == ":memory:" || strings.Contains(o.DSN, "?") {
+			return nil, errors.New("the SQLite audit DSN must be a plain file path without URI options or in-memory databases")
+		}
 		if err := prepareSQLiteFile(o.DSN); err != nil {
 			return nil, err
 		}
@@ -232,6 +236,7 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 			return nil, err
 		}
 	}
+	st.sweepActivity(ctx)
 	return st, nil
 }
 
@@ -578,13 +583,10 @@ func (s *Store) activityPath(r toolCall) string {
 }
 
 func (s *Store) lockCall(r toolCall) (*flock.Flock, error) {
-	if err := privfs.MkdirAll(s.activityDir); err != nil {
-		return nil, err
-	}
 	lock := flock.New(s.activityPath(r), flock.SetFlag(os.O_CREATE|os.O_EXCL|os.O_RDWR))
 	// A health probe can briefly take a shared lock between file creation
 	// and our exclusive lock. Let it finish before the tool starts.
-	if err := lock.Lock(); err != nil {
+	if err := s.publishActivity(lock.Lock); err != nil {
 		return nil, err
 	}
 	return lock, nil
