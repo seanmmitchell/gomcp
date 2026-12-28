@@ -213,6 +213,10 @@ Clients can repeat it alongside the job ID so a pending read identifies the work
 
 A background pipe job can appear as finishing while its owner records the exit code.
 Other processes retain the job during that interval.
+On Unix, a directly observed signal death gives a shell-style status of 128 plus
+the signal number. Bash and pipe jobs also identify the signal. Pipe jobs keep
+the numeric `.exit` file and record the cause separately in `.signal`. With only
+a numeric status, including legacy `-1`, readers report just that status.
 
 For tmux jobs, `job_input` sends long text in UTF-8 chunks before Enter and named keys.
 If a later chunk fails, earlier text may already have reached the job.

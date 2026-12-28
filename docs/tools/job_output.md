@@ -36,6 +36,9 @@ the previous reply's `next offset` on its next call. An explicit offset also let
 resume after an invalid saved cursor. To find a line outside the stream window, use
 [wait_for](wait_for.md) with `job`, `pattern` and `existing: true`.
 
+When a Unix pipe job records a terminating signal, the state shows the signal
+and exit code. A compact state can show just the signal name.
+
 A stream wait returns the output and job state even if its regex misses or the deadline
 expires. When a positive wait runs out, the header reports `output wait expired` and the
 wait duration alongside the observed job state. A job marked `running` continues with its

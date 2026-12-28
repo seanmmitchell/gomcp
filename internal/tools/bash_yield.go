@@ -202,7 +202,7 @@ func (h managedCommand) runForeground(ctx context.Context, o runOpts, name strin
 		s.job.StartID, _ = processStartID(p.pid)
 	}
 	go func() {
-		s.result.ExitCode = p.wait()
+		s.result.ExitCode, s.result.signal = p.wait()
 		close(s.exited)
 	}()
 
@@ -277,14 +277,14 @@ func (m *jobManager) publishShell(ctx context.Context, s *yieldingShell, publish
 		return result{}, err
 	}
 	done := make(chan struct{})
-	m.trackPipe(j, startedPipe{exited: s.exited, published: func() { _ = publishing.Close() }, wait: func() int {
+	m.trackPipe(j, startedPipe{exited: s.exited, published: func() { _ = publishing.Close() }, wait: func() (int, int) {
 		if err := errors.Join(s.drain(context.Background(), m), log.Close()); err != nil {
 			_ = os.WriteFile(m.path(id, ".logerr"), []byte(err.Error()), 0600)
 		}
 		if s.result.TimedOut {
 			_ = os.WriteFile(m.path(id, ".expired"), []byte(FormatDuration(j.limit())+"\n"), 0600)
 		}
-		return s.result.ExitCode
+		return s.result.ExitCode, s.result.signal
 	}}, done)
 	if err := m.saveWith(ctx, *j, publish); err != nil {
 		s.stop()

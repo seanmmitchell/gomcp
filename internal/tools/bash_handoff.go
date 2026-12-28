@@ -134,14 +134,14 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 		j.Deadline = &deadline
 	}
 	done := make(chan struct{})
-	var exitCode int
-	m.trackPipe(&j, startedPipe{published: func() { _ = publishing.Close() }, wait: func() int {
-		exitCode = p.wait()
+	var exitCode, signal int
+	m.trackPipe(&j, startedPipe{published: func() { _ = publishing.Close() }, wait: func() (int, int) {
+		exitCode, signal = p.wait()
 		if p.releaseGroup != nil {
 			p.releaseGroup()
 		}
 		stop()
-		return exitCode
+		return exitCode, signal
 	}}, done)
 	if err := m.saveWith(ctx, j, os.Rename); err != nil {
 		stop()
@@ -180,7 +180,7 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 	stop()
 	<-done
 	out, err := foregroundLog(log, o.Max)
-	return result{Output: out, ExitCode: exitCode}, err
+	return result{Output: out, ExitCode: exitCode, signal: signal}, err
 }
 
 func (h managedCommand) start(ctx context.Context, o runOpts, input io.Reader, out *os.File, name string, args ...string) (startedPipe, error) {
@@ -200,10 +200,10 @@ func (h managedCommand) start(ctx context.Context, o runOpts, input io.Reader, o
 	p, err := h.jobs.startManagedPipe(ctx, cmd, out)
 	if err == nil {
 		wait := p.wait
-		p.wait = func() int {
-			code := wait()
+		p.wait = func() (int, int) {
+			code, signal := wait()
 			release()
-			return code
+			return code, signal
 		}
 	}
 	return p, err
@@ -213,9 +213,9 @@ func startManagedCommand(cmd *exec.Cmd) (startedPipe, error) {
 	if err := cmd.Start(); err != nil {
 		return startedPipe{}, err
 	}
-	return startedPipe{pid: cmd.Process.Pid, wait: func() int {
+	return startedPipe{pid: cmd.Process.Pid, wait: func() (int, int) {
 		_ = cmd.Wait()
-		return cmd.ProcessState.ExitCode()
+		return commandExit(cmd.ProcessState)
 	}}, nil
 }
 

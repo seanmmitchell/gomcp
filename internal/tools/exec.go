@@ -19,6 +19,7 @@ import (
 type result struct {
 	Output   string // combined stdout and stderr, clipped
 	ExitCode int
+	signal   int // actual terminating signal, never inferred from ExitCode
 	TimedOut bool
 	job      *jobMeta // a foreground command handed back as a running job
 }
@@ -124,10 +125,8 @@ func runCommand(ctx context.Context, o runOpts, name string, args ...string) (re
 
 	err := cmd.Run()
 	release() // Cancel, if it ran, returned before Run did
-	res := result{Output: out.String(), ExitCode: -1}
-	if cmd.ProcessState != nil {
-		res.ExitCode = cmd.ProcessState.ExitCode()
-	}
+	res := result{Output: out.String()}
+	res.ExitCode, res.signal = commandExit(cmd.ProcessState)
 	if cancelled.Load() && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		res.TimedOut = true
 		return res, nil
