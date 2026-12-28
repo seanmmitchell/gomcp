@@ -513,6 +513,11 @@ If writing a result fails after recording the start, the execution process retri
 <details>
 <summary>Share a PostgreSQL audit database across hosts</summary>
 
+Set `--audit-db postgres` for PostgreSQL URLs and keyword connection strings.
+SQLite rejects recognized PostgreSQL and pgx connection keywords such as
+`sslpassword` and `statement_cache_capacity` even when supplied alone.
+If a relative SQLite filename looks like a connection string, prefix it with `./`.
+
 Configure each host with its own database role. A shared credential lets any host use the
 permissions of every other host. The owner handles schema migrations. As a PostgreSQL superuser,
 create the owner and database.
