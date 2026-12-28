@@ -574,6 +574,9 @@ corresponding `token` or `audit-dsn` credential from systemd. For `gomcp audit` 
 Edit `/etc/gomcp/gomcp.env` to configure an installed service. Unix release archives include
 the [example environment file](https://github.com/seanmmitchell/gomcp/blob/dev/deploy/systemd/gomcp.env.example)
 and [systemd units](https://github.com/seanmmitchell/gomcp/tree/dev/deploy/systemd) under `deploy/systemd/`.
+Only the transport needs the HTTP token. `call-service` skips token file checks even when
+it shares `GOMCP_HTTP` with the transport. Stdio warns about HTTP-only TLS keys.
+
 **Upgrading from a release without `--job-handoff`?** Let active calls and jobs
 finish before running the installer. It restarts the transport and keeps a running
 worker. Immediately after installation, run `sudo systemctl try-restart gomcp-calls.service`
