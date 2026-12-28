@@ -76,7 +76,9 @@ func (r *registry) addJobs() {
 		Name:  "job_list",
 		Title: "List background jobs",
 		Description: "List background jobs across sessions and connections with id, title when supplied, state, exit code, age, " +
-			"time limit, working directory and command, plus the tmux command a person can use to watch each one.",
+			"time limit, working directory and command, plus the tmux command a person can use to watch each one. " +
+			"Call it to find jobs started in parallel, then read each one with job_output; a single read of one job " +
+			"need not hold up the others.",
 	}, false, r.jobList)
 }
 

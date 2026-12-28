@@ -42,6 +42,14 @@ func (r toolJobRequest) input(ready string) (io.Reader, error) {
 	return bytes.NewReader(payload), err
 }
 
+// dedicatedJobs is appended to every dedicated tool that can run as a job. It
+// leads with parallel use because that, not duration, is what most often
+// decides between a foreground call and a job.
+const dedicatedJobs = "Foreground returns the result inline: keep independent calls independent and issue them in parallel, " +
+	"since each tool call waits for its own result. For a long or uncertain operation, or one that should run alongside " +
+	"other work, set background: true and read the result with job_output instead of blocking. " +
+	"Set background_on_timeout to hand off at the foreground timeout."
+
 func addJobTool[In interface{ jobOptions() toolJobOptions }](r *registry, tool *mcp.Tool, mutating bool, fn func(context.Context, In) (string, error)) {
 	if r.jobHandlers != nil {
 		if r.enabled(tool.Name, mutating) {
@@ -57,7 +65,7 @@ func addJobTool[In interface{ jobOptions() toolJobOptions }](r *registry, tool *
 	}
 	canStart := r.enabled("job_output", false)
 	if canStart {
-		tool.Description += " For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout."
+		tool.Description += " " + dedicatedJobs
 	}
 	add(r, tool, mutating, func(ctx context.Context, in In) (string, error) {
 		opts := in.jobOptions()
