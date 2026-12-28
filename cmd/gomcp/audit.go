@@ -102,22 +102,29 @@ func openAudit(ctx context.Context, s state, maxOutput int, log *slog.Logger) (*
 	return st, nil
 }
 
-// startRetention deletes old records now and every six hours: in a shared
-// PostgreSQL database only this host's.
-func startRetention(ctx context.Context, st *audit.Store, retain string, log *slog.Logger) error {
-	if retain == "" || retain == "0" {
-		return nil
+func parseRetention(retain string) (time.Duration, error) {
+	retain = strings.TrimSpace(retain)
+	if retain == "" || retain == "0" || retain == "none" {
+		return 0, nil
 	}
 	age, err := tools.ParseSince(retain)
 	if err != nil || age <= 0 {
-		return fmt.Errorf("--audit-retention %q: use a duration such as 90d or 720h", retain)
+		return 0, fmt.Errorf("--audit-retention %q: use a duration such as 90d or 720h, or 0 or none to keep all", retain)
+	}
+	return age, nil
+}
+
+// startRetention prunes this host's old records now and every six hours.
+func startRetention(ctx context.Context, st *audit.Store, age time.Duration, log *slog.Logger) {
+	if age == 0 {
+		return
 	}
 	prune := func() {
 		n, err := st.Prune(ctx, age)
 		if err != nil && ctx.Err() == nil {
 			log.Warn("audit: pruning old records failed", "error", err)
 		} else if n > 0 {
-			attrs := []any{"deleted", n, "older_than", retain}
+			attrs := []any{"deleted", n, "older_than", age.String()}
 			if st.Shared() {
 				attrs = append(attrs, "host", st.Host())
 			}
@@ -137,7 +144,6 @@ func startRetention(ctx context.Context, st *audit.Store, retain string, log *sl
 			}
 		}
 	}()
-	return nil
 }
 
 // listOnlyAudit marks audit_log as enabled in `gomcp tools`.
