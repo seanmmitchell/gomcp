@@ -122,6 +122,13 @@ func nativePackageManager() string {
 }
 
 func (r *registry) listPackages(ctx context.Context, in packagesIn) (string, error) {
+	filter := strings.ToLower(in.Filter)
+	glob := strings.ContainsAny(filter, "*?[")
+	if glob {
+		if err := validateGlob(filter); err != nil {
+			return "", fmt.Errorf("bad glob %q: %w", in.Filter, err)
+		}
+	}
 	// The system's own package manager first. Others can be installed as
 	// ordinary packages (dpkg from Homebrew, rpm on Debian or Arch), with an
 	// empty database: one that lists nothing gives way to the next.
@@ -164,13 +171,6 @@ func (r *registry) listPackages(ctx context.Context, in packagesIn) (string, err
 			return "", lastErr
 		}
 		return "", errors.New("no supported package manager (dpkg, rpm, pacman, apk, brew) found")
-	}
-	filter := strings.ToLower(in.Filter)
-	glob := strings.ContainsAny(filter, "*?[")
-	if glob {
-		if _, err := filepath.Match(filter, ""); err != nil {
-			return "", fmt.Errorf("bad glob %q: %w", in.Filter, err)
-		}
 	}
 	var all, matched []pkg
 	for _, l := range strings.Split(out, "\n") {

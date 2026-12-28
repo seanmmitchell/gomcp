@@ -135,6 +135,9 @@ or the standard `-- No entries --` marker. Other diagnostics return a tool error
 Paths accept `~`. Relative paths start in the service user's home directory, or the working
 directory of a shell-enabled session. On Windows the file tools accept local paths only.
 
+The `find_files`, `search_text` and `list_packages` tools reject malformed globs even
+when the syntax error follows a wildcard.
+
 For small output budgets, `read_file` reserves at most half for the footer. Large line
 limits can extend through the end of the file.
 

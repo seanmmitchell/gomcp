@@ -119,6 +119,9 @@ exceed the budget. Individual tools document their limits and cursors.
 For small output budgets, `read_file` reserves at most half for the footer. Large line
 limits can extend through the end of the file.
 
+The `find_files`, `search_text` and `list_packages` tools reject malformed globs even
+when the syntax error follows a wildcard.
+
 Directory listings, file metadata and search result paths display control characters as escapes
 such as `\n` for a newline and `\t` for a tab. The job list uses the same convention for
 working directories and commands.

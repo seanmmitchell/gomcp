@@ -20,6 +20,9 @@ Find entries below a directory by name, type or depth. Available in stateless an
 
 ## Result and behavior
 
+The `find_files`, `search_text` and `list_packages` tools reject malformed globs even
+when the syntax error follows a wildcard.
+
 Returns one path per line in traversal order, followed by a summary. Paths display control
 characters as escapes such as `\n` and `\t`. The starting directory itself is
 excluded. A symlink supplied as the starting directory is followed. Below it, symlinks can

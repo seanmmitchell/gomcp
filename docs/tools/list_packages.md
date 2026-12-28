@@ -21,7 +21,7 @@ the native package manager and can try dpkg-query, rpm, pacman, apk or Homebrew.
 The report uses one manager's inventory. An empty filter selects all packages in that inventory.
 Packages installed through a different manager may be absent. An empty match still returns a summary.
 
-A malformed glob or the absence of a working supported package manager is an error.
+A malformed glob, even after a wildcard, or the absence of a working supported package manager is an error.
 
 With `background: true`, the initial result is a job ID. Read the completed report or diagnostic
 with [job_output](job_output.md).
