@@ -14,6 +14,9 @@ Create, replace or append to a regular file. Available in both session modes whe
 
 ## Result and behavior
 
+Before appending, `write_file` checks that the opened file still matches the resolved
+target. If they differ, it refuses the append.
+
 Returns the action, byte count and path. Parent directories are created as needed. A symlink
 writes through to its target. Existing open handles and hard links see the change because
 writes are in place.

@@ -2,10 +2,40 @@ package tools
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestJobLogWarningOffset(t *testing.T) {
+	original := largeJobLog
+	largeJobLog = 179
+	defer func() { largeJobLog = original }()
+	dir := t.TempDir()
+	cs := connect(t, Config{JobBackend: "pipe", DataDir: dir, MaxOutput: 160})
+	path := filepath.Join(dir, "jobs")
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	m := newJobManager(path, "", "pipe", nil)
+	if err := m.save(jobMeta{ID: 1, Backend: "pipe", Started: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.path(1, ".exit"), []byte("0"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(m.path(1, ".log"), []byte(strings.Repeat("A", 180)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	text := ok(t, cs, "job_output", map[string]any{"id": 1, "offset": 0})
+	if !strings.Contains(text, "next offset 180") || !strings.Contains(text, "warning: log") {
+		t.Fatalf("clipped stream header: %q", text)
+	}
+	if mark, err := m.readMark(1); err != nil || mark != 180 {
+		t.Fatalf("cursor %d: %v", mark, err)
+	}
+}
 
 func TestLargeJobLogWarning(t *testing.T) {
 	if largeJobLog != 1<<30 {
@@ -27,7 +57,7 @@ func TestLargeJobLogWarning(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	for _, size := range []int64{largeJobLog - 1, largeJobLog} {
+	for _, size := range []int64{largeJobLog - 1, largeJobLog, largeJobLog + 1} {
 		if err := f.Truncate(size); err != nil {
 			t.Fatal(err)
 		}

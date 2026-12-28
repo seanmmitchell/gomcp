@@ -32,9 +32,14 @@ Supply exactly one of `service`, `port`, `url`, `file`, `journal` or `job`. For 
 and a status code form one condition. A journal wait requires a pattern. File and job patterns
 normally watch newly written lines. A job pattern requires `job_output` and leaves its read
 cursor alone. A job wait without a pattern also works on a read-only server sharing the
-job store. It succeeds on completion even if the job exited nonzero. A journal wait
+job store. It succeeds on completion even if the job exited nonzero and includes
+the terminating signal when a Unix pipe job recorded one. A journal wait
 matches message lines from `journalctl` and requires that executable. On a host with
 only syslog files, use a file condition.
+
+For file patterns, `wait_for` skips the rest of a line already in progress when a wait
+starts. If it cannot read the initial line boundary, the wait returns an error.
+Use `existing: true` to include earlier text.
 
 For a file pattern, each poll reads the newest 8 MiB of unread data and skips a line cut by
 that boundary. This limit also applies to the first poll with `existing: true`. A missing
@@ -42,6 +47,8 @@ file can appear during the wait. If the service account lacks permission to insp
 or read a file for a pattern, the wait returns the permission error.
 
 Job patterns scan the selected range, skipping individual lines longer than 8 MiB.
+If Bash clipped output before handoff, they also skip the omission marker and
+any lines cut by it.
 They match terminal-cleaned lines both with and without their LF or CRLF ending, so
 `ready$` and `ready\s` can match the same completed line. A growing prompt can match
 before a newline arrives. If a line was already in progress when a new-only wait
@@ -82,7 +89,8 @@ its extended deadline, subject to `--wait-max-timeout` and the job maximum.
   is refused before dialing. A hostname or `*` in the block list fails startup.
 - `open` permits any destination and skips target validation.
 
-Separate targets with commas. Address rules apply across interfaces, so a rule with an IPv6
+Separate targets with commas. IPv4-mapped IPv6 CIDRs require `/96` or longer. For example,
+`::ffff:192.0.2.0/120` is equivalent to `192.0.2.0/24`. Address rules apply across interfaces, so a rule with an IPv6
 zone is invalid. A hostname ending in an all-numeric label also fails validation. The deprecated
 `--wait-hosts` (`GOMCP_WAIT_HOSTS`) supplies the list when the new setting is absent and
 selects `allow` if the mode was omitted. An explicit `--wait-targets=` clears an inherited list.
