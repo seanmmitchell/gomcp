@@ -389,6 +389,10 @@ Detach with `Ctrl-b d`. The pipe backend captures output and accepts lines of in
 Job records and logs live under `<data-dir>/jobs`. When a job starts, gomcp prunes older jobs
 that it can confirm have finished, keeping the 50 most recent finished jobs at that check.
 
+For pipe jobs, `job_input` refuses `C-d` while a write is pending. Retry after the job
+reads its earlier input. Once stdin closes, later keys in the same call and subsequent
+input are rejected. Use `job_kill` to signal a job after closing stdin.
+
 Commands started with `background: true` default to seven days. Set `timeout` in seconds or use
 `-1` to request no limit. `--job-max-timeout` caps the total runtime. A shell-enabled `gomcp serve` checks for overdue jobs every minute.
 On Unix it sends TERM and escalates to KILL after ten seconds if needed. On Windows it

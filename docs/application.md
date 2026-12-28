@@ -226,6 +226,10 @@ interactive input and [job_kill](tools/job_kill.md) to signal a job. Immediate b
 have a seven-day runtime limit by default. A `wait_for` started this way still times out after one minute
 by default if the condition remains unmet. The configured job maximum bounds requests for extra time. [Handoff limits](../README.md#continue-a-foreground-command-at-its-timeout)
 
+For pipe jobs, `job_input` refuses `C-d` while a write is pending. Retry after the job
+reads its earlier input. Once stdin closes, later keys in the same call and subsequent
+input are rejected. Use `job_kill` to signal a job after closing stdin.
+
 On HTTP, cancel an active call by closing its original request. A cancellation notification on
 a separate HTTP request cannot target it. On stdio, an explicit MCP cancellation can stop an
 active call. With auditing enabled, a call accepted by the worker can finish after the transport

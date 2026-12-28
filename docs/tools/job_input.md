@@ -32,6 +32,10 @@ offsets and gap notice to make room for status and output.
 For a prompt such as `build> `, set `match_lead_and_tail_whitespace` to `true` when the
 trailing space is part of the prompt you need to see.
 
+For pipe jobs, `job_input` refuses `C-d` while a write is pending. Retry after the job
+reads its earlier input. Once stdin closes, later keys in the same call and subsequent
+input are rejected. Use `job_kill` to signal a job after closing stdin.
+
 The pipe backend needs its owning execution process and open stdin. It supports text and
 Enter. On a pipe job, `C-d` closes stdin and `C-c` signals the process group on Unix.
 On Windows, `C-c` requests forceful termination of the process tree. Other special keys
