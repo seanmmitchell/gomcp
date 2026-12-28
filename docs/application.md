@@ -9,13 +9,32 @@ account running gomcp determines which files, processes and services its clients
 | Entry point | Observable behavior |
 | --- | --- |
 | `gomcp` or `gomcp serve` | Serves MCP on stdin and stdout by default. Diagnostics go to stderr. An SSH client can launch one instance per connection. |
-| `gomcp serve --http <address>` | Serves stateless streamable HTTP at `/mcp`. Requests need `Authorization: Bearer <token>`. The bearer check returns HTTP 401 for missing or incorrect credentials. On connections to a loopback address, the MCP SDK also requires a loopback Host header and returns HTTP 403 otherwise. TLS requires both `--tls-cert` and `--tls-key`. |
+| `gomcp serve --http <address>` | Serves stateless streamable HTTP at `/mcp`. Requests need `Authorization: Bearer <token>`. The bearer check returns HTTP 401 for missing or incorrect credentials. On connections to a loopback address, the MCP SDK also requires a loopback Host header and returns HTTP 403 otherwise. The request read timeout defaults to five minutes. The server sets the header timeout to the shorter of 10 seconds and the configured request read timeout. Tool execution has a separate deadline. TLS requires both `--tls-cert` and `--tls-key`. |
 | `GET /healthz` | On the HTTP listener, returns `ok` followed by a newline without bearer authentication. A configured Host allow-list applies before authentication on both endpoints. It compares hostnames case-insensitively, ignores ports and returns HTTP 403 for a disallowed host. |
 | `gomcp tools` | Lists tool names and whether the supplied configuration enables them. |
 | `gomcp audit` and `gomcp audit migrate` | Query recorded calls or create and upgrade the audit schema with the configured database credentials. |
 | `gomcp token` and `gomcp version` | Print a random 256-bit bearer token or the build version. |
 
-Serve flags override their corresponding `GOMCP_*` variables. `gomcp serve -h` lists the flags,
+The HTTP listener accepts up to 400 open TCP connections per process, including connections
+in TLS negotiation, uploads and idle keep-alives. At capacity it closes each new socket
+before dispatching a request. In stateful mode, up to 40 concurrent HTTP tool calls can
+use the same GoMCP session ID. Excess calls for that ID receive HTTP 429 and may be
+retried when an active call finishes. MCP transport validation errors retain their original
+status and diagnostic even when the session is at capacity. Other sessions have their own allowance.
+A supported JSON-RPC batch reserves one slot per session-scoped tool call. If a session
+would exceed its limit, the whole HTTP batch receives 429 before any call starts.
+Each completed call releases its slot even while another call in the batch is running.
+Sessionless requests and stdio calls do not consume this per-session allowance.
+
+| HTTP setting | Environment variable | Default |
+| --- | --- | --- |
+| `--http-read-timeout` | `GOMCP_HTTP_READ_TIMEOUT` | `5m` |
+| `--http-max-connections` | `GOMCP_HTTP_MAX_CONNECTIONS` | `400` |
+| `--http-max-connections-per-session` | `GOMCP_HTTP_MAX_CONNECTIONS_PER_SESSION` | `40` |
+
+All three HTTP settings require positive values.
+
+Serve flags override their environment variables, including `JOB_HANDOFF`. `gomcp serve -h` lists the flags,
 environment equivalents and defaults. Linux provides the full set of host inspections. Other
 platforms advertise the configured tools but may return a partial report, use a fallback helper,
 or report an unsupported operation. [Installation and configuration](../README.md#configuration)
@@ -25,7 +44,11 @@ including a TLS key supplied on its own.
 
 On systemd 247 and later, `deploy/install.sh` enables the `audit-dsn` credential in both the
 transport and call-worker units when `/etc/gomcp/audit-dsn` exists. It regenerates these units
-from the shipped templates on installation and upgrade.
+from the shipped templates on installation and upgrade. The transport and execution
+worker must agree on tool settings. A worker from before `--job-handoff` rejects
+forwarded calls from the updated transport even with default settings. Follow the
+[systemd upgrade steps](../README.md#systemd-installation-and-upgrades) to let jobs
+finish and update both services together.
 
 ## Discovery and invocation
 
@@ -66,7 +89,7 @@ sudo. A client that can reach a shell-enabled server can act as that OS user.
 | --- | --- |
 | `--read-only` | Removes `bash`, `job_*`, `write_file`, `edit_file` and `session_close`. Read-only tools advertise `readOnlyHint`. |
 | `--disable <names>` | Omits named tools. Disabling `bash` also removes all four job tools. Stateful mode requires its session-management tools and rejects attempts to disable them individually with this flag. |
-| `--audit-db off` | Removes `audit_log` and runs tool handlers in the transport process. There are no audit receipts for reconnecting clients. |
+| `--audit-db off` | Removes `audit_log` and disables receipts. With Bash enabled, a private worker owns jobs across stdio disconnects. |
 | `--wait-mode`, `--wait-targets` | Port and URL waits default to this host (`local`). Use `allow` to add destinations, `block` to exclude addresses or ranges, or `open` to permit any destination. The policy also applies on redirects. [Network policy](tools/wait_for.md#network-policy) |
 
 The HTTP token grants access to all tools exposed by that instance. Sessions and job IDs are
@@ -99,13 +122,39 @@ idle limit is seven days and is enforced while a stateful server uses that direc
 
 | Call type | What the client receives |
 | --- | --- |
-| Foreground shell | Combined output and exit code, or a timeout notice. Default deadline is 15 minutes, capped at 24 hours. |
+| Foreground shell | Combined output and exit code, a job ID after a 15-second initial wait, or a timeout notice. The default execution deadline is 15 minutes, capped at 24 hours. |
 | Immediate background job | A job ID. Windows runs shell jobs with pipes. Unix can also use tmux. Native background tools publish their result at completion. |
 | Foreground call with timeout handoff | A completed inline result if it finishes in time, otherwise a job ID when an extension is allowed. A handed-off shell command keeps its original closed stdin and uses pipes. |
 | Condition wait | Elapsed time and the observation that satisfied the condition, or a tool error at timeout. Monitoring a job with `wait_for` leaves that job running if the wait expires. |
 
+For [Bash](tools/bash.md), `--job-handoff` (`JOB_HANDOFF`) controls the initial wait.
+Positive waits below `5s` fall back to the `15s` default. Values of `5s` or more
+apply as configured. Set `0`, `0s` or `none` to disable early handoff.
+Early handoff uses the same process
+and preserves the execution deadline, including any configured extension. It applies when
+`background_on_timeout` is omitted or null, the timeout exceeds the wait and fits the job
+maximum, `--max-output` is at least 23 bytes, and `job_list`, `job_output` and
+`job_kill` are enabled. During the initial wait, output stays in a bounded memory
+buffer. A handoff creates the job, copies the buffered output into its log and
+starts retention cleanup. Output beyond the initial budget has its middle elided
+before handoff. A short output budget can reduce the reply to the job ID.
+An explicit boolean keeps the call in the foreground until completion or its
+execution timeout. When an extension is granted without early handoff, gomcp
+checks retention and opens a visible job log at launch. An inline result reads
+that log at shell exit and removes the record. Native tools keep their own wait
+and handoff policies.
+
+Cancelling a foreground Bash call before handoff stops the command. Stop and the
+execution deadline still apply while an automatic handoff or hard-stop call collects
+the last output from children of an exited shell. After handoff,
+cancelling a pending read leaves the job and its read position intact. An expired output
+wait reports the job's observed state separately from the wait. Use `job_kill` to stop a job.
+An automatic job continues collecting output after the shell exits while children
+hold the pipe open. Its execution deadline still applies.
+
 Shell and native tool calls can supply a short `title` when starting a job or handing one
-off. The launch reply, [job list](tools/job_list.md) and output header show the saved title.
+off. Full launch replies, the [job list](tools/job_list.md) and output headers show the saved title.
+Compact replies prioritize job IDs, status and read timeouts.
 Clients can repeat it alongside the job ID so a pending read identifies the work.
 
 Use [job_output](tools/job_output.md) to collect results, [job_input](tools/job_input.md) for
@@ -119,6 +168,8 @@ active call. With auditing enabled, a call accepted by the worker can finish aft
 restarts or the stdio client disconnects. `guest_health`, `audit_log` and `session_list` run in
 the transport itself. Reconnect to the same state and audit store to inspect the receipt before
 retrying. gomcp never replays an interrupted command.
+With auditing off, a stdio disconnect cancels foreground work. Published jobs
+remain accessible through `job_list` using the same data directory.
 
 ## Storage and audit
 
