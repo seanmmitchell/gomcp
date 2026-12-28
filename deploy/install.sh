@@ -112,6 +112,16 @@ for path in "$tls_cert" "$tls_key"; do
 	esac
 done
 
+# Read the last assignment, allowing one pair of enclosing quotes. Interior
+# spaces and quotes are part of the path and must survive the comparison.
+kept_tls_path() {
+	value="$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$env_file" | tail -n 1 | sed 's/[[:space:]]*$//')"
+	case "$value" in
+	\"*\" | \'*\') value=${value#?}; value=${value%?} ;;
+	esac
+	printf '%s\n' "$value"
+}
+
 # A kept gomcp.env decides the address gomcp listens on, so the firewall
 # below must guard that port, not --listen or the default.
 if [ -f "$env_file" ] && [ "$force" -ne 1 ]; then
@@ -123,8 +133,8 @@ if [ -f "$env_file" ] && [ "$force" -ne 1 ]; then
 		die "--listen $listen differs from GOMCP_HTTP=$kept in $env_file; pass --force to replace the file"
 	fi
 	listen="$kept"
-	kept_cert="$(sed -n 's/^[[:space:]]*GOMCP_TLS_CERT[[:space:]]*=[[:space:]]*//p' "$env_file" | tail -n 1 | tr -d "\"' \t\r")"
-	kept_key="$(sed -n 's/^[[:space:]]*GOMCP_TLS_KEY[[:space:]]*=[[:space:]]*//p' "$env_file" | tail -n 1 | tr -d "\"' \t\r")"
+	kept_cert="$(kept_tls_path GOMCP_TLS_CERT)"
+	kept_key="$(kept_tls_path GOMCP_TLS_KEY)"
 	if [ -n "$tls_cert$tls_key" ] && { [ "$tls_cert" != "$kept_cert" ] || [ "$tls_key" != "$kept_key" ]; }; then
 		die "TLS options differ from $env_file, edit the file or pass --force to replace it"
 	fi
