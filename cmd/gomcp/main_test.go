@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,11 +14,42 @@ import (
 	"github.com/seanmmitchell/gomcp/internal/tools"
 )
 
-// Subprocess integration tests run this binary as the actual CLI, including
-// the one-shot worker spawned by a serving test process.
-func init() {
+func TestMain(m *testing.M) {
+	// The CLI subprocesses and their workers need the settings supplied by
+	// the test, including any overrides made with t.Setenv.
 	if os.Getenv("GOMCP_TEST_MAIN") == "1" || (len(os.Args) == 2 && os.Args[1] == "call-worker") {
 		main()
+	}
+
+	// Start the suite with CLI defaults. Inheriting a service's HTTP
+	// settings can turn a stdio helper into a listener, or make the
+	// missing-token check serve indefinitely.
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		name := strings.ToUpper(key)
+		if strings.HasPrefix(name, "GOMCP_") || name == "JOB_HANDOFF" || name == "CREDENTIALS_DIRECTORY" {
+			if err := os.Unsetenv(key); err != nil {
+				panic(err)
+			}
+		}
+	}
+	// The parent race runtime is already initialized. Avoid a one-second
+	// exit sleep for each child we wait for, respecting explicit options.
+	if os.Getenv("GORACE") == "" {
+		if err := os.Setenv("GORACE", "atexit_sleep_ms=0"); err != nil {
+			panic(err)
+		}
+	}
+	os.Exit(m.Run())
+}
+
+func TestCLIWithInheritedSettings(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCommands$")
+	cmd.Env = append(os.Environ(), "GOMCP_TOKEN=fixture", "GOMCP_DATA_DIR="+privateDir(t), "GOMCP_AUDIT_DB=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("TestCommands with inherited settings: %v\n%s", err, out)
 	}
 }
 
@@ -53,7 +85,7 @@ func TestCommands(t *testing.T) {
 	if code, _, _ := runArgs("serve", "--no-such-flag"); code != 2 {
 		t.Errorf("bad flag: exit %d, want 2", code)
 	}
-	if code, _, errOut := runArgs("serve", "--http", "127.0.0.1:0"); code != 1 || !strings.Contains(errOut, "bearer token") {
+	if code, errOut := runCancelled("serve", "--http", "127.0.0.1:0"); code != 1 || !strings.Contains(errOut, "bearer token") {
 		t.Errorf("--http without a token: %d %q", code, errOut)
 	}
 	if code, _, errOut := runArgs("serve", "--log-level", "loud"); code != 1 || !strings.Contains(errOut, "log-level") {

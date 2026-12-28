@@ -8,8 +8,8 @@
 //	gomcp token             print a random bearer token
 //	gomcp version           print the version
 //
-// Every serve flag can also be set with a GOMCP_* environment variable
-// (flags win); run `gomcp serve -h` for the list.
+// Serve flags override their environment variables. Run `gomcp serve -h`
+// for the list, including JOB_HANDOFF.
 package main
 
 import (
@@ -111,7 +111,7 @@ Usage:
   gomcp token             print a random bearer token for --token-file
   gomcp version           print the version
 
-Run "gomcp serve -h" for the serve flags and their GOMCP_* variables.
+Run "gomcp serve -h" for the serve flags and their environment variables.
 `)
 }
 
@@ -125,7 +125,10 @@ type options struct {
 	backgroundOnTimeout                                        bool
 	auditRequired, auditAllHosts, auditLogDetails              bool
 	maxOutput                                                  int
+	httpReadTimeout                                            time.Duration
+	httpMaxConnections, httpMaxConnectionsPerSession           int
 	defaultTimeout, maxTimeout                                 time.Duration
+	jobHandoff                                                 time.Duration
 	waitTimeout, waitMaxTimeout                                time.Duration
 	jobTimeout, jobMaxTimeout                                  time.Duration
 	sessionIdle                                                time.Duration
@@ -142,8 +145,9 @@ const noLimit time.Duration = -1
 // durationFlag is a duration flag that also takes days (7d) and, if none
 // is set, "none" or 0 for no limit.
 type durationFlag struct {
-	p    *time.Duration
-	none bool
+	p       *time.Duration
+	none    bool
+	handoff bool
 }
 
 func (f durationFlag) String() string {
@@ -166,7 +170,16 @@ func (f durationFlag) Set(s string) error {
 	if err != nil {
 		return err
 	}
-	if d == 0 {
+	if f.handoff {
+		// Zero disables early handoff. A shorter positive wait is a
+		// configuration mistake, so keep the normal foreground window.
+		switch {
+		case d == 0:
+			d = noLimit
+		case d < 5*time.Second:
+			d = tools.DefaultJobHandoff
+		}
+	} else if d == 0 {
 		if f.none {
 			return fmt.Errorf("bad duration %q: use e.g. 30m, 24h or 7d, or none", s)
 		}
@@ -176,8 +189,21 @@ func (f durationFlag) Set(s string) error {
 	return nil
 }
 
-// checkEnv fails on a bad GOMCP_* duration or boolean whose flag was not
-// given on the command line, which would replace it.
+// positiveIntFlag accepts a decimal connection limit.
+type positiveIntFlag int
+
+func (f *positiveIntFlag) Set(s string) error {
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || n <= 0 {
+		return fmt.Errorf("want a positive integer, got %q", s)
+	}
+	*f = positiveIntFlag(n)
+	return nil
+}
+
+func (f *positiveIntFlag) String() string { return strconv.Itoa(int(*f)) }
+
+// checkEnv reports invalid environment values unless a command-line flag overrides them.
 func (s *state) checkEnv(fs *flag.FlagSet) error {
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
@@ -210,7 +236,7 @@ type state struct {
 	auditDB, auditDSN, auditDSNFile, auditRetain string
 	auditOutput                                  int
 	auditMigrate                                 bool
-	// envErrs are bad GOMCP_* duration and boolean values, by flag name:
+	// envErrs are invalid environment values, by flag name:
 	// an error unless the flag is given on the command line (see checkEnv).
 	// envWarns are bad booleans that are only warned about (envWarnings).
 	envErrs  map[string]error
@@ -227,6 +253,7 @@ func addStateFlags(fs *flag.FlagSet, s *state) {
 	str(&s.dataDir, "data-dir", "GOMCP_DATA_DIR", defaultDataDir(), "directory for background jobs and the SQLite audit database")
 	str(&s.auditDB, "audit-db", "GOMCP_AUDIT_DB", "sqlite", "audit database: sqlite, postgres or off")
 	str(&s.auditDSN, "audit-dsn", "GOMCP_AUDIT_DSN", "", "SQLite file (default <data-dir>/audit.db) or PostgreSQL URL; prefer --audit-dsn-file for passwords")
+	fs.Lookup("audit-dsn").DefValue = "" // Keep the environment value out of usage text.
 	str(&s.auditDSNFile, "audit-dsn-file", "GOMCP_AUDIT_DSN_FILE", "", "file holding the audit DSN")
 	// false protects the schema, so another value is an error (checkEnv):
 	// a typo must not migrate with a role meant only to use it.
@@ -246,6 +273,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	}
 	str(&o.http, "http", "GOMCP_HTTP", "", "serve streamable HTTP on this address, e.g. 10.0.0.5:8765 (default: stdio)")
 	str(&o.token, "token", "GOMCP_TOKEN", "", "bearer token HTTP clients must send; prefer --token-file")
+	fs.Lookup("token").DefValue = "" // Keep the environment value out of usage text.
 	str(&o.tokenFile, "token-file", "GOMCP_TOKEN_FILE", "", "file holding the bearer token")
 	str(&o.allowedHosts, "allowed-hosts", "GOMCP_ALLOWED_HOSTS", "", "comma-separated Host header names to accept over HTTP (default: any)")
 	str(&o.tlsCert, "tls-cert", "GOMCP_TLS_CERT", "", "TLS certificate file: serve HTTPS")
@@ -265,8 +293,8 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.tmuxSocket, "tmux-socket", "GOMCP_TMUX_SOCKET", "gomcp", "tmux server name (tmux -L) background jobs run on")
 	str(&o.jobBackend, "job-backend", "GOMCP_JOB_BACKEND", "auto", "background jobs run in tmux (attachable, interactive), as plain processes (pipe), or auto: tmux when installed")
 	str(&o.auditRetain, "audit-retention", "GOMCP_AUDIT_RETENTION", "", "delete audit records older than this, e.g. 90d (default: keep all)")
-	fs.IntVar(&o.auditOutput, "audit-output", envInt("GOMCP_AUDIT_OUTPUT", 65536), "most bytes of each call's output to keep in the audit log; 0 keeps none (GOMCP_AUDIT_OUTPUT)")
 	addStateFlags(fs, &o.state)
+	fs.IntVar(&o.auditOutput, "audit-output", o.envInt("audit-output", "GOMCP_AUDIT_OUTPUT", 65536), "most bytes of each call's output to keep in the audit log; 0 keeps none (GOMCP_AUDIT_OUTPUT)")
 	// A GOMCP_* boolean that is neither true nor false (systemd keeps a
 	// comment after a value as part of it) is an error (checkEnv) when the
 	// flag turns on a protection: a typo must not leave --read-only or
@@ -289,20 +317,30 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	boolean(&o.auditRequired, "audit-required", "GOMCP_AUDIT_REQUIRED", true, "refuse every tool call but audit_log (which only reads the log) whose start cannot be recorded in the audit log, instead of running it unrecorded")
 	boolean(&o.auditAllHosts, "audit-log-all-hosts", "GOMCP_AUDIT_LOG_ALL_HOSTS", false, "let audit_log show the calls of every host sharing the audit database, not only this host's")
 	boolean(&o.auditLogDetails, "audit-log-details", "GOMCP_AUDIT_LOG_DETAILS", false, "let audit_log show the output, errors and arguments of every call on a server without bash (--read-only), which withholds them by default, and let its file tools open the data directory and audit database")
-	fs.IntVar(&o.maxOutput, "max-output", envInt("GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
-	// Durations take days too (7d). A bad GOMCP_* value is an error (checkEnv).
-	dur := func(p *time.Duration, flagName, env string, def time.Duration, none bool, help string) {
-		*p = def
-		f := durationFlag{p: p, none: none}
-		if v, ok := os.LookupEnv(env); ok && strings.TrimSpace(v) != "" {
+	fs.IntVar(&o.maxOutput, "max-output", o.envInt("max-output", "GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
+	// Keep the default on a bad environment value so an explicit flag can override it.
+	envFlag := func(f flag.Value, flagName, env, help string) {
+		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
 			if err := f.Set(v); err != nil {
-				*p = def
 				o.envErrs[flagName] = fmt.Errorf("%s: %w", env, err)
 			}
 		}
 		fs.Var(f, flagName, help+" ("+env+")")
 	}
+	positiveInt := func(p *int, flagName, env string, def int, help string) {
+		*p = def
+		envFlag((*positiveIntFlag)(p), flagName, env, help)
+	}
+	positiveInt(&o.httpMaxConnections, "http-max-connections", "GOMCP_HTTP_MAX_CONNECTIONS", serve.DefaultHTTPMaxConnections, "maximum simultaneous TCP connections to the HTTP listener")
+	positiveInt(&o.httpMaxConnectionsPerSession, "http-max-connections-per-session", "GOMCP_HTTP_MAX_CONNECTIONS_PER_SESSION", serve.DefaultHTTPMaxConnectionsPerSession, "maximum concurrent HTTP tool calls per gomcp session in stateful mode; excess calls receive HTTP 429")
+	// Durations take days too (7d).
+	dur := func(p *time.Duration, flagName, env string, def time.Duration, none bool, help string) {
+		*p = def
+		envFlag(durationFlag{p: p, none: none, handoff: flagName == "job-handoff"}, flagName, env, help)
+	}
+	dur(&o.httpReadTimeout, "http-read-timeout", "GOMCP_HTTP_READ_TIMEOUT", serve.DefaultHTTPReadTimeout, false, "time allowed to read an entire HTTP request, including its body")
 	dur(&o.defaultTimeout, "timeout", "GOMCP_TIMEOUT", 15*time.Minute, false, "default bash timeout")
+	dur(&o.jobHandoff, "job-handoff", "JOB_HANDOFF", tools.DefaultJobHandoff, true, "return a job ID after this much foreground Bash execution without extending the deadline (0, 0s or none disables early handoff, positive waits below 5s use 15s)")
 	boolean(&o.backgroundOnTimeout, "background-on-timeout", "GOMCP_BACKGROUND_ON_TIMEOUT", false, "by default continue eligible foreground Bash and native tool calls as jobs when their timeout expires")
 	dur(&o.maxTimeout, "max-timeout", "GOMCP_MAX_TIMEOUT", 24*time.Hour, false, "longest bash timeout a call may ask for")
 	dur(&o.waitTimeout, "wait-timeout", "GOMCP_WAIT_TIMEOUT", time.Minute, false, "default wait_for timeout")
@@ -317,6 +355,7 @@ func (o *options) toolsConfig(log *slog.Logger) tools.Config {
 	return tools.Config{
 		MaxOutput:           o.maxOutput,
 		DefaultTimeout:      o.defaultTimeout,
+		JobHandoff:          o.jobHandoff,
 		BackgroundOnTimeout: o.backgroundOnTimeout,
 		MaxTimeout:          o.maxTimeout,
 		WaitTimeout:         o.waitTimeout,
@@ -440,23 +479,26 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 
 	// systemd's LoadCredential (247+) hands the root-only token and DSN
 	// files to the service in $CREDENTIALS_DIRECTORY.
-	if err := pickSecret(fs, "token", &o.token, &o.tokenFile, "token"); err != nil {
-		return err
-	}
 	if err := pickSecret(fs, "audit-dsn", &o.auditDSN, &o.auditDSNFile, "audit-dsn"); err != nil {
 		return err
 	}
-	token, err := readToken(o.token, o.tokenFile)
-	if err != nil {
-		return err
+	var token string
+	var err error
+	if !workerService {
+		if err := pickSecret(fs, "token", &o.token, &o.tokenFile, "token"); err != nil {
+			return err
+		}
+		token, err = readToken(o.token, o.tokenFile)
+		if err != nil {
+			return err
+		}
+		if o.http == "" && (token != "" || o.tlsCert != "" || o.tlsKey != "" || o.allowedHosts != "") {
+			log.Warn("--token, --tls-cert, --tls-key and --allowed-hosts only apply with --http; serving stdio")
+		}
+		if o.http != "" && token == "" {
+			return errors.New("--http needs a bearer token: set --token-file (create one with `gomcp token`) or GOMCP_TOKEN")
+		}
 	}
-	if o.http == "" && (token != "" || o.tlsCert != "" || o.allowedHosts != "") {
-		log.Warn("--token, --tls-cert and --allowed-hosts only apply with --http; serving stdio")
-	}
-	if o.http != "" && token == "" {
-		return errors.New("--http needs a bearer token: set --token-file (create one with `gomcp token`) or GOMCP_TOKEN")
-	}
-
 	cfg := o.toolsConfig(log)
 	if err := tools.CheckWaitRules(cfg.WaitMode, cfg.WaitTargets); err != nil {
 		return err
@@ -534,10 +576,13 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	// connection. Accepted work has its own process and audit connection.
 	calls := tools.NewCalls()
 	cfg.Calls = calls
-	// The original execution process finishes an accepted call even if this
-	// transport dies. The audit record is the reconnecting client's receipt.
-	if store != nil {
-		socket := callSocket(ctx, os.Getenv("GOMCP_CALL_SOCKET"), log)
+	// Handed-off pipes need an owner after the transport exits, even when
+	// there is no audit store. Only audited calls use the shared service.
+	if store != nil || jobsEnabled(cfg) {
+		socket := ""
+		if store != nil {
+			socket = callSocket(ctx, os.Getenv("GOMCP_CALL_SOCKET"), log)
+		}
 		client := newCallClient(ctx, cfg, o.state, socket, level)
 		defer client.close()
 		cfg.Forward = client.run
@@ -589,12 +634,16 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 		return serve.Stdio(ctx, srv)
 	}
 	return serve.HTTP(ctx, srv, serve.HTTPOptions{
-		Addr:         o.http,
-		Token:        token,
-		AllowedHosts: splitList(o.allowedHosts),
-		TLSCert:      o.tlsCert,
-		TLSKey:       o.tlsKey,
-		Logger:       log,
+		Addr:                     o.http,
+		Token:                    token,
+		AllowedHosts:             splitList(o.allowedHosts),
+		ReadTimeout:              o.httpReadTimeout,
+		MaxConnections:           o.httpMaxConnections,
+		MaxConnectionsPerSession: o.httpMaxConnectionsPerSession,
+		Stateful:                 cfg.Mode == tools.ModeStateful,
+		TLSCert:                  o.tlsCert,
+		TLSKey:                   o.tlsKey,
+		Logger:                   log,
 	})
 }
 
@@ -605,6 +654,10 @@ func cmdTools(args []string, stdout, stderr io.Writer) error {
 		if errors.Is(err, flag.ErrHelp) {
 			return err
 		}
+		return errUsage
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "gomcp tools: unexpected argument %q\n", fs.Arg(0))
 		return errUsage
 	}
 	if err := o.checkEnv(fs); err != nil {
@@ -744,11 +797,17 @@ func envBoolOr(key string, def bool) (bool, error) {
 	return def, fmt.Errorf("%s=%q: use true or false", key, v)
 }
 
-func envInt(key string, def int) int {
-	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil {
-		return n
+func (s *state) envInt(name, key string, def int) int {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return def
 	}
-	return def
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		s.envErrs[name] = fmt.Errorf("%s: expected a decimal integer", key)
+		return def
+	}
+	return n
 }
 
 // waitTargetsUnused warns about --wait-targets rules that nothing uses: with

@@ -3,12 +3,17 @@
 package tools
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
 	"time"
 )
+
+func drainIdentity(context.Context, jobMeta) []byte { return nil }
+func signalDrain(jobMeta, []byte, string) error     { return errors.New("process groups are unavailable") }
 
 func setProcessGroup(*exec.Cmd) {}
 
