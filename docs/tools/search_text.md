@@ -10,7 +10,7 @@ Find matching lines in a file or across a directory tree. Available in stateless
 | `match_lead_and_tail_whitespace` | string or boolean | No | With `pattern`, `"auto"` (default) accepts matches with or without the supplied outer whitespace. `true` requires that whitespace and `false` trims it from the query. |
 | `path` | string | No | File or directory to search. Defaults to the session working directory or service user's home. |
 | `glob` | string | No | During a directory search, restrict files by base name, such as `*.go`. An explicitly named regular file is searched regardless of its name. |
-| `ignore_case` | boolean | No | Match without regard to case. Defaults to false. |
+| `ignore_case` | boolean | No | Ignore case in `pattern` only. The `glob` filter remains case-sensitive. Defaults to false. |
 | `literal` | boolean | No | Treat `pattern` as literal text. Defaults to false. |
 | `max_results` | integer | No | Maximum matching lines. Defaults to 200, capped at 100,000. |
 | `title` | string | No | Short purpose to save if this call starts a job. Reuse it in `job_output` calls. Omit commands and secrets. |
