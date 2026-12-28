@@ -35,7 +35,9 @@ Sessionless requests and stdio calls do not consume this per-session allowance.
 All three HTTP settings require positive values.
 
 Serve flags override their environment variables, including `JOB_HANDOFF`. `gomcp serve -h` lists the flags,
-environment equivalents and defaults. Linux provides the full set of host inspections. Other
+environment equivalents and defaults. Usage text omits bearer token and audit DSN values.
+
+Linux provides the full set of host inspections. Other
 platforms advertise the configured tools but may return a partial report, use a fallback helper,
 or report an unsupported operation. [Installation and configuration](../README.md#configuration)
 
