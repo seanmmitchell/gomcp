@@ -16,7 +16,7 @@ func TestSocketDiagnostics(t *testing.T) {
 		t.Helper()
 		out, err := r.networkInfo(t.Context(), networkIn{})
 		if err != nil || !strings.Contains(out, want) {
-			t.Fatalf("wanted %q in sockets section, got %q, %v", want, out[strings.LastIndex(out, "== "):], err)
+			t.Fatalf("wanted %q in sockets section, got %q, %v", want, out[max(0, strings.LastIndex(out, "== ")):], err)
 		}
 	}
 	check("neither ss nor netstat")
