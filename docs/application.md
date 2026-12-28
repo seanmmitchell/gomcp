@@ -87,6 +87,9 @@ Directory listings, file metadata and search result paths display control charac
 such as `\n` for a newline and `\t` for a tab. The job list uses the same convention for
 working directories and commands.
 
+With `journal` and `grep`, exit status 1 from `journalctl` succeeds only for empty output
+or the standard `-- No entries --` marker. Other diagnostics return a tool error.
+
 ## Access and tool availability
 
 The server runs tools with the host account's permissions. The shell can exercise that account's
