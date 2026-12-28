@@ -374,6 +374,9 @@ credentials out of titles. In Open WebUI's Native mode, admins can also enable *
 Features → Tool Call Labels** for model-generated captions on collapsed calls.
 [Open WebUI configuration](https://docs.openwebui.com/reference/env-configuration/#enable_tool_call_labels)
 
+For tmux jobs, `job_input` sends long text in UTF-8 chunks before Enter and named keys.
+If a later chunk fails, earlier text may already have reached the job.
+
 On Unix, shell jobs use tmux when available unless the pipe backend is selected. Windows uses
 the pipe backend. For tmux jobs, run the attach command shown by `job_list` as the service
 user. For example, `tmux -L gomcp attach -t '=gomcp-3'` attaches to job 3 on the default socket.

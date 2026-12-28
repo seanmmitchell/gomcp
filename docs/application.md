@@ -212,6 +212,9 @@ Clients can repeat it alongside the job ID so a pending read identifies the work
 A background pipe job can appear as finishing while its owner records the exit code.
 Other processes retain the job during that interval.
 
+For tmux jobs, `job_input` sends long text in UTF-8 chunks before Enter and named keys.
+If a later chunk fails, earlier text may already have reached the job.
+
 Use [job_output](tools/job_output.md) to collect results, [job_input](tools/job_input.md) for
 interactive input and [job_kill](tools/job_kill.md) to signal a job. Immediate background jobs
 have a seven-day runtime limit by default. A `wait_for` started this way still times out after one minute
