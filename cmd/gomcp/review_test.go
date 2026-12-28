@@ -42,7 +42,7 @@ func TestParseSinceOverflow(t *testing.T) {
 	if d, err := tools.ParseSince("106751d"); err != nil || d <= 0 {
 		t.Errorf("ParseSince(106751d) = %s, %v", d, err)
 	}
-	if err := startRetention(t.Context(), nil, "213504d", nil); err == nil {
+	if _, err := parseRetention("213504d"); err == nil {
 		t.Error("an overflowing --audit-retention was accepted")
 	}
 }
