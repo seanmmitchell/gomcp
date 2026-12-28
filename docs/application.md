@@ -257,7 +257,7 @@ remain accessible through `job_list` using the same data directory.
 | --- | --- |
 | Jobs and output | `<data-dir>/jobs`. At job launch, gomcp prunes older records beyond the most recent 50 confirmed finished jobs. Jobs of unknown state are retained. |
 | Sessions | `<data-dir>/sessions`. Exported values can include credentials. Shell workspaces default to `~/gomcp-workspaces/<id>`. |
-| Audit database | SQLite at `<data-dir>/audit.db` by default. PostgreSQL can collect records from multiple hosts. Startup validates `--audit-retention` before opening the store. Empty, `0` and `none` retain completed records indefinitely. |
+| Audit database | SQLite at `<data-dir>/audit.db` by default. PostgreSQL can collect records from multiple hosts. Use `sslmode=verify-full` with a trusted CA for remote connections. Startup validates `--audit-retention` before opening the store. Empty, `0` and `none` retain completed records indefinitely. |
 
 Opening the store checks up to 256 entries in the private `active-calls` directory.
 Cleanup skips recent files, live or uncertain owners and files still locked by a worker.
