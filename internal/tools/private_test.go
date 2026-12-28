@@ -478,6 +478,21 @@ func TestUnverifiedDirectory(t *testing.T) {
 		tc.args["path"] = child
 		fails(t, cs, tc.name, tc.args, "cannot verify opened path")
 	}
+
+	// The walk visits nested before z.txt. A later limit must not erase
+	// the count for an already skipped directory.
+	if err := os.WriteFile(filepath.Join(root, "z.txt"), []byte(strings.Repeat("hello\n", 100)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("match limit", func(t *testing.T) {
+		out := ok(t, cs, "search_text", map[string]any{"path": root, "pattern": "hello", "max_results": 1})
+		contains(t, out, "stopped at 1 matches", "1 unreadable directories")
+	})
+	t.Run("output limit", func(t *testing.T) {
+		small := connect(t, Config{DataDir: t.TempDir(), ReadOnly: true, Audit: &memAudit{}, MaxOutput: 1024})
+		out := ok(t, small, "search_text", map[string]any{"path": root, "pattern": "hello"})
+		contains(t, out, "when the output was full", "1 unreadable directories")
+	})
 }
 
 // TestOpenedPath: on Linux, macOS, FreeBSD and Windows the system gives the path of
