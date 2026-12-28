@@ -29,6 +29,9 @@ pseudo-filesystems such as `/proc`, `/sys` and `/dev` when encountered below the
 The summary identifies skipped unreadable entries and whether the result count or output budget
 stopped the walk. An invalid glob, unknown type or inaccessible starting path can fail the call.
 
+On FreeBSD with private-state checks enabled, an unverifiable search root fails the call.
+An unverifiable subdirectory is skipped and counted as unreadable.
+
 With `background: true`, the initial result is a job ID. Read the completed report or diagnostic
 with [job_output](job_output.md).
 

@@ -23,6 +23,9 @@ Read recent system logs under the service account's access policy. Available in 
 
 ## Result and behavior
 
+With `journal` and `grep`, exit status 1 from `journalctl` succeeds only for empty output
+or the standard `-- No entries --` marker. Other diagnostics return a tool error.
+
 The server applies the whitespace setting to `grep` and validates the resulting expression
 with Go's regular expression engine. With `journalctl`, it passes that expression to
 `--grep` and returns the most recent matching entries in short ISO format.
