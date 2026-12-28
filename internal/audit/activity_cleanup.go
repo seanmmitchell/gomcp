@@ -3,6 +3,7 @@ package audit
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -23,7 +24,7 @@ func (s *Store) activityGate() (*flock.Flock, error) {
 
 // Keep sweeps out from file creation through acquisition of the exclusive
 // activity lock. Multiple workers can publish their activity concurrently.
-func (s *Store) publishActivity(createAndLock func() error) error {
+func (s *Store) publishActivity(ctx context.Context, createAndLock func() error) error {
 	if err := privfs.MkdirAll(s.activityDir); err != nil {
 		return err
 	}
@@ -31,7 +32,11 @@ func (s *Store) publishActivity(createAndLock func() error) error {
 	if err != nil {
 		return err
 	}
-	if err := gate.RLock(); err != nil {
+	// The receipt is already committed. A stalled sweep must not delay
+	// dispatch past the audit deadline, even for a caller without one.
+	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	if _, err := gate.TryRLockContext(ctx, 10*time.Millisecond); err != nil {
 		return err
 	}
 	defer gate.Close()
@@ -49,6 +54,10 @@ func (s *Store) sweepActivity(ctx context.Context) {
 		return
 	}
 	defer dir.Close()
+	s.sweepActivityDir(ctx, dir)
+}
+
+func (s *Store) sweepActivityDir(ctx context.Context, dir fs.ReadDirFile) {
 	entries, err := dir.ReadDir(256)
 	if err != nil {
 		return

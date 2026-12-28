@@ -1,6 +1,8 @@
 package audit
 
 import (
+	"context"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,6 +65,68 @@ func TestOpenCleansAbandonedActivity(t *testing.T) {
 	}
 }
 
+func TestActivityGateCancellation(t *testing.T) {
+	st := open(t, Options{Driver: "sqlite", DSN: filepath.Join(privateDir(t), "audit.db"), Host: "guest"})
+	if err := os.Mkdir(st.activityDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	gate, err := st.activityGate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	type result struct {
+		id  int64
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		id, err := st.Begin(ctx, tools.CallRecord{Started: time.Now(), PID: os.Getpid(), Host: "guest", Tool: "job_output"})
+		done <- result{id, err}
+	}()
+	// Cancel only after the INSERT is visible to a different connection.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rows, err := st.Query(t.Context(), tools.AuditQuery{ID: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("receipt never committed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case r := <-done:
+		if r.id != 1 || r.err != nil {
+			t.Fatalf("lost receipt: %+v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Begin still waiting for sweep after cancellation")
+	}
+	if files, err := filepath.Glob(filepath.Join(st.activityDir, "*.lock")); err != nil || len(files) != 0 {
+		t.Fatal(files, err)
+	}
+	if get(t, st, 1).State != tools.StateRunning {
+		t.Fatal("lost local activity")
+	}
+	if err := st.Finish(t.Context(), 1, tools.CallRecord{OK: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !get(t, st, 1).OK {
+		t.Fatal("lost result")
+	}
+}
+
 func TestActivitySweepBlocksPublication(t *testing.T) {
 	st := &Store{activityDir: privateDir(t)}
 	row := toolCall{PID: int64(os.Getpid()), ID: 1, StartedAt: time.Now()}
@@ -78,7 +142,7 @@ func TestActivitySweepBlocksPublication(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		close(started)
-		lock, err := st.lockCall(row)
+		lock, err := st.lockCall(t.Context(), row)
 		releaseActivity(lock)
 		done <- err
 	}()
@@ -101,6 +165,24 @@ func TestActivitySweepBlocksPublication(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("publication blocked after sweep")
+	}
+}
+
+type activityDirProbe struct {
+	fs.ReadDirFile
+	requests []int
+}
+
+func (d *activityDirProbe) ReadDir(n int) ([]fs.DirEntry, error) {
+	d.requests = append(d.requests, n)
+	return nil, nil
+}
+
+func TestActivitySweepBound(t *testing.T) {
+	d := new(activityDirProbe)
+	new(Store).sweepActivityDir(t.Context(), d)
+	if len(d.requests) != 1 || d.requests[0] != 256 {
+		t.Fatalf("ReadDir requests = %v, want one batch of 256", d.requests)
 	}
 }
 
@@ -144,7 +226,7 @@ func TestActivitySweepPreservesUncertainFiles(t *testing.T) {
 
 	// Run a sweep inside the worker's publication window while the file
 	// exists but its exclusive lock has yet to be acquired.
-	if err := st.publishActivity(func() error {
+	if err := st.publishActivity(t.Context(), func() error {
 		st.sweepActivity(t.Context())
 		_, err := os.Stat(path)
 		return err

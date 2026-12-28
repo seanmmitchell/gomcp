@@ -36,6 +36,9 @@ Its arguments and the SDK validation message are omitted. In stateful mode, the 
 includes the session ID only if the arguments contain one unambiguous, well-formed
 top-level `session` field.
 
+If a worker times out waiting for activity cleanup, other processes may see its
+call as `UNFINISHED` until the result is recorded. The worker still sees it as running.
+
 If a worker exits before recording a result, its unfinished receipt remains searchable
 even after the audit store removes the abandoned activity file. A late result can
 still complete the receipt.

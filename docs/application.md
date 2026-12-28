@@ -264,6 +264,9 @@ Cleanup skips recent files, live or uncertain owners and files still locked by a
 Both the call start and file modification must be at least a minute old. Workers use
 the persistent `.sweep` lock to coordinate file creation with cleanup. A later open can
 remove files left behind. Unfinished receipts remain available for result retries.
+A worker waits for cleanup only until its audit context ends or five seconds elapse,
+whichever comes first. If it cannot publish the activity file, it keeps the saved
+receipt and can still record the result.
 
 The `gomcp audit` command validates `--since` before opening the database. With `--id`,
 the duration still has to be valid but does not filter the result.

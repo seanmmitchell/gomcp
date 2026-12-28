@@ -561,7 +561,7 @@ func (s *Store) Begin(ctx context.Context, c tools.CallRecord) (int64, error) {
 	var lock *flock.Flock
 	if s.activityDir != "" && row.PID == int64(os.Getpid()) && row.Host == text(s.host) {
 		var err error
-		lock, err = s.lockCall(row)
+		lock, err = s.lockCall(ctx, row)
 		if err != nil {
 			s.log.Warn("audit: other processes cannot verify this call's activity", "record", row.ID, "error", err)
 		}
@@ -582,11 +582,11 @@ func (s *Store) activityPath(r toolCall) string {
 	return filepath.Join(s.activityDir, fmt.Sprintf("%d-%d-%d.lock", r.PID, r.ID, r.StartedAt.UnixMicro()))
 }
 
-func (s *Store) lockCall(r toolCall) (*flock.Flock, error) {
+func (s *Store) lockCall(ctx context.Context, r toolCall) (*flock.Flock, error) {
 	lock := flock.New(s.activityPath(r), flock.SetFlag(os.O_CREATE|os.O_EXCL|os.O_RDWR))
 	// A health probe can briefly take a shared lock between file creation
 	// and our exclusive lock. Let it finish before the tool starts.
-	if err := s.publishActivity(lock.Lock); err != nil {
+	if err := s.publishActivity(ctx, lock.Lock); err != nil {
 		return nil, err
 	}
 	return lock, nil
