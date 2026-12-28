@@ -366,15 +366,18 @@ func waitFile(in waitIn, pattern *regexp.Regexp, private privateState) (waitChec
 			return true, fmt.Sprintf("%s exists (%s)", path, humanSize(st.Size())), nil
 		}, path + " to exist", nil
 	}
-	if st, err := os.Stat(path); err == nil && !st.Mode().IsRegular() {
+	st, err := os.Stat(path)
+	if err == nil && !st.Mode().IsRegular() {
 		// Opening a named pipe blocks until a writer comes, past any timeout.
 		return nil, "", fmt.Errorf("%s is a %s, not a regular file", path, fileType(st.Mode()))
 	}
 	t := &fileTail{path: path, pattern: pattern, private: private}
 	// Only lines written after the wait starts count, unless Existing.
-	if st, err := os.Stat(path); err == nil && !in.Existing {
-		t.offset = st.Size()
-		t.id = st
+	if !in.Existing && err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, "", pathErr(err)
+	}
+	if !in.Existing && err == nil {
+		t.offset, t.id = st.Size(), st
 		f, st, err := t.open()
 		if err != nil {
 			return nil, "", err
@@ -383,12 +386,14 @@ func waitFile(in waitIn, pattern *regexp.Regexp, private privateState) (waitChec
 			t.offset, t.id = st.Size(), st
 			t.mark = markAt(f, t.offset)
 			f.Close()
-			if t.offset > 0 {
-				if len(t.mark) == 0 {
-					return nil, "", fmt.Errorf("cannot read the end of %s to start the wait", path)
-				}
-				t.midLine = t.mark[len(t.mark)-1] != '\n'
+		}
+		// A writer can deny opening a file even when its size is known.
+		// Never match a suffix without knowing where the last line started.
+		if t.offset > 0 {
+			if len(t.mark) == 0 {
+				return nil, "", fmt.Errorf("cannot read the end of %s to start the wait", path)
 			}
+			t.midLine = t.mark[len(t.mark)-1] != '\n'
 		}
 	}
 	return t.check, fmt.Sprintf("a line matching %s in %s", displayPattern(pattern.String()), path), nil
