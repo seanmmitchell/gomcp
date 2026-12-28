@@ -236,6 +236,7 @@ func Open(ctx context.Context, o Options) (*Store, error) {
 			return nil, err
 		}
 	}
+	st.sweepActivity(ctx)
 	return st, nil
 }
 
@@ -585,6 +586,16 @@ func (s *Store) lockCall(r toolCall) (*flock.Flock, error) {
 	if err := privfs.MkdirAll(s.activityDir); err != nil {
 		return nil, err
 	}
+	// A sweep must not unlink a file between its creation and Lock.
+	// Multiple workers can publish their activity concurrently.
+	gate, err := s.activityGate()
+	if err != nil {
+		return nil, err
+	}
+	if err := gate.RLock(); err != nil {
+		return nil, err
+	}
+	defer gate.Close()
 	lock := flock.New(s.activityPath(r), flock.SetFlag(os.O_CREATE|os.O_EXCL|os.O_RDWR))
 	// A health probe can briefly take a shared lock between file creation
 	// and our exclusive lock. Let it finish before the tool starts.
