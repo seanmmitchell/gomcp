@@ -87,6 +87,9 @@ Stateless mode has no `session` parameter.
 
 ### Host inspection
 
+When socket helpers are installed but fail, `network_info` includes a diagnostic in the
+sockets section. A successful fallback still supplies the listing.
+
 | Tool | Description | Optional parameters |
 | --- | --- | --- |
 | [`guest_health`](docs/tools/guest_health.md) | One-call health check of this host: OS, kernel, uptime, load, memory, swap, disk usage of /, open sessions, running background jobs, active MCP calls and their processes, failed systemd units, clock sync, the server's user and sudo access, and warnings for anything that looks wrong. Start here when asked how the machine is doing. | None |
@@ -96,10 +99,16 @@ Stateless mode has no `session` parameter.
 | [`network_info`](docs/tools/network_info.md) | Network view of this host: interfaces with their addresses, MAC and MTU, routes, DNS resolvers, and listening sockets with their processes (ss), or all connections. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `sockets`, `title`, `background`, `background_on_timeout`, `timeout` |
 | [`list_packages`](docs/tools/list_packages.md) | List installed packages and their versions from the system package manager (dpkg, rpm, pacman, apk or Homebrew, whichever is present). Filter by name to check whether a tool is installed. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `filter`, `limit`, `title`, `background`, `background_on_timeout`, `timeout` |
 
+With `journal` and `grep`, exit status 1 from `journalctl` succeeds only for empty output
+or the standard `-- No entries --` marker. Other diagnostics return a tool error.
+
 ### Files and directories
 
 Paths accept `~`. Relative paths start in the service user's home directory, or the working
 directory of a shell-enabled session. On Windows the file tools accept local paths only.
+
+For small output budgets, `read_file` reserves at most half for the footer. Large line
+limits can extend through the end of the file.
 
 File tools run with the service account's permissions. On Unix, use `sudo -n` through `bash`
 to inspect a root-only file. For repeated searches or paged reads, the service account can
@@ -144,7 +153,7 @@ service account's normal filesystem access.
 
 | Tool | Description | Required parameters | Optional parameters |
 | --- | --- | --- | --- |
-| [`bash`](docs/tools/bash.md) | Run a shell command with `bash -lc` and return its combined stdout and stderr, followed by the exit code. Each call is a non-interactive shell that starts in your session's working directory with the variables your session exported. A foreground result with an exit code keeps shell state for the next call: cd, export, unset and `source venv/bin/activate` carry over, like one terminal (shell variables that are not exported, functions, aliases and shell options do not), and the result says when the session's directory changed. cwd runs one call elsewhere without moving the session. stdin is empty. Use sudo for root. At a foreground hard timeout (default 15m, max 24h) the command's process group gets SIGTERM, then SIGKILL 2s later. Root processes get neither, except that sudo passes the SIGTERM on to the command it started: processes that command started, and one that ignores SIGTERM, can keep running as root, so wrap long root commands as `sudo timeout -k 5 <secs> cmd`. Long output is elided from the middle. Prefer background: true, especially for long-running or interactive commands. The command becomes a job (in tmux when installed, so a person can watch) that you read with job_output, type into with job_input and stop with job_kill. Set background_on_timeout to continue a foreground command as a job at its timeout (default false). For foreground limits under 8h, 1d or 3d it grants another 1d, 3d or 7d respectively, subject to the server's job maximum. At 3d and above or if the cap leaves no extra time, the command stops. A job is stopped after 7d, or after timeout seconds; timeout -1 lets it run with no limit, for something that must keep going after your work is done. Prefer the dedicated tools (read_file, edit_file, search_text, wait_for, journal, ...) when one fits. | `command` | `cwd`, `timeout`, `title`, `background`, `background_on_timeout` |
+| [`bash`](docs/tools/bash.md) | Run a shell command with `bash -lc` and return its combined stdout and stderr, followed by the exit code. Each call is a non-interactive shell that starts in your session's working directory with the variables your session exported. A foreground result with an exit code keeps shell state for the next call: cd, export, unset and `source venv/bin/activate` carry over, like one terminal (shell variables that are not exported, functions, aliases and shell options do not), and the result says when the session's directory changed. cwd runs one call elsewhere without moving the session. stdin is empty. Use sudo for root. At a foreground hard timeout (default 15m, max 24h) the command's process group gets SIGTERM, then SIGKILL 2s later. Root processes get neither, except that sudo passes the SIGTERM on to the command it started: processes that command started, and one that ignores SIGTERM, can keep running as root, so wrap long root commands as `sudo timeout -k 5 <secs> cmd`. Long output is elided from the middle. Prefer background: true, especially for long-running or interactive commands. The command becomes a job (in tmux when installed, so a person can watch) that you read with job_output, type into with job_input and stop with job_kill. Omit background_on_timeout for a job ID after 15s if Bash is still running and its timeout fits the job limit. The deadline stays the same and stdin stays closed. Cancelling Bash before handoff stops it. Cancelling job_output leaves the job running. Recover its ID with job_list. Set background_on_timeout explicitly to wait until the execution timeout and then stop (false) or continue as a job (true). The default for extending the timeout is false. For foreground limits under 8h, 1d or 3d it grants another 1d, 3d or 7d respectively, subject to the server's job maximum. At 3d and above or if the cap leaves no extra time, the command stops. An immediate job is stopped after 7d, or after timeout seconds. Use timeout -1 for no limit. Prefer the dedicated tools (read_file, edit_file, search_text, wait_for, journal, ...) when one fits. | `command` | `cwd`, `timeout`, `title`, `background`, `background_on_timeout` |
 | [`job_list`](docs/tools/job_list.md) | List background jobs across sessions and connections with id, title when supplied, state, exit code, age, time limit, working directory and command, plus the tmux command a person can use to watch each one. | None | None |
 | [`job_output`](docs/tools/job_output.md) | Read new output from a background job started or handed off by bash or a native tool, with its state and exit code once it ends. Include its title alongside the id on each read. Each call continues where the last one stopped; offset rereads. wait and wait_for block until output arrives, a pattern such as a prompt appears, or the job ends. screen returns the visible terminal of a tmux job. | `id` | `title`, `offset`, `wait`, `wait_for`, `match_lead_and_tail_whitespace`, `screen`, `max_bytes` |
 | [`job_input`](docs/tools/job_input.md) | Send input to a running background job, as typed at its terminal: a line of text (Enter is pressed after it unless no_enter) and/or keys such as C-c (sent without Enter). Drives REPLs, msfconsole, ssh, database shells and prompts. Returns the job's reply, waiting up to wait seconds or until wait_for matches. | `id` | `input`, `keys`, `no_enter`, `wait`, `wait_for`, `match_lead_and_tail_whitespace` |
@@ -155,11 +164,12 @@ service account's normal filesystem access.
 
 | Tool | Description |
 | --- | --- |
-| [`bash`](docs/tools/bash.md) | Run a shell command with `bash -lc` and return its combined stdout and stderr, followed by the exit code. Each call is a non-interactive shell that starts in your session's working directory with the variables your session exported. A foreground result with an exit code keeps shell state for the next call: cd, export, unset and `source venv/bin/activate` carry over, like one terminal (shell variables that are not exported, functions, aliases and shell options do not), and the result says when the session's directory changed. cwd runs one call elsewhere without moving the session. stdin is empty. Use sudo for root. At a foreground hard timeout (default 15m, max 24h) the command and its children are killed. Long output is elided from the middle. Prefer background: true, especially for long-running or interactive commands. The command becomes a job (in tmux when installed, so a person can watch) that you read with job_output, type into with job_input and stop with job_kill. Set background_on_timeout to continue a foreground command as a job at its timeout (default false). For foreground limits under 8h, 1d or 3d it grants another 1d, 3d or 7d respectively, subject to the server's job maximum. At 3d and above or if the cap leaves no extra time, the command stops. A job is stopped after 7d, or after timeout seconds; timeout -1 lets it run with no limit, for something that must keep going after your work is done. Prefer the dedicated tools (read_file, edit_file, search_text, wait_for, journal, ...) when one fits. |
+| [`bash`](docs/tools/bash.md) | Run a shell command with `bash -lc` and return its combined stdout and stderr, followed by the exit code. Each call is a non-interactive shell that starts in your session's working directory with the variables your session exported. A foreground result with an exit code keeps shell state for the next call: cd, export, unset and `source venv/bin/activate` carry over, like one terminal (shell variables that are not exported, functions, aliases and shell options do not), and the result says when the session's directory changed. cwd runs one call elsewhere without moving the session. stdin is empty. Use sudo for root. At a foreground hard timeout (default 15m, max 24h) the command and its children are killed. Long output is elided from the middle. Prefer background: true, especially for long-running or interactive commands. The command becomes a job (in tmux when installed, so a person can watch) that you read with job_output, type into with job_input and stop with job_kill. Omit background_on_timeout for a job ID after 15s if Bash is still running and its timeout fits the job limit. The deadline stays the same and stdin stays closed. Cancelling Bash before handoff stops it. Cancelling job_output leaves the job running. Recover its ID with job_list. Set background_on_timeout explicitly to wait until the execution timeout and then stop (false) or continue as a job (true). The default for extending the timeout is false. For foreground limits under 8h, 1d or 3d it grants another 1d, 3d or 7d respectively, subject to the server's job maximum. At 3d and above or if the cap leaves no extra time, the command stops. An immediate job is stopped after 7d, or after timeout seconds. Use timeout -1 for no limit. Prefer the dedicated tools (read_file, edit_file, search_text, wait_for, journal, ...) when one fits. |
 
 </details>
 
-Where listed, `background: true` returns a job ID immediately. `background_on_timeout: true`
+By default, `bash` returns a job ID if the command is still running after 15 seconds.
+Where listed, `background: true` starts a job immediately. `background_on_timeout: true`
 lets eligible work continue as a job when its foreground `timeout` (in seconds) expires.
 Use `job_output` to collect the result. [Background jobs](#background-jobs) explains limits,
 interactive input and what happens at a deadline.
@@ -212,6 +222,9 @@ comma-separated list for `allow` or `block` with `--wait-targets` (`GOMCP_WAIT_T
 gomcp serve --wait-mode allow --wait-targets 192.0.2.0/24,db.example.com
 gomcp serve --wait-mode block --wait-targets 169.254.169.254,fd00:ec2::254
 ```
+
+For IPv4-mapped IPv6 targets, use `/96` or longer. Write an IPv4 network directly as
+`192.0.2.0/24` or use `::ffff:192.0.2.0/120`.
 
 The deprecated `--wait-hosts` and `GOMCP_WAIT_HOSTS` still work. A legacy list alone selects
 `allow`. When migrating that list to `--wait-targets`, also set `--wait-mode allow` to keep
@@ -276,6 +289,42 @@ the service user's home. A server with `--read-only` closes sessions by idle exp
 
 ## Background jobs
 
+### When a command takes longer than expected
+
+Call `bash` with `{"command":"make build","title":"Build the project","timeout":600}`.
+A quick build returns its output and exit code. After 15 seconds, a build still running
+returns a job ID. The same process keeps running with its original 10-minute limit, measured
+from launch. If you cancel the Bash call before handoff, gomcp stops the command.
+
+During the wait for automatic handoff, gomcp keeps output in memory up to the foreground output
+budget. Only a handoff creates a visible job and starts its log. The log includes
+the buffered output, with an omission marker if the middle was clipped, and
+subsequent output. Pattern waits skip the marker and any lines cut by it.
+Use `background: true` to log everything from launch.
+
+Use `job_output` with the returned ID. A reply showing `running` and `output wait expired`
+means the read reached its limit. Cancelling a pending read also leaves the job running
+and preserves its read position. Use `job_list` to recover a lost ID and `job_kill` to
+stop the work. Check `audit_log` for the original call before retrying.
+If the table would be clipped, `job_list` shows the newest IDs first in a compact
+list. Short `job_output` replies prioritize job state and read timeouts over titles.
+If only the status fits, the next poll can still read the pending output.
+If the shell exits while children in its group still hold the output pipe,
+an automatic job can show `running (draining output)`. Its deadline and
+`job_kill` still apply during that wait.
+
+Set `--job-handoff` or `JOB_HANDOFF` to a wait of at least `5s`. Positive waits
+below `5s` fall back to the `15s` default. Use `0`, `0s` or `none` to disable early
+handoff and wait for completion or the execution timeout.
+Early handoff requires `job_list`, `job_output` and `job_kill`,
+an output budget of at least 23 bytes for a complete job ID,
+an execution timeout longer than the wait and a job maximum that covers that timeout.
+Passing `background_on_timeout` as either boolean waits for the execution deadline.
+Use `false` for a hard stop or `true` to request [extra time](#continue-a-foreground-command-at-its-timeout).
+When omitted, the server's `--background-on-timeout` setting still controls any extension.
+
+### Start a job immediately
+
 For a long or interactive command, call `bash` with `{"command":"make build","background":true}`.
 Check the launch reply for a prompt. It includes initial output and advances the job's read
 position. To wait for a later prompt, pass the job ID and a `wait_for` expression to
@@ -289,7 +338,7 @@ it in the call's input while they wait.
 {"id":79,"title":"Build the container image","wait":30}
 ```
 
-`job_list` and `job_output` show the saved title even after reconnecting. For a job started
+Full `job_list` and `job_output` replies show the saved title even after reconnecting. For a job started
 without a title, a title supplied on a read applies only to that read. Keep commands and
 credentials out of titles. In Open WebUI's Native mode, admins can also enable **Settings →
 Features → Tool Call Labels** for model-generated captions on collapsed calls.
@@ -304,8 +353,10 @@ that it can confirm have finished, keeping the 50 most recent finished jobs at t
 
 Commands started with `background: true` default to seven days. Set `timeout` in seconds or use
 `-1` to request no limit. `--job-max-timeout` caps the total runtime. A shell-enabled `gomcp serve` checks for overdue jobs every minute.
-On Unix it sends TERM and escalates to KILL after ten seconds if needed. On Windows it tries
-to stop the process tree and falls back to stopping the parent if that fails.
+On Unix it sends TERM and escalates to KILL after ten seconds if needed. On Windows it
+stops handed-off shell commands through their recorded Windows job object. For jobs
+without a recorded object, it tries to stop the process tree and falls back to stopping
+the parent if that fails.
 
 ### Continue a foreground command at its timeout
 
@@ -313,6 +364,10 @@ Pass `{"command":"make build","timeout":60,"background_on_timeout":true}` to `ba
 finishes within a minute, you get its output and exit code. Otherwise you get a job ID for the
 same build and its expiry. A job handed off this way keeps its original closed stdin. Start an
 interactive job with `background: true` so it can receive input.
+
+When an extension is granted without early handoff, gomcp starts the log and checks
+retention at launch. The command can appear in `job_list` during the foreground wait.
+If it finishes inline, gomcp reads the log at shell exit and removes the job record.
 
 | Effective foreground timeout | Extra time after handoff |
 | --- | --- |
@@ -336,6 +391,9 @@ A foreground wait that hands off can extend up to `--wait-max-timeout`. An inlin
 `wait_for` on a job ID alone can observe completion with `job_output` disabled. External helpers
 retain their own time limits.
 
+A background pipe job can appear as finishing while its owner records the exit code.
+Other processes retain the job during that interval.
+
 ### Recovering after an MCP server restart
 
 With auditing enabled, a call accepted by the execution worker can finish after a transport
@@ -349,6 +407,11 @@ original HTTP request while the transport is running.
    For a background job, use `job_list` and `job_output`.
 3. Check the receipt before retrying. gomcp never replays a command. If the execution process
    died, the unfinished receipt remains. `--audit-db off` disables receipt-based recovery.
+
+With `--audit-db off`, a shell-enabled server uses a private worker so a handed-off
+command can keep writing its log after a stdio disconnect. Reconnect with the
+same data directory and use `job_list`. Disconnecting before handoff cancels
+the unaudited foreground call.
 
 The stock systemd units keep the worker in `gomcp-calls.service`. Restarting `gomcp.service`
 preserves accepted work and pipe-job input. Standalone and stdio servers use a private child
@@ -369,6 +432,9 @@ gomcp audit --session s1a2b3c4d5e6f
 gomcp audit --id 42                      # one call and its retained output
 ```
 
+The CLI validates `--since` before opening the database. With `--id`, the duration must
+still be valid but does not filter the result.
+
 The MCP tool searches the last seven days by default. It returns 50 matches per page (maximum
 1,000). If the footer gives a `before_id`, repeat the same filters with that cursor. A record
 without a result shows `RUNNING` while its execution process is alive, `INTERRUPTED` when it
@@ -388,6 +454,9 @@ A server without `bash` withholds all output and errors, hides sensitive tool ar
 disables `contains` searches and restricts file-tool access to its own state and audit files.
 `--audit-log-details` grants access to those details and files. Other servers' data directories,
 system logs and process listings can still expose data the service account is allowed to read.
+The guard recognizes aliases of the jobs and sessions directories, and hard links to SQLite
+files. Avoid exposing individual job logs, session files or nested directories through hard
+links or separate mounts. Those aliases can escape the directory checks.
 For a separate trust boundary, use a dedicated OS account with a private state directory. Check
 its journal access and consider `--disable list_processes,service_status` where process command
 lines are sensitive.
@@ -475,14 +544,16 @@ gomcp serve --audit-db postgres --audit-dsn-file /etc/gomcp/audit-dsn --audit-mi
 ## Configuration
 
 Run `gomcp serve -h` for every flag, its environment variable and its default. Command-line flags
-override the environment. To get the variable name, capitalize the flag, replace hyphens with
-underscores and add `GOMCP_`. For example, `--wait-timeout 30s` is `GOMCP_WAIT_TIMEOUT=30s`.
+override the environment. Use `JOB_HANDOFF=15s` for `--job-handoff 15s`. For other flags,
+capitalize the flag, replace hyphens with underscores and add `GOMCP_`.
+For example, `--wait-timeout 30s` is `GOMCP_WAIT_TIMEOUT=30s`.
 
 | To configure | Flags | Default behavior |
 | --- | --- | --- |
 | Transport and authentication | `--http`, `--token-file`, `--token`, `--allowed-hosts`, `--tls-cert`, `--tls-key` | Stdio. HTTP requires a bearer token for `/mcp`. Requests to `/mcp` over loopback also need a loopback Host header. |
+| HTTP limits | `--http-read-timeout`, `--http-max-connections`, `--http-max-connections-per-session` | Request read timeout `5m`. Up to 400 open TCP connections per listener. In stateful mode, up to 40 concurrent HTTP tool calls per GoMCP session ID. Additional valid calls for that session receive HTTP 429. |
 | Available tools | `--read-only`, `--disable`, `--sudo`, `--wait-mode`, `--wait-targets` | Shell enabled. Inspection helpers run as the service user. Network waits target this host. |
-| Foreground commands | `--shell`, `--timeout`, `--max-timeout`, `--background-on-timeout` | Uses `bash -lc` when available. Foreground timeout is 15 minutes, capped at 24 hours. Handoff is opt-in. |
+| Foreground commands | `--shell`, `--timeout`, `--max-timeout`, `--job-handoff`, `--background-on-timeout` | Uses `bash -lc` when available. Bash returns a job ID after 15 seconds by default. Execution timeout is 15 minutes, capped at 24 hours. Extra time is opt-in. |
 | Waits | `--wait-timeout`, `--wait-max-timeout` | Wait up to 1 minute, capped at 2 hours. |
 | Jobs | `--job-backend`, `--tmux-socket`, `--job-timeout`, `--job-max-timeout` | Prefer tmux on socket `gomcp`. Jobs default to 7 days and can request an unlimited runtime. |
 | Sessions | `--mode`, `--workspace-dir`, `--session-idle` | Stateless. Stateful sessions use `~/gomcp-workspaces` and expire after 7 idle days. |
@@ -491,14 +562,16 @@ underscores and add `GOMCP_`. For example, `--wait-timeout 30s` is `GOMCP_WAIT_T
 | Client instructions | `--name`, `--instructions`, `--instructions-file`, `--instructions-extra` | Report the name `gomcp` and describe the host, resources and service account on connection. |
 | Results and logs | `--max-output`, `--log-level` | Use a 100,000-byte content budget per result and log at `info` on stderr. Truncation markers can add bytes. |
 
+Use decimal integers for `GOMCP_MAX_OUTPUT` and `GOMCP_AUDIT_OUTPUT`. Keep comments
+on separate lines. A malformed value requires an explicit flag override.
+
 An absolute `XDG_STATE_HOME` puts state in `$XDG_STATE_HOME/gomcp`. Otherwise gomcp uses
 `~/.local/state/gomcp` on Unix or `%LocalAppData%/gomcp` on Windows. Give the
 service user a private directory. On Unix, gomcp checks ownership, permissions and links before
 using its state, audit database and session workspaces. A service account without a home or
 state directory needs an explicit `--data-dir`.
 
-A background pipe job can appear as finishing while its owner records the exit code.
-Other processes retain the job during that interval.
+`gomcp tools` accepts configuration flags only. A positional argument stops the listing with exit status 2.
 
 The CLI defaults to running helpers as the service user. The installer's example environment
 enables `GOMCP_SUDO=true`. With `--sudo`, a non-root server with `sudo` installed uses
@@ -508,7 +581,8 @@ sudo rules to the inspection commands and arguments the service needs. If sudo p
 `timeout` wrapper, gomcp uses it to stop the helper and its descendants. If the wrapper is
 unavailable or sudo refuses it, gomcp runs the authorized helper directly.
 
-Prefer credential files for the bearer token and PostgreSQL DSN. For values from the environment,
+Prefer credential files for the bearer token and PostgreSQL DSN. Help omits
+`GOMCP_TOKEN` and `GOMCP_AUDIT_DSN` values. For values from the environment,
 a direct value takes precedence over a file. With neither set, `gomcp serve` reads the
 corresponding `token` or `audit-dsn` credential from systemd. For `gomcp audit` and
 `gomcp audit migrate`, supply the DSN flag or environment setting when the database needs one.
@@ -518,7 +592,14 @@ corresponding `token` or `audit-dsn` credential from systemd. For `gomcp audit` 
 Edit `/etc/gomcp/gomcp.env` to configure an installed service. Unix release archives include
 the [example environment file](https://github.com/seanmmitchell/gomcp/blob/dev/deploy/systemd/gomcp.env.example)
 and [systemd units](https://github.com/seanmmitchell/gomcp/tree/dev/deploy/systemd) under `deploy/systemd/`.
-Let active calls and jobs finish before restarting the worker to apply changes.
+Only the transport needs the HTTP token. `call-service` skips token file checks even when
+it shares `GOMCP_HTTP` with the transport. Stdio warns about HTTP-only TLS keys.
+
+**Upgrading from a release without `--job-handoff`?** Let active calls and jobs
+finish before running the installer. It restarts the transport and keeps a running
+worker. Immediately after installation, run `sudo systemctl try-restart gomcp-calls.service`
+to update that worker. Until both versions agree on the new setting, forwarded calls
+including `job_list` and `job_kill` fail with `call worker configuration differs from the MCP server`.
 
 <details>
 <summary>Shared hosts, upgrades and custom units</summary>
@@ -528,11 +609,12 @@ Let active calls and jobs finish before restarting the worker to apply changes.
   no configured data directory, set `GOMCP_DATA_DIR=/var/lib/gomcp` as well. The stock units
   create `/var/lib/gomcp`. On an existing install, keep the data directory that contains the
   jobs and audit history.
-- **Upgrade.** Rerun `sudo ./deploy/install.sh --user <service-account>` from the new release.
-  It restarts the transport and preserves a running worker. Once its calls and jobs finish,
-  restart `gomcp-calls.service` to load the upgraded worker binary. The installer replaces the
+- **Upgrade.** Let calls and jobs finish, rerun `sudo ./deploy/install.sh --user <service-account>`
+  from the new release, then restart any running worker as described above. The installer replaces the
   installed units from the release templates and retains the token, environment file and firewall. `--force` replaces the environment file,
   `--allow` replaces the allow-list and `--no-firewall` removes the firewall.
+  If the nftables service cannot restore the gomcp rules on startup or reload, its drop-in
+  requests a stop of `gomcp.service`. Correct the rules before restarting gomcp.
   An installer-managed firewall follows the configured
   port. If the installer warns that an older token may have been readable by others, remove
   `/etc/gomcp/token`, rerun the installer and update clients with the replacement token.
