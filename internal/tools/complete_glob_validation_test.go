@@ -9,7 +9,7 @@ func TestCompleteGlobValidation(t *testing.T) {
 	r := registry{cfg: Config{MaxOutput: 1000}}
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
-	for _, pattern := range []string{"a*[", "python*[0-9", "a*b*[x-]"} {
+	for _, pattern := range []string{"python[", "a*[", "python*[0-9", "a*b*[x-]"} {
 		check := func(_ string, err error) {
 			t.Helper()
 			if err == nil || !strings.Contains(err.Error(), "bad glob") {

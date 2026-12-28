@@ -31,7 +31,7 @@ func TestWaitJobPattern(t *testing.T) {
 			t.Fatalf("writing %s: %v, closing: %v", ext, err, cerr)
 		}
 	}
-	m.pipes[j.ID] = nil // the local manager still owns this running job
+	m.pipes[j.ID] = &pipeJob{} // the local manager still owns this running job
 	// New-only starts inside an old line. Its suffix cannot match a line
 	// anchor. The still-running job can print a prompt in several writes.
 	write(".log", "pre")
@@ -127,7 +127,7 @@ func TestBufferedJobPatternWhitespace(t *testing.T) {
 func TestJobPatternGrowingLine(t *testing.T) {
 	m := newJobManager(t.TempDir(), "unused", "pipe", nil)
 	j := jobMeta{ID: 1, Backend: "pipe", Started: time.Now()}
-	m.pipes[j.ID] = nil
+	m.pipes[j.ID] = &pipeJob{}
 	check, _, err := m.waitForPattern(j, regexp.MustCompile("READY$"), false)
 	if err != nil {
 		t.Fatal(err)
@@ -211,7 +211,7 @@ func TestJobPatternMissOnExit(t *testing.T) {
 func TestJobPatternRewrittenLog(t *testing.T) {
 	m := newJobManager(t.TempDir(), "unused", "pipe", nil)
 	j := jobMeta{ID: 1, Backend: "pipe", Started: time.Now()}
-	m.pipes[j.ID] = nil
+	m.pipes[j.ID] = &pipeJob{}
 	path := m.path(j.ID, ".log")
 	write := func(text string) {
 		t.Helper()
