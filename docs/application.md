@@ -63,6 +63,11 @@ or report an unsupported operation. [Installation and configuration](../README.m
 `call-service` ignores HTTP bearer credentials. Stdio warns about HTTP-only settings,
 including a TLS key supplied on its own.
 
+A non-loopback HTTP listener logs a warning when serving without TLS. The installer accepts
+`--tls-cert` and `--tls-key` together and displays an HTTPS endpoint when the effective
+environment file specifies TLS. When comparing supplied paths to retained settings,
+the installer preserves spaces and quotes inside the paths.
+
 On systemd 247 and later, `deploy/install.sh` enables the `audit-dsn` credential in both the
 transport and call-worker units when `/etc/gomcp/audit-dsn` exists. It regenerates these units
 from the shipped templates on installation and upgrade. The transport and execution

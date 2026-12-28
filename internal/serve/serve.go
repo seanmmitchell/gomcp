@@ -116,6 +116,7 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 	if err != nil {
 		return err
 	}
+	o.warnPlaintext(ln.Addr().(*net.TCPAddr).IP)
 	ln = limitConnections(ln, o.MaxConnections)
 	srv := newHTTPServer(h, o.ReadTimeout)
 	scheme := "http"
@@ -166,6 +167,12 @@ func newHTTPServer(h http.Handler, readTimeout time.Duration) *http.Server {
 		ReadTimeout:       readTimeout,
 		IdleTimeout:       2 * time.Minute,
 		// No write timeout: a bash call may run for up to a day (--max-timeout).
+	}
+}
+
+func (o HTTPOptions) warnPlaintext(ip net.IP) {
+	if o.Logger != nil && o.TLSCert == "" && !ip.IsLoopback() {
+		o.Logger.Warn("HTTP bearer tokens and traffic are unencrypted on this non-loopback listener. Configure TLS or use a loopback proxy")
 	}
 }
 
