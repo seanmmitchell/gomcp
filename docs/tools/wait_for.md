@@ -32,7 +32,8 @@ Supply exactly one of `service`, `port`, `url`, `file`, `journal` or `job`. For 
 and a status code form one condition. A journal wait requires a pattern. File and job patterns
 normally watch newly written lines. A job pattern requires `job_output` and leaves its read
 cursor alone. A job wait without a pattern also works on a read-only server sharing the
-job store. It succeeds on completion even if the job exited nonzero. A journal wait
+job store. It succeeds on completion even if the job exited nonzero and includes
+the terminating signal when a Unix pipe job recorded one. A journal wait
 matches message lines from `journalctl` and requires that executable. On a host with
 only syslog files, use a file condition.
 

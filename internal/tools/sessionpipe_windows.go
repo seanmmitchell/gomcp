@@ -151,17 +151,17 @@ func startWindowsSession(cmd *exec.Cmd, log *os.File, foreground context.Context
 	windows.CloseHandle(proc.Thread)
 	p := startedPipe{
 		pid: int(proc.ProcessId), stdin: writer, windowsGroup: group,
-		wait: func() int {
+		wait: func() (int, int) {
 			defer windows.CloseHandle(proc.Process)
 			defer writer.Close()
 			var code uint32
 			if _, err := windows.WaitForSingleObject(proc.Process, windows.INFINITE); err != nil {
-				return -1
+				return -1, 0
 			}
 			if err := windows.GetExitCodeProcess(proc.Process, &code); err != nil {
-				return -1
+				return -1, 0
 			}
-			return int(code)
+			return int(code), 0
 		},
 		finishStartup: func(ready string) error {
 			defer windows.CloseHandle(job)

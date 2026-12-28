@@ -146,6 +146,9 @@ func (r *registry) addBash() {
 			// the error, which --audit-output does not limit).
 			return out, ctx.Err()
 		}
+		if res.signal != 0 {
+			out += "[killed by " + exitSignalName(res.signal) + "] "
+		}
 		return fmt.Sprintf("%s[exit code %d]", out, res.ExitCode), nil
 	})
 }

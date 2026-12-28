@@ -18,6 +18,8 @@ state, age, time limit, working directory and command. The working directory and
 display control characters as escapes such as `\n` and `\t`. A running job shows the time left,
 `due` or `none`. A finished job shows the configured duration or `none` and can show its exit
 code. A title column appears when at least one listed job has a saved launch title.
+For Unix pipe jobs, a recorded terminating signal appears with the exit code.
+Compact states can show just the signal name, such as `SIGTERM`.
 The table includes a session column when relevant and an attach command for tmux jobs
 whose pane ownership can be verified. An empty inventory returns `no background jobs` with a launch hint.
 

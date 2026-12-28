@@ -320,6 +320,11 @@ If the shell exits while children in its group still hold the output pipe,
 an automatic job can show `running (draining output)`. Its deadline and
 `job_kill` still apply during that wait.
 
+On Unix, if a signal ends the process gomcp waits for directly, Bash reports
+the signal and a shell-style exit code, for example `[killed by SIGTERM] [exit code 143]`.
+Pipe jobs retain that distinction. A shell or tmux wrapper can also return 143
+on its own, so gomcp never infers a signal from an exit code alone.
+
 Set `--job-handoff` or `JOB_HANDOFF` to a wait of at least `5s`. Positive waits
 below `5s` fall back to the `15s` default. Use `0`, `0s` or `none` to disable early
 handoff and wait for completion or the execution timeout.

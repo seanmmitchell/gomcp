@@ -20,6 +20,11 @@ An inline result combines stdout and stderr and ends with the numeric exit code 
 notice. A command that exits nonzero still returns a normal shell result. An empty command or
 a shell that cannot be started produces a tool error. Foreground stdin is closed.
 
+On Unix, a signal that kills the directly observed process produces a result
+such as `[killed by SIGTERM] [exit code 143]`. The code is 128 plus the signal
+number. An ordinary `exit 143` produces only `[exit code 143]`. A surviving
+shell can report a child's exit status without exposing the signal.
+
 By default a command still running after 15 seconds returns its job ID and expiry.
 The same process continues with its existing deadline and closed stdin.
 With automatic early handoff or a hard stop, the command stays private during

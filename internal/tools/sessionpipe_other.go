@@ -22,8 +22,8 @@ func (m *jobManager) startManagedPipe(ctx context.Context, cmd *exec.Cmd, _ *os.
 	wait, pid := p.wait, p.pid
 	var disarm func() bool
 	stopped := make(chan struct{})
-	p.wait = func() int {
-		code := wait()
+	p.wait = func() (int, int) {
+		code, signal := wait()
 		if ctx.Err() == nil && groupAlive(pid) {
 			disarm = context.AfterFunc(ctx, func() {
 				defer close(stopped)
@@ -35,7 +35,7 @@ func (m *jobManager) startManagedPipe(ctx context.Context, cmd *exec.Cmd, _ *os.
 				}
 			})
 		}
-		return code
+		return code, signal
 	}
 	p.releaseGroup = func() {
 		if disarm != nil && !disarm() {

@@ -45,6 +45,7 @@ import (
 //	<id>.exit  exit code  <id>.read the read mark: the end of the output
 //	                                the last read returned
 //	<id>.expired  the time limit, once the job was stopped for passing it
+//	<id>.signal   start time and observed terminating signal of a pipe job
 //	<id>.drain   group identity while inherited writers still own the pipe
 //	<id>.log.gap first complete line after an initially unterminated cut
 //	next       the next job id
@@ -594,12 +595,17 @@ func (m *jobManager) trackPipe(j *jobMeta, p startedPipe, reaped chan struct{}) 
 		j.StartID, _ = processStartID(j.PID)
 	}
 	j.done = reaped
-	id := j.ID
+	id, started := j.ID, j.Started
 	m.mu.Lock()
 	m.pipes[id] = &pipeJob{stdin: p.stdin, exited: p.exited}
 	m.mu.Unlock()
 	go func() {
-		code := p.wait()
+		code, signal := p.wait()
+		// Keep .exit numeric for older readers and publish it last. Without
+		// a matching signal record readers can still report the exit code.
+		if signal != 0 {
+			_ = writeAtomic(m.path(id, ".signal"), signalRecord(started, signal))
+		}
 		_ = writeAtomic(m.path(id, ".exit"), []byte(strconv.Itoa(code)+"\n"))
 		if p.published != nil {
 			p.published()
@@ -618,7 +624,7 @@ type startedPipe struct {
 	pid           int
 	windowsGroup  string
 	stdin         io.WriteCloser
-	wait          func() int
+	wait          func() (code, signal int)
 	finishStartup func(ready string) error
 }
 
@@ -631,9 +637,9 @@ func startPipeCommand(cmd *exec.Cmd, log *os.File) (startedPipe, error) {
 	if err := cmd.Start(); err != nil {
 		return startedPipe{}, err
 	}
-	return startedPipe{pid: cmd.Process.Pid, stdin: stdin, wait: func() int {
+	return startedPipe{pid: cmd.Process.Pid, stdin: stdin, wait: func() (int, int) {
 		_ = cmd.Wait()
-		return cmd.ProcessState.ExitCode()
+		return commandExit(cmd.ProcessState)
 	}}, nil
 }
 
@@ -649,6 +655,7 @@ type jobState struct {
 	publishing bool   // owner is recording the exit code; retain the files
 	draining   bool   // the owner is still collecting inherited output
 	Exit       *int   // set when the exit code is known
+	signal     string // observed signal on a pipe job
 	PID        int    // the process group to signal while Running
 	Text       string // e.g. "running", "exited 0", "killed"
 	expired    bool
@@ -665,6 +672,8 @@ func (st jobState) short() string {
 		return "timed out"
 	case st.incomplete:
 		return "output incomplete"
+	case st.signal != "":
+		return st.signal
 	case st.Exit != nil:
 		return fmt.Sprintf("exited %d", *st.Exit)
 	default:
@@ -723,6 +732,11 @@ func (m *jobManager) endState(ctx context.Context, j jobMeta) jobState {
 	return st
 }
 
+// Include the start time so a reused job ID cannot inherit a stale signal.
+func signalRecord(started time.Time, signal int) []byte {
+	return fmt.Appendf(nil, "%d %d\n", started.UnixNano(), signal)
+}
+
 // exitState reads the exit code the job recorded when it ended.
 func (m *jobManager) exitState(j jobMeta) (jobState, bool) {
 	b, err := os.ReadFile(m.path(j.ID, ".exit"))
@@ -733,7 +747,15 @@ func (m *jobManager) exitState(j jobMeta) (jobState, bool) {
 	if err != nil {
 		return jobState{}, false
 	}
-	return jobState{Exit: &code, Text: fmt.Sprintf("exited %d", code)}, true
+	st := jobState{Exit: &code, Text: fmt.Sprintf("exited %d", code)}
+	if j.Backend == "pipe" && code > 128 && code <= 255 {
+		sig := code - 128
+		if b, err := os.ReadFile(m.path(j.ID, ".signal")); err == nil && bytes.Equal(b, signalRecord(j.Started, sig)) {
+			st.signal = exitSignalName(sig)
+			st.Text = fmt.Sprintf("killed by %s (exit code %d)", st.signal, code)
+		}
+	}
+	return st, true
 }
 
 // signalName turns tmux's name for the signal that killed a pane's process
@@ -1462,7 +1484,7 @@ func (m *jobManager) removeFiles(id int) {
 	// Not while advanceMark writes the read mark, which it would leave behind.
 	m.marks.Lock()
 	defer m.marks.Unlock()
-	for _, ext := range []string{".log", ".log.gap", ".logerr", ".exit", ".read", ".expired", ".ready", ".launch", ".reap", ".drain"} {
+	for _, ext := range []string{".log", ".log.gap", ".logerr", ".exit", ".signal", ".read", ".expired", ".ready", ".launch", ".reap", ".drain"} {
 		_ = os.Remove(m.path(id, ext))
 	}
 	// writeAtomic's temporary files, left by a gomcp that died mid-write.

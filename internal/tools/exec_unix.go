@@ -20,6 +20,25 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// A shell reports 128 plus the signal number. Keep the wait status too:
+// a process can voluntarily exit with the very same code.
+func commandExit(state *os.ProcessState) (code, signal int) {
+	if state != nil {
+		if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			sig := int(ws.Signal())
+			return 128 + sig, sig
+		}
+	}
+	return state.ExitCode(), 0
+}
+
+func exitSignalName(sig int) string {
+	if name := unix.SignalName(syscall.Signal(sig)); name != "" {
+		return name
+	}
+	return fmt.Sprintf("signal %d", sig)
+}
+
 // setProcessGroup starts the command in a new process group, so a timeout
 // can kill everything it started.
 func setProcessGroup(cmd *exec.Cmd) {
