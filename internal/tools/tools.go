@@ -35,6 +35,9 @@ type Config struct {
 	DefaultTimeout      time.Duration
 	MaxTimeout          time.Duration
 	BackgroundOnTimeout bool // default handoff policy for Bash and eligible native tools
+	// JobHandoff bounds the initial wait for Bash, separately from
+	// its execution limit. Zero selects 15s, negative disables early handoff.
+	JobHandoff time.Duration
 	// WaitTimeout and WaitMaxTimeout bound wait_for. Defaults 60s and 2h:
 	// it is for an agent's next step, not for long waits (a background job
 	// is).
@@ -171,6 +174,9 @@ func (c Config) withDefaults() Config {
 		c.MaxTimeout = 24 * time.Hour
 	}
 	c.DefaultTimeout = min(c.DefaultTimeout, c.MaxTimeout)
+	if c.JobHandoff == 0 {
+		c.JobHandoff = DefaultJobHandoff
+	}
 	if c.WaitTimeout <= 0 {
 		c.WaitTimeout = time.Minute
 	}
@@ -551,7 +557,10 @@ func add[In any](r *registry, t *mcp.Tool, mutating bool, fn func(context.Contex
 			ctx, done, beginErr := r.cfg.Calls.begin(ctx)
 			defer done()
 			if beginErr != nil {
-				return nil, nil, beginErr
+				// Shutdown is permanent. The local handler will see the same
+				// refusal and record it without invoking the tool or worker.
+				_, err = handle(ctx, req, in, call)
+				return nil, nil, err
 			}
 			out, err = r.cfg.Forward(ctx, call)
 		} else {
