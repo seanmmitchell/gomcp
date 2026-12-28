@@ -150,15 +150,6 @@ func TestAuditCommandHostsAndEscapes(t *testing.T) {
 	}
 }
 
-// TestHelperServe runs the CLI for stdio integration tests.
-func TestHelperServe(t *testing.T) {
-	args := os.Getenv("GOMCP_TEST_HELPER_SERVE")
-	if args == "" {
-		return
-	}
-	os.Exit(run(context.Background(), strings.Split(args, "\n"), os.Stdout, os.Stderr))
-}
-
 // Killing the execution process interrupts its original receipt. The
 // transport stays up and can report the loss without resubmitting the wait.
 func TestKilledCallIsAudited(t *testing.T) {
