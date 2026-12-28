@@ -497,6 +497,9 @@ prunes completed calls older than 90 days at startup and then every six hours. I
 unfinished receipts. Use `0` or `none` to keep all records. Surrounding whitespace is ignored.
 On PostgreSQL, automatic pruning covers only the current host.
 
+When the audit store opens, gomcp also checks a limited batch of activity files
+for abandoned locks. Removing an abandoned file leaves its receipt available.
+
 <details>
 <summary>Audit privacy and storage failures</summary>
 

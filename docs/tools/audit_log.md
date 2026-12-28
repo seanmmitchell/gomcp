@@ -36,6 +36,10 @@ Its arguments and the SDK validation message are omitted. In stateful mode, the 
 includes the session ID only if the arguments contain one unambiguous, well-formed
 top-level `session` field.
 
+If a worker exits before recording a result, its unfinished receipt remains searchable
+even after the audit store removes the abandoned activity file. A late result can
+still complete the receipt.
+
 An unknown record ID, disallowed host, invalid cursor or unavailable text search produces an
 error. Servers without `bash` redact sensitive arguments, output and errors unless
 `--audit-log-details` is enabled. On a shared PostgreSQL store, queries (including ID

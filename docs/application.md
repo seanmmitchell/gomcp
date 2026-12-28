@@ -251,6 +251,12 @@ remain accessible through `job_list` using the same data directory.
 | Sessions | `<data-dir>/sessions`. Exported values can include credentials. Shell workspaces default to `~/gomcp-workspaces/<id>`. |
 | Audit database | SQLite at `<data-dir>/audit.db` by default. PostgreSQL can collect records from multiple hosts. Startup validates `--audit-retention` before opening the store. Empty, `0` and `none` retain completed records indefinitely. |
 
+Opening the store checks up to 256 entries in the private `active-calls` directory.
+Cleanup skips recent files, live or uncertain owners and files still locked by a worker.
+Both the call start and file modification must be at least a minute old. Workers use
+the persistent `.sweep` lock to coordinate file creation with cleanup. A later open can
+remove files left behind. Unfinished receipts remain available for result retries.
+
 The `gomcp audit` command validates `--since` before opening the database. With `--id`,
 the duration still has to be valid but does not filter the result.
 
