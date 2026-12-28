@@ -107,6 +107,13 @@ Keep a short schema change separate from a long index build. For a concurrent in
 plan for interrupted builds and invalid indexes before retrying. Document a maintenance
 window for any upgrade that blocks audit traffic. Preserve migrations that have shipped.
 
+## Archive contents
+
+`make dist` includes `THIRD_PARTY_NOTICES` alongside `LICENSE` in every ZIP and tarball.
+`scripts/notices.sh` uses the target platform to list linked modules and collects their
+license and notice files along with the Go toolchain license. Review notices when updating
+dependencies, especially for additional licenses embedded below module roots.
+
 ## Cutting a release
 
 Before opening the release PR, check the `go` directive in `go.mod` against Go security
