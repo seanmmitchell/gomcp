@@ -250,6 +250,8 @@ func TestHTTPResponseAfterReadTimeout(t *testing.T) {
 }
 
 func TestListenerWarning(t *testing.T) {
+	// HTTP accepts an omitted logger.
+	HTTPOptions{}.warnPlaintext(net.ParseIP("192.0.2.10"))
 	for _, tc := range []struct {
 		addr, cert string
 		warn       bool
