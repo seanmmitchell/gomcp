@@ -9,7 +9,14 @@ func TestMemoryAvailability(t *testing.T) {
 	for _, tc := range []struct {
 		value, want string
 		warn        bool
-	}{{"", "available unknown", false}, {"bad", "available unknown", false}, {"0 kB", "(0% free)", true}, {"500 kB", "(50% free)", false}} {
+	}{
+		{"", "available unknown", false},
+		{"bad", "available unknown", false},
+		{"0 kB", "(0% free)", true},
+		{"99 kB", "available of", true},
+		{"100 kB", "(10% free)", false},
+		{"500 kB", "(50% free)", false},
+	} {
 		mem := map[string]string{"MemTotal": "1000 kB"}
 		if tc.value != "" {
 			mem["MemAvailable"] = tc.value
