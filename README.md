@@ -605,6 +605,10 @@ and [systemd units](https://github.com/seanmmitchell/gomcp/tree/dev/deploy/syste
 Only the transport needs the HTTP token. `call-service` skips token file checks even when
 it shares `GOMCP_HTTP` with the transport. Stdio warns about HTTP-only TLS keys.
 
+Older environment files said every flag used the `GOMCP_` prefix. The installer
+keeps existing settings on upgrade. Replace `GOMCP_JOB_HANDOFF` with `JOB_HANDOFF`
+in those files. The server and call worker warn about the ignored name at startup.
+
 **Upgrading from a release without `--job-handoff`?** Let active calls and jobs
 finish before running the installer. It restarts the transport and keeps a running
 worker. Immediately after installation, run `sudo systemctl try-restart gomcp-calls.service`

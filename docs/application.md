@@ -46,6 +46,8 @@ and `gomcp tools` from running unless overridden by the corresponding command-li
 
 Serve flags override their environment variables, including `JOB_HANDOFF`. `gomcp serve -h` lists the flags,
 environment equivalents and defaults. Usage text omits bearer token and audit DSN values.
+If `GOMCP_JOB_HANDOFF` is present, `serve`, `call-service` and `tools` ignore it and
+warn on stderr even when `JOB_HANDOFF` or `--job-handoff` supplies the actual wait.
 
 Linux provides the full set of host inspections. Other
 platforms advertise the configured tools but may return a partial report, use a fallback helper,

@@ -215,12 +215,17 @@ func (s *state) checkEnv(fs *flag.FlagSet) error {
 	return nil
 }
 
-// envWarnings are the warnings about GOMCP_* booleans read as false (see
-// flagSet) whose flag was not given on the command line.
+// envWarnings reports ignored settings and malformed booleans whose
+// flags were not given on the command line.
 func (s *state) envWarnings(fs *flag.FlagSet) []string {
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 	var out []string
+	// Older gomcp.env headers said every serve flag used the prefix.
+	// This spelling is always ignored, even with an explicit override.
+	if _, present := os.LookupEnv("GOMCP_JOB_HANDOFF"); present {
+		out = append(out, "ignoring GOMCP_JOB_HANDOFF (use JOB_HANDOFF or --job-handoff)")
+	}
 	for _, f := range slices.Sorted(maps.Keys(s.envWarns)) {
 		if !set[f] {
 			out = append(out, s.envWarns[f])
