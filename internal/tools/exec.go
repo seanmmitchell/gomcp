@@ -210,7 +210,7 @@ func timeoutFor(sec int, def, max time.Duration) time.Duration {
 	d := def
 	if sec > 0 {
 		d = max
-		if int64(sec) < int64(max/time.Second) {
+		if int64(sec) <= int64(max/time.Second) {
 			d = time.Duration(sec) * time.Second
 		}
 	}
@@ -323,51 +323,60 @@ func pathErr(err error) error {
 	return err
 }
 
-// capWriter keeps the first and last max/2 bytes written to it and counts
+// capWriter splits the byte budget between the head and tail and counts
 // the rest, so huge command output never sits in memory.
 type capWriter struct {
-	half  int
-	head  []byte
-	tail  []byte
-	total int64
+	headMax, tailMax int
+	head             []byte
+	tail             []byte
+	total            int64
 }
 
 func newCapWriter(max int) *capWriter {
 	if max < 2 {
 		max = 2
 	}
-	return &capWriter{half: max / 2}
+	return &capWriter{headMax: max / 2, tailMax: max - max/2}
 }
 
 func (w *capWriter) Write(p []byte) (int, error) {
 	n := len(p)
 	w.total += int64(n)
-	if room := w.half - len(w.head); room > 0 {
+	if room := w.headMax - len(w.head); room > 0 {
 		k := min(room, len(p))
 		w.head = append(w.head, p[:k]...)
 		p = p[k:]
 	}
 	if len(p) > 0 {
 		w.tail = append(w.tail, p...)
-		if len(w.tail) > 2*w.half {
-			copy(w.tail, w.tail[len(w.tail)-w.half:])
-			w.tail = w.tail[:w.half]
+		if len(w.tail) > 2*w.tailMax {
+			// Remember the preceding byte to recognize a partial line
+			// if a foreground buffer becomes a searchable job log.
+			keep := w.tailMax + 1
+			copy(w.tail, w.tail[len(w.tail)-keep:])
+			w.tail = w.tail[:keep]
 		}
 	}
 	return n, nil
 }
 
 func (w *capWriter) String() string {
+	return strings.ToValidUTF8(w.raw(), "�")
+}
+
+func (w *capWriter) raw() string {
 	kept := int64(len(w.head) + len(w.tail))
-	if kept == w.total && len(w.tail) <= w.half {
-		return strings.ToValidUTF8(string(w.head)+string(w.tail), "�")
+	if kept == w.total && len(w.tail) <= w.tailMax {
+		return string(w.head) + string(w.tail)
 	}
 	tail := w.tail
-	if len(tail) > w.half {
-		tail = tail[len(tail)-w.half:]
+	// Once elision is necessary retain equal halves, as clip has always
+	// done. An odd extra byte above was needed only for an exact fit.
+	if len(tail) > w.headMax {
+		tail = tail[len(tail)-w.headMax:]
 	}
 	elided := w.total - int64(len(w.head)+len(tail))
-	return strings.ToValidUTF8(fmt.Sprintf("%s\n\n... [%d bytes elided] ...\n\n%s", w.head, elided, tail), "�")
+	return fmt.Sprintf("%s\n\n... [%d bytes elided] ...\n\n%s", w.head, elided, tail)
 }
 
 // clip shortens s to about max bytes by eliding the middle.

@@ -37,6 +37,9 @@ If a line exceeds the 1 MiB scanner limit, the rest of that file goes unsearched
 counts as skipped. An empty pattern, invalid regular expression or malformed glob fails the call.
 The summary reports when the output budget or match limit stops the search.
 
+On FreeBSD with private-state checks enabled, an unverifiable search root fails the call.
+An unverifiable subdirectory is skipped and counted as unreadable.
+
 With `background: true`, the initial result is a job ID. Read the completed report or diagnostic
 with [job_output](job_output.md).
 

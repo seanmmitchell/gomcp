@@ -219,7 +219,12 @@ func (w *walker) walk(dir walkDir, path string, depth int) error {
 		if depth == 0 {
 			return err
 		}
-		return nil // gomcp's state under another name: left out
+		// A lookup failure leaves the subtree unsearched. Only a confirmed
+		// alias of private state should be silently omitted.
+		if errors.Is(err, errUnverifiedPath) {
+			w.denied++
+		}
+		return nil
 	}
 	entries, err := f.ReadDir(-1)
 	if err != nil {

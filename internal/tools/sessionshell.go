@@ -75,7 +75,8 @@ import (
 //
 // Arguments: $1 session ID, $2 workspace, $3 private restore script, $4
 // start directory, $5 foreground output directory, $6 command, $7 job
-// handoff marker, $8 host OS, then the configured non-login shell argv.
+// handoff marker, $8 host OS, then the configured non-login shell argv
+// for a background launch or the restore marker for a foreground call.
 var sessionScript = oneLine(`
 GOMCP_SESSION=$1; GOMCP_WORKSPACE=$2; export GOMCP_SESSION GOMCP_WORKSPACE;
 __gomcp_e=$3; __gomcp_w=$4; __gomcp_d=$5; __gomcp_c=$6; __gomcp_ready=$7; __gomcp_os=$8; shift 8; __gomcp_saved=; __gomcp_b=; __gomcp_awk=; __gomcp_t=${BASH_VERSION:+1};
@@ -90,6 +91,7 @@ command . "$__gomcp_e" || { command printf '%s\n' "gomcp: could not restore the 
 if [ -n "$__gomcp_ready" ]; then : >"$__gomcp_ready" || exit 125;
 	if [ "$__gomcp_os" = windows ]; then while [ ! -s "$__gomcp_ready" ]; do command -p sleep 0.05 || exit 125; done; fi;
 	exec "$@" "$__gomcp_c" "$0"; fi;
+__gomcp_restored=$1; shift;
 if [ -n "$__gomcp_t" ] && command -v compgen >/dev/null 2>&1; then __gomcp_b=1;
 else __gomcp_awk=$(command -v awk 2>/dev/null || command -p -v awk 2>/dev/null); fi;
 __gomcp_dump() ( set +euxvaC -f; unset IFS; __gomcp_ok=; __gomcp_s=; __gomcp_a=' ';
@@ -108,7 +110,8 @@ __gomcp_dump() ( set +euxvaC -f; unset IFS; __gomcp_ok=; __gomcp_s=; __gomcp_a='
 __gomcp_save() { [ -z "$__gomcp_saved" ] || return 0; __gomcp_saved=1;
 	( set +euC; command umask 077; __gomcp_cwd >"$__gomcp_d/cwd"; __gomcp_dump >"$__gomcp_d/final"; : >"$__gomcp_d/done" ) || :; };
 __gomcp_ret() { return "$__gomcp_rc"; };
-{ __gomcp_cwd >"$__gomcp_d/cwd0"; __gomcp_dump >"$__gomcp_d/start"; : >"$__gomcp_d/restored"; } 2>/dev/null;
+{ __gomcp_cwd >"$__gomcp_d/cwd0"; __gomcp_dump >"$__gomcp_d/start"; } 2>/dev/null;
+: >"$__gomcp_restored" || exit 125;
 trap '{ __gomcp_save; } 2>/dev/null' EXIT;
 trap '{ __gomcp_save; } 2>/dev/null; trap - TERM; command kill -TERM "$$"' TERM;
 set --; eval "$__gomcp_c"; { __gomcp_rc=$?; [ -z "$__gomcp_t" ] || trap - ERR DEBUG RETURN; __gomcp_save; __gomcp_ret; } 2>/dev/null
@@ -165,6 +168,12 @@ func posixShell(shell []string) bool {
 	return command
 }
 
+// Session closure immediately erases calls/ and its environment snapshots.
+// Keep the empty readiness signal outside it until the active call returns.
+func (r *registry) restoredMarker(m sessionMeta, call string) string {
+	return r.sessions.path(m.ID, ".restored-"+filepath.Base(call))
+}
+
 // sessionArgv restores the snapshot in call before running the command.
 // A background shell signals ready once it has consumed that snapshot.
 func (r *registry) sessionArgv(m sessionMeta, command, dir, call, ready string) []string {
@@ -175,6 +184,8 @@ func (r *registry) sessionArgv(m sessionMeta, command, dir, call, ready string) 
 		command, filepath.ToSlash(ready), runtime.GOOS)
 	if ready != "" {
 		argv = append(argv, plainShell(shell)...)
+	} else {
+		argv = append(argv, filepath.ToSlash(r.restoredMarker(m, call)))
 	}
 	return argv
 }
@@ -299,9 +310,11 @@ func (r *registry) runInSession(ctx context.Context, m sessionMeta, in bashIn, t
 	}
 	argv := r.sessionArgv(m, in.Command, dir, out, "")
 	defer os.RemoveAll(out)
+	ready := r.restoredMarker(m, out)
+	defer os.Remove(ready)
 	// Every argument double-quoted on Windows (see quoteArgs).
 	opts := runOpts{Dir: dir, Timeout: timeout, Max: r.cfg.MaxOutput, Env: r.sessionEnv(m, dir),
-		QuoteArgs: true, ready: filepath.Join(out, "restored")}
+		QuoteArgs: true, ready: ready}
 	res, err = runner(ctx, opts, argv[0], argv[1:]...)
 	if res.job != nil {
 		// The shell has consumed the snapshot. A handed-off command never
