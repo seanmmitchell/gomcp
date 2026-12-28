@@ -15,6 +15,13 @@ account running gomcp determines which files, processes and services its clients
 | `gomcp audit` and `gomcp audit migrate` | Query recorded calls or create and upgrade the audit schema with the configured database credentials. |
 | `gomcp token` and `gomcp version` | Print a random 256-bit bearer token or the build version. |
 
+Stdio skips blank lines. Invalid JSON and nesting beyond 1,000 levels produce a `-32700`
+response with a null ID. An undecodable JSON-RPC envelope, an empty batch or duplicate
+call IDs within a batch produce a single `-32600` response with a null ID. The server
+discards the whole line and continues reading. Oversized frames, protocol violations
+such as batching after negotiating a version without batch support, and transport I/O
+errors can still terminate the connection.
+
 The HTTP listener accepts up to 400 open TCP connections per process, including connections
 in TLS negotiation, uploads and idle keep-alives. At capacity it closes each new socket
 before dispatching a request. In stateful mode, up to 40 concurrent HTTP tool calls can
