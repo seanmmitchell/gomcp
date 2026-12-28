@@ -219,7 +219,12 @@ func (w *walker) walk(dir walkDir, path string, depth int) error {
 		if depth == 0 {
 			return err
 		}
-		return nil // gomcp's state under another name: left out
+		// A lookup failure leaves the subtree unsearched. Only a confirmed
+		// alias of private state should be silently omitted.
+		if errors.Is(err, errUnverifiedPath) {
+			w.denied++
+		}
+		return nil
 	}
 	entries, err := f.ReadDir(-1)
 	if err != nil {
@@ -525,10 +530,7 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 	if cut > 0 {
 		summary += fmt.Sprintf(", %d read only to %s", cut, humanSize(maxSearchFileSize))
 	}
-	if denied > 0 {
-		summary += fmt.Sprintf(", %d unreadable directories", denied)
-	}
-	summary += ")"
+
 	switch {
 	case full:
 		summary = fmt.Sprintf("stopped at %d matches, when the output was full; narrow path, glob or pattern", matches)
@@ -538,6 +540,12 @@ func (r *registry) searchText(ctx context.Context, in searchIn) (string, error) 
 			hint = "narrow path, glob or pattern" // max_results is as high as it goes
 		}
 		summary = fmt.Sprintf("stopped at %d matches; %s", maxResults, hint)
+	}
+	if denied > 0 {
+		summary += fmt.Sprintf(", %d unreadable directories", denied)
+	}
+	if !errors.Is(err, errEnough) {
+		summary += ")"
 	}
 	return b.String() + "[" + summary + "]", nil
 }

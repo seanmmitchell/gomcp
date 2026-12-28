@@ -5,6 +5,7 @@ package tools
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -114,6 +115,45 @@ func signalGroup(pid int, sig string) error {
 		return syscall.Kill(pid, s)
 	}
 	return nil
+}
+
+// After the leader exits, a bare numeric group ID is insufficient to
+// authorize a peer signal. Record surviving members while the pipe is held.
+func drainIdentity(ctx context.Context, j jobMeta) []byte {
+	if !groupAlive(j.PID) || processAlive(j.PID) {
+		return nil
+	}
+	pids, err := groupMembers(ctx, j.PID)
+	if err != nil {
+		return nil
+	}
+	members := make(map[int]string)
+	for _, pid := range pids {
+		if id, ok := processStartID(pid); ok {
+			members[pid] = id
+		}
+	}
+	if len(members) == 0 {
+		return nil
+	}
+	data, _ := json.Marshal(members)
+	return data
+}
+
+func signalDrain(j jobMeta, proof []byte, sig string) error {
+	var members map[int]string
+	s, ok := signalNumbers[sig]
+	if ok && j.PID > 0 && !processAlive(j.PID) && json.Unmarshal(proof, &members) == nil {
+		for pid, start := range members {
+			if id, ok := processStartID(pid); ok && start == id {
+				if pgid, err := unix.Getpgid(pid); err == nil && pgid == j.PID {
+					// Never fall back to the reaped PID.
+					return syscall.Kill(-j.PID, s)
+				}
+			}
+		}
+	}
+	return errors.New("cannot verify the draining process group")
 }
 
 // groupAlive reports whether the process group pgid still has a member:

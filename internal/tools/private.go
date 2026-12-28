@@ -40,10 +40,10 @@ func (r *registry) private() privateState {
 	if r.cfg.DataDir != "" {
 		// The SQLite audit database gomcp keeps there by default is
 		// compared by identity too: a hard link, or /dev/fd/N on macOS,
-		// is another name for it. So is the jobs directory, which a bind
-		// mount can show by another name.
+		// is another name for it. The jobs and sessions directories
+		// can also appear under other names through bind mounts.
 		db := filepath.Join(r.cfg.DataDir, "audit.db")
-		paths = append(paths, filepath.Join(r.cfg.DataDir, "jobs"), db, db+"-wal", db+"-shm", db+"-journal")
+		paths = append(paths, filepath.Join(r.cfg.DataDir, "jobs"), filepath.Join(r.cfg.DataDir, "sessions"), db, db+"-wal", db+"-shm", db+"-journal")
 	}
 	var p privateState
 	for _, path := range paths {
@@ -63,6 +63,11 @@ func (r *registry) private() privateState {
 		}
 		if runtime.GOOS == "windows" && pp.info != nil && pp.info.IsDir() {
 			if f, err := os.Open(pp.path); err == nil {
+				// os.Stat can defer loading the file ID until SameFile.
+				// Snapshot the directory identity while its handle is open.
+				if info, err := f.Stat(); err == nil {
+					pp.info = info
+				}
 				pp.final, _ = openedPath(f)
 				f.Close()
 			}
@@ -130,11 +135,29 @@ func (p privateState) holds(q string) bool {
 	}
 }
 
+var errUnverifiedPath = errors.New("cannot verify opened path")
+
+// A variable so tests can simulate a failed FreeBSD lookup on other systems.
+var privateOpenedPath = func(f *os.File) (string, error) {
+	real, ok := openedPath(f)
+	return verifiedOpenedPath(f.Name(), real, ok, runtime.GOOS == "freebsd")
+}
+
+func verifiedOpenedPath(name, real string, ok, required bool) (string, error) {
+	if ok && filepath.IsAbs(real) {
+		return real, nil
+	}
+	if required {
+		return "", fmt.Errorf("%w for %s against private state", errUnverifiedPath, filepath.Clean(name))
+	}
+	return "", nil
+}
+
 // checkOpen refuses f, a file or directory a tool has just opened by the
 // name check let through, if it is gomcp's private state or lies in it: a
 // symlink along the name can have changed in between. It compares the
 // open file with the private paths, and checks the path the system gives
-// for it (on Linux, macOS and Windows), which finds a file inside the data
+// for it (on Linux, macOS, FreeBSD and Windows), which finds a file inside the data
 // directory as well.
 func (p privateState) checkOpen(f *os.File) error { return p.checkOpenIn(f, nil) }
 
@@ -157,9 +180,9 @@ func (p privateState) checkOpenIn(f *os.File, cleared map[string]bool) error {
 			return privateErr(name)
 		}
 	}
-	real, ok := openedPath(f)
-	if !ok || !filepath.IsAbs(real) {
-		return nil
+	real, err := privateOpenedPath(f)
+	if err != nil || real == "" {
+		return err
 	}
 	if cleared[filepath.Dir(real)] {
 		for _, s := range p {
