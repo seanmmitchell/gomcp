@@ -215,12 +215,17 @@ func (s *state) checkEnv(fs *flag.FlagSet) error {
 	return nil
 }
 
-// envWarnings are the warnings about GOMCP_* booleans read as false (see
-// flagSet) whose flag was not given on the command line.
+// envWarnings reports ignored settings and malformed booleans whose
+// flags were not given on the command line.
 func (s *state) envWarnings(fs *flag.FlagSet) []string {
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 	var out []string
+	// Older gomcp.env headers said every serve flag used the prefix.
+	// This spelling is always ignored, even with an explicit override.
+	if _, present := os.LookupEnv("GOMCP_JOB_HANDOFF"); present {
+		out = append(out, "ignoring GOMCP_JOB_HANDOFF (use JOB_HANDOFF or --job-handoff)")
+	}
 	for _, f := range slices.Sorted(maps.Keys(s.envWarns)) {
 		if !set[f] {
 			out = append(out, s.envWarns[f])
@@ -275,7 +280,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.token, "token", "GOMCP_TOKEN", "", "bearer token HTTP clients must send; prefer --token-file")
 	fs.Lookup("token").DefValue = "" // Keep the environment value out of usage text.
 	str(&o.tokenFile, "token-file", "GOMCP_TOKEN_FILE", "", "file holding the bearer token")
-	str(&o.allowedHosts, "allowed-hosts", "GOMCP_ALLOWED_HOSTS", "", "comma-separated Host header names to accept over HTTP (default: any)")
+	str(&o.allowedHosts, "allowed-hosts", "GOMCP_ALLOWED_HOSTS", "", "comma-separated HTTP Host and MCP Origin names (default: listener, machine and loopback names)")
 	str(&o.tlsCert, "tls-cert", "GOMCP_TLS_CERT", "", "TLS certificate file: serve HTTPS")
 	str(&o.tlsKey, "tls-key", "GOMCP_TLS_KEY", "", "TLS private key file")
 	str(&o.name, "name", "GOMCP_NAME", "gomcp", "server name reported to clients")
@@ -461,6 +466,10 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	if err := o.checkEnv(fs); err != nil {
 		return err
 	}
+	retention, retentionErr := parseRetention(o.auditRetain)
+	if retentionErr != nil {
+		return retentionErr
+	}
 	for _, w := range o.takeWaitTargets(givenFlags(fs)) {
 		o.waitWarns = append(o.waitWarns, w)
 	}
@@ -568,9 +577,7 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 	if store != nil {
 		defer store.Close()
 		cfg.Audit = store
-		if err := startRetention(ctx, store, o.auditRetain, log); err != nil {
-			return err
-		}
+		startRetention(ctx, store, retention, log)
 	}
 	// Drain local handlers and transport waiters before closing their audit
 	// connection. Accepted work has its own process and audit connection.

@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -245,6 +246,24 @@ func TestHTTPResponseAfterReadTimeout(t *testing.T) {
 				t.Fatalf("got %s %s, body %q, error %v", res.Proto, res.Status, b, err)
 			}
 		})
+	}
+}
+
+func TestListenerWarning(t *testing.T) {
+	// HTTP accepts an omitted logger.
+	HTTPOptions{}.warnPlaintext(net.ParseIP("192.0.2.10"))
+	for _, tc := range []struct {
+		addr, cert string
+		warn       bool
+	}{
+		{"127.0.0.1", "", false}, {"::1", "", false}, {"192.0.2.10", "", true}, {"::", "", true}, {"0.0.0.0", "", true}, {"192.0.2.10", "cert.pem", false},
+	} {
+		var log strings.Builder
+		o := HTTPOptions{Logger: slog.New(slog.NewTextHandler(&log, &slog.HandlerOptions{Level: slog.LevelWarn})), TLSCert: tc.cert}
+		o.warnPlaintext(net.ParseIP(tc.addr))
+		if strings.Contains(log.String(), "unencrypted") != tc.warn {
+			t.Errorf("%+v: %q", tc, log.String())
+		}
 	}
 }
 

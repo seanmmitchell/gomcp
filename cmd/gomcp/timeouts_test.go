@@ -16,6 +16,43 @@ func parseServeFlags(args ...string) (options, error) {
 	return o, o.checkEnv(fs)
 }
 
+func TestIgnoredHandoffEnv(t *testing.T) {
+	t.Setenv("JOB_HANDOFF", "8s")
+	if _, _, stderr := runArgs("tools"); strings.Contains(stderr, "GOMCP_JOB_HANDOFF") {
+		t.Fatalf("valid setting warned: %s", stderr)
+	}
+	for _, tc := range []struct {
+		ignored string
+		env     string
+		args    []string
+		want    time.Duration
+	}{
+		{"10s", "", nil, 15 * time.Second},
+		{"", "8s", nil, 8 * time.Second},
+		{"ignored-value", "8s", nil, 8 * time.Second},
+		{"10s", "8s", []string{"--job-handoff=12s"}, 12 * time.Second},
+	} {
+		t.Setenv("GOMCP_JOB_HANDOFF", tc.ignored)
+		t.Setenv("JOB_HANDOFF", tc.env)
+		o, err := parseServeFlags(tc.args...)
+		if err != nil || o.jobHandoff != tc.want {
+			t.Fatalf("JOB_HANDOFF=%q, flags %v: got %v, %v", tc.env, tc.args, o.jobHandoff, err)
+		}
+		for _, cmd := range []string{"serve", "call-service", "tools"} {
+			args := []string{cmd}
+			if cmd != "tools" {
+				args = append(args, "--mode=invalid") // stop after logging, before serving
+			}
+			_, _, stderr := runArgs(append(args, tc.args...)...)
+			if strings.Count(stderr, "GOMCP_JOB_HANDOFF") != 1 ||
+				!strings.Contains(stderr, "use JOB_HANDOFF or --job-handoff") ||
+				(tc.ignored != "" && strings.Contains(stderr, tc.ignored)) {
+				t.Errorf("%v: unexpected warning: %s", args, stderr)
+			}
+		}
+	}
+}
+
 func TestTimeoutFlags(t *testing.T) {
 	t.Setenv("JOB_HANDOFF", "")
 	o, err := parseServeFlags()

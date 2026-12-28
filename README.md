@@ -19,6 +19,13 @@ for the **host running gomcp**. Releases cover Linux (amd64, arm64, armv7, 386),
 Windows (amd64, arm64), and FreeBSD (amd64). Linux supports the full tool set. On other systems
 the shell and file tools work, while host inspection depends on the utilities available.
 
+For releases built with provenance attestations, verify the downloaded archive before
+extracting it. Replace `ARCHIVE` with the path to your ZIP or tarball.
+
+```sh
+gh attestation verify ARCHIVE --repo seanmmitchell/gomcp
+```
+
 To install the latest tagged release with Go, run
 `go install github.com/seanmmitchell/gomcp/cmd/gomcp@latest`. This README describes the
 code in its checkout. If you installed a release, use the README at its tag and run
@@ -26,6 +33,10 @@ code in its checkout. If you installed a release, use the README at its tag and 
 `make build`. The binary is `bin/gomcp`.
 
 ## Connect a client
+
+Stdio accepts one JSON message per line. Malformed JSON or nesting beyond 1,000 levels
+produces a parse error (`-32700`). An undecodable JSON-RPC envelope returns an invalid
+request error (`-32600`). The next line can continue the session.
 
 ### Claude Code over SSH
 
@@ -38,6 +49,15 @@ claude mcp add my-vm -- ssh -T -o BatchMode=yes my-vm ./gomcp
 ```
 
 ### Open WebUI or another HTTP client
+
+HTTP defaults to the listen host, the machine hostname and loopback names. For IP addresses,
+the Host header can use either the configured or canonical spelling. A scoped IPv6 URL
+uses `%25` before the interface zone. Clients can omit that zone from the Host header.
+A wildcard bind includes local interface addresses. Set `--allowed-hosts` to replace this list, including
+any DNS aliases or browser origins you intend to use. Supply hostnames without schemes.
+On `/mcp`, an HTTP or HTTPS Origin must have a listed hostname when present.
+Origin comparisons ignore one trailing DNS dot and accept an optional port from 0 to 65535.
+The SDK also enforces a loopback Host on loopback connections.
 
 On a Linux host with systemd, run the installer from the extracted release directory. Replace
 `localadmin` with the service account, `192.0.2.10` with the server's address and `192.0.2.20`
@@ -99,6 +119,9 @@ sockets section. A successful fallback still supplies the listing.
 | [`network_info`](docs/tools/network_info.md) | Network view of this host: interfaces with their addresses, MAC and MTU, routes, DNS resolvers, and listening sockets with their processes (ss), or all connections. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `sockets`, `title`, `background`, `background_on_timeout`, `timeout` |
 | [`list_packages`](docs/tools/list_packages.md) | List installed packages and their versions from the system package manager (dpkg, rpm, pacman, apk or Homebrew, whichever is present). Filter by name to check whether a tool is installed. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. | `filter`, `limit`, `title`, `background`, `background_on_timeout`, `timeout` |
 
+If `systemctl show` exceeds the output limit, `service_status` returns an error. Narrow
+the unit glob or raise `--max-output` to retrieve complete properties.
+
 With `journal` and `grep`, exit status 1 from `journalctl` succeeds only for empty output
 or the standard `-- No entries --` marker. Other diagnostics return a tool error.
 
@@ -109,6 +132,9 @@ directory of a shell-enabled session. On Windows the file tools accept local pat
 
 For small output budgets, `read_file` reserves at most half for the footer. Large line
 limits can extend through the end of the file.
+
+Before appending, `write_file` checks that the opened file still matches the resolved
+target. If they differ, it refuses the append.
 
 File tools run with the service account's permissions. On Unix, use `sudo -n` through `bash`
 to inspect a root-only file. For repeated searches or paged reads, the service account can
@@ -142,6 +168,10 @@ before repeating a write or append. `edit_file` checks for concurrent changes be
 Kernel files and FUSE mounts that refuse in-place writes can require truncation, so a failed
 write can leave a short file. On macOS and FreeBSD the FUSE fallback requires `bash` to be enabled.
 On Linux a write may wait for an NFS or SMB lease holder to release the file.
+
+FreeBSD requires kernel support for `F_KINFO` when private-state checks apply. File tools
+refuse an opened path they cannot verify in that mode. Recursive searches count
+unverified subdirectories as unreadable in their summaries.
 
 Windows file tools reject UNC shares, mapped network drives, device paths and links or junctions
 to nonlocal volumes. A target can change between a path check and the open. The shell uses the
@@ -344,6 +374,9 @@ credentials out of titles. In Open WebUI's Native mode, admins can also enable *
 Features → Tool Call Labels** for model-generated captions on collapsed calls.
 [Open WebUI configuration](https://docs.openwebui.com/reference/env-configuration/#enable_tool_call_labels)
 
+For tmux jobs, `job_input` sends long text in UTF-8 chunks before Enter and named keys.
+If a later chunk fails, earlier text may already have reached the job.
+
 On Unix, shell jobs use tmux when available unless the pipe backend is selected. Windows uses
 the pipe backend. For tmux jobs, run the attach command shown by `job_list` as the service
 user. For example, `tmux -L gomcp attach -t '=gomcp-3'` attaches to job 3 on the default socket.
@@ -391,6 +424,9 @@ A foreground wait that hands off can extend up to `--wait-max-timeout`. An inlin
 `wait_for` on a job ID alone can observe completion with `job_output` disabled. External helpers
 retain their own time limits.
 
+A background pipe job can appear as finishing while its owner records the exit code.
+Other processes retain the job during that interval.
+
 ### Recovering after an MCP server restart
 
 With auditing enabled, a call accepted by the execution worker can finish after a transport
@@ -419,6 +455,7 @@ input. See [systemd installation and upgrades](#systemd-installation-and-upgrade
 
 gomcp records each tool call's host, client, arguments and start time, then adds the outcome,
 duration and up to 65,536 bytes of output. SQLite is the default at `<data-dir>/audit.db`.
+SQLite requires a plain path. URI query options, `file:` and `:memory:` are unsupported.
 Use `audit_log` from MCP or run the CLI as the service user with the server's audit settings.
 
 ```sh
@@ -437,11 +474,15 @@ The MCP tool searches the last seven days by default. It returns 50 matches per 
 without a result shows `RUNNING` while its execution process is alive, `INTERRUPTED` when it
 has exited, or `UNFINISHED` when gomcp cannot determine its state.
 
+With auditing enabled, gomcp records calls refused during shutdown even when the tool
+would normally run in the call worker.
+
 The server must open its configured audit database to start. Once running, it records calls on
 a best-effort basis by default. Set `--audit-required` to refuse calls whose start cannot be
 recorded. The `audit_log` tool remains available to inspect the database. `--audit-retention 90d`
 prunes completed calls older than 90 days at startup and then every six hours. It keeps
-unfinished receipts. On PostgreSQL, automatic pruning covers only the current host.
+unfinished receipts. Use `0` or `none` to keep all records. Surrounding whitespace is ignored.
+On PostgreSQL, automatic pruning covers only the current host.
 
 <details>
 <summary>Audit privacy and storage failures</summary>
@@ -591,11 +632,25 @@ corresponding `token` or `audit-dsn` credential from systemd. For `gomcp audit` 
 
 ### Systemd installation and upgrades
 
+Use brackets for IPv6 listen addresses, for example `--listen '[::1]:8765'`.
+The same rule applies to `GOMCP_HTTP` in a retained environment file.
+
+For HTTPS, pass both `--tls-cert /etc/gomcp/tls.crt` and `--tls-key /etc/gomcp/tls.key`
+to the installer. Use absolute paths without spaces and give the service account read
+access. For an existing installation, edit `GOMCP_TLS_CERT` and `GOMCP_TLS_KEY` in the
+kept environment file. Installer flags must match retained paths exactly, including
+interior spaces or quotes. Alternatively, terminate TLS at a reverse proxy and bind gomcp
+to loopback. The `--allow` firewall limits connections but leaves HTTP traffic unencrypted.
+
 Edit `/etc/gomcp/gomcp.env` to configure an installed service. Unix release archives include
 the [example environment file](https://github.com/seanmmitchell/gomcp/blob/dev/deploy/systemd/gomcp.env.example)
 and [systemd units](https://github.com/seanmmitchell/gomcp/tree/dev/deploy/systemd) under `deploy/systemd/`.
 Only the transport needs the HTTP token. `call-service` skips token file checks even when
 it shares `GOMCP_HTTP` with the transport. Stdio warns about HTTP-only TLS keys.
+
+Older environment files said every flag used the `GOMCP_` prefix. The installer
+keeps existing settings on upgrade. Replace `GOMCP_JOB_HANDOFF` with `JOB_HANDOFF`
+in those files. The server and call worker warn about the ignored name at startup.
 
 **Upgrading from a release without `--job-handoff`?** Let active calls and jobs
 finish before running the installer. It restarts the transport and keeps a running

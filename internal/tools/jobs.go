@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gofrs/flock"
 )
@@ -321,10 +322,8 @@ func (m *jobManager) allocate(session string) (int, error) {
 		}
 		// Write and rename, so another process never reads a torn file.
 		tmp := filepath.Join(m.dir, fmt.Sprintf("next.%d.tmp", id))
-		if err := os.WriteFile(tmp, []byte(strconv.Itoa(id+1)), 0o600); err == nil {
-			if os.Rename(tmp, filepath.Join(m.dir, "next")) != nil {
-				_ = os.Remove(tmp)
-			}
+		if err := os.WriteFile(tmp, []byte(strconv.Itoa(id+1)), 0o600); err != nil || os.Rename(tmp, filepath.Join(m.dir, "next")) != nil {
+			_ = os.Remove(tmp)
 		}
 		return id, nil
 	}
@@ -558,10 +557,18 @@ func (m *jobManager) startPipe(j *jobMeta) error {
 		cmd.Env = append(cmd.Environ(), j.vars...)
 	}
 	setProcessGroup(cmd)
-	p, err := start(cmd, logf)
-	if err != nil {
+	// A different process can observe the process exit before trackPipe
+	// publishes its result. Keep the job in the finishing state until then.
+	publishing := flock.New(m.path(j.ID, ".reap"))
+	if err := publishing.Lock(); err != nil {
 		return err
 	}
+	p, err := start(cmd, logf)
+	if err != nil {
+		_ = publishing.Close()
+		return err
+	}
+	p.published = func() { _ = publishing.Close() }
 	j.PID = p.pid
 	reaped := make(chan struct{})
 	if p.finishStartup != nil {
@@ -1221,6 +1228,25 @@ func readOpen(f *os.File, offset, limit int64) ([]byte, int64, int64, error) {
 // tmuxKey accepts tmux key names: C-c, M-x, Enter, Escape, Up, F1, ...
 var tmuxKey = regexp.MustCompile(`^([CMS]-)*[A-Za-z0-9]+$|^[[:punct:]]$`)
 
+// tmux packs each send-keys command into a bounded protocol message.
+func sendTmuxText(text string, send func(string) error) error {
+	const chunk = 4096
+	for len(text) > 0 {
+		n := min(chunk, len(text))
+		for n > 0 && n < len(text) && !utf8.RuneStart(text[n]) {
+			n--
+		}
+		if n == 0 {
+			return errors.New("invalid UTF-8 in job input")
+		}
+		if err := send(tmuxArg(text[:n])); err != nil {
+			return err
+		}
+		text = text[n:]
+	}
+	return nil
+}
+
 // input types text into the job, optionally followed by Enter, then keys.
 func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bool, keys []string) error {
 	for _, k := range keys {
@@ -1235,10 +1261,11 @@ func (m *jobManager) input(ctx context.Context, j jobMeta, text string, enter bo
 		return fmt.Errorf("job %d is not running (%s)", j.ID, st.Text)
 	}
 	if j.Backend == "tmux" {
-		if text != "" {
-			if _, err := m.tmuxCmd(ctx, j, "send-keys", "-t", j.paneTarget(), "-l", "--", tmuxArg(text)); err != nil {
-				return err
-			}
+		if err := sendTmuxText(text, func(arg string) error {
+			_, err := m.tmuxCmd(ctx, j, "send-keys", "-t", j.paneTarget(), "-l", "--", arg)
+			return err
+		}); err != nil {
+			return err
 		}
 		if enter {
 			if _, err := m.tmuxCmd(ctx, j, "send-keys", "-t", j.paneTarget(), "Enter"); err != nil {
@@ -1460,7 +1487,7 @@ func (m *jobManager) removeFiles(id int) {
 	// writeAtomic's temporary files, left by a gomcp that died mid-write.
 	entries, _ := os.ReadDir(m.dir)
 	for _, e := range entries {
-		if tmp, _ := filepath.Match(strconv.Itoa(id)+".read.*.tmp", e.Name()); tmp {
+		if tmp, _ := filepath.Match(strconv.Itoa(id)+".*.tmp", e.Name()); tmp {
 			_ = os.Remove(filepath.Join(m.dir, e.Name()))
 		}
 	}

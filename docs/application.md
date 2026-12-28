@@ -15,6 +15,13 @@ account running gomcp determines which files, processes and services its clients
 | `gomcp audit` and `gomcp audit migrate` | Query recorded calls or create and upgrade the audit schema with the configured database credentials. |
 | `gomcp token` and `gomcp version` | Print a random 256-bit bearer token or the build version. |
 
+Stdio skips blank lines. Invalid JSON and nesting beyond 1,000 levels produce a `-32700`
+response with a null ID. An undecodable JSON-RPC envelope, an empty batch or duplicate
+call IDs within a batch produce a single `-32600` response with a null ID. The server
+discards the whole line and continues reading. Oversized frames, protocol violations
+such as batching after negotiating a version without batch support, and transport I/O
+errors can still terminate the connection.
+
 The HTTP listener accepts up to 400 open TCP connections per process, including connections
 in TLS negotiation, uploads and idle keep-alives. At capacity it closes each new socket
 before dispatching a request. In stateful mode, up to 40 concurrent HTTP tool calls can
@@ -34,11 +41,25 @@ Sessionless requests and stdio calls do not consume this per-session allowance.
 
 All three HTTP settings require positive values.
 
+The default HTTP list contains the bind host (local interface addresses for wildcard binds),
+machine hostname, `localhost`, `127.0.0.1` and `::1`. Explicit `--allowed-hosts` replaces it.
+For a concrete IP bind, both configured and canonical IP forms are allowed.
+The logged URL escapes an IPv6 interface zone separator as `%25`. The Host header can
+omit the zone used for binding.
+On `/mcp`, a present Origin must be one HTTP or HTTPS origin with a listed hostname.
+Origin matching ignores one trailing DNS dot. An explicit port must be an integer from 0 to 65535.
+A disallowed Origin returns 403 before bearer authentication. Clients may omit Origin.
+
 Malformed nonempty `GOMCP_MAX_OUTPUT` or `GOMCP_AUDIT_OUTPUT` values prevent startup
 and `gomcp tools` from running unless overridden by the corresponding command-line flag.
 
 Serve flags override their environment variables, including `JOB_HANDOFF`. `gomcp serve -h` lists the flags,
 environment equivalents and defaults. Usage text omits bearer token and audit DSN values.
+If `GOMCP_JOB_HANDOFF` is present, `serve`, `call-service` and `tools` ignore it and
+warn on stderr even when `JOB_HANDOFF` or `--job-handoff` supplies the actual wait.
+
+If `systemctl show` exceeds the output limit, `service_status` returns an error. Narrow
+the unit glob or raise `--max-output` to retrieve complete properties.
 
 Linux provides the full set of host inspections. Other
 platforms advertise the configured tools but may return a partial report, use a fallback helper,
@@ -46,6 +67,14 @@ or report an unsupported operation. [Installation and configuration](../README.m
 
 `call-service` ignores HTTP bearer credentials. Stdio warns about HTTP-only settings,
 including a TLS key supplied on its own.
+
+Use brackets for IPv6 listen addresses, for example `--listen '[::1]:8765'`.
+The same rule applies to `GOMCP_HTTP` in a retained environment file.
+
+A non-loopback HTTP listener logs a warning when serving without TLS. The installer accepts
+`--tls-cert` and `--tls-key` together and displays an HTTPS endpoint when the effective
+environment file specifies TLS. When comparing supplied paths to retained settings,
+the installer preserves spaces and quotes inside the paths.
 
 On systemd 247 and later, `deploy/install.sh` enables the `audit-dsn` credential in both the
 transport and call-worker units when `/etc/gomcp/audit-dsn` exists. It regenerates these units
@@ -117,9 +146,16 @@ account through logs, process listings and readable files.
 
 ## Sessions and path resolution
 
+On FreeBSD, private-state checks require the kernel to identify the opened path with
+`F_KINFO`. An unverifiable starting path fails the call. Recursive searches skip an
+unverifiable subdirectory and count it as unreadable.
+
 Stateless calls start independent shells. The file tools expand `~` and resolve relative paths
 against the service user's home directory. Windows file tools accept local paths and refuse
 network shares, mapped network drives and device paths.
+
+Before appending, `write_file` checks that the opened file still matches the resolved
+target. If they differ, it refuses the append.
 
 In `--mode stateful`, [session_start](tools/session_start.md) allocates an ID. It is required
 on subsequent calls except for `guest_health`, `session_start` and `session_list`. With shell
@@ -175,6 +211,12 @@ off. Full launch replies, the [job list](tools/job_list.md) and output headers s
 Compact replies prioritize job IDs, status and read timeouts.
 Clients can repeat it alongside the job ID so a pending read identifies the work.
 
+A background pipe job can appear as finishing while its owner records the exit code.
+Other processes retain the job during that interval.
+
+For tmux jobs, `job_input` sends long text in UTF-8 chunks before Enter and named keys.
+If a later chunk fails, earlier text may already have reached the job.
+
 Use [job_output](tools/job_output.md) to collect results, [job_input](tools/job_input.md) for
 interactive input and [job_kill](tools/job_kill.md) to signal a job. Immediate background jobs
 have a seven-day runtime limit by default. A `wait_for` started this way still times out after one minute
@@ -195,18 +237,22 @@ remain accessible through `job_list` using the same data directory.
 | --- | --- |
 | Jobs and output | `<data-dir>/jobs`. At job launch, gomcp prunes older records beyond the most recent 50 confirmed finished jobs. Jobs of unknown state are retained. |
 | Sessions | `<data-dir>/sessions`. Exported values can include credentials. Shell workspaces default to `~/gomcp-workspaces/<id>`. |
-| Audit database | SQLite at `<data-dir>/audit.db` by default. PostgreSQL can collect records from multiple hosts. Set `--audit-db postgres` for PostgreSQL connection strings. Completed records are retained unless a retention period is configured. |
+| Audit database | SQLite at `<data-dir>/audit.db` by default. PostgreSQL can collect records from multiple hosts. Startup validates `--audit-retention` before opening the store. Empty, `0` and `none` retain completed records indefinitely. |
 
-SQLite rejects PostgreSQL URLs, recognized PostgreSQL and pgx connection
-keywords (including `sslpassword` and `statement_cache_capacity`) and multiple
-space-separated assignments. Use an explicit path such as `./host=local.db`
-for a filename that resembles a connection string.
+Set `--audit-db postgres` for PostgreSQL connection strings. SQLite rejects PostgreSQL
+URLs, recognized PostgreSQL and pgx connection keywords (including `sslpassword` and
+`statement_cache_capacity`) and multiple space-separated assignments. Use an explicit
+path such as `./host=local.db` for a filename that resembles a connection string.
 
 The `gomcp audit` command validates `--since` before opening the database. With `--id`,
 the duration still has to be valid but does not filter the result.
 
+With auditing enabled, gomcp records calls refused during shutdown even when the tool
+would normally run in the call worker.
+
 An audit receipt records a call's start, identity and arguments, then its outcome, duration and
 retained output. A record without a result can appear as `RUNNING`, `INTERRUPTED` or `UNFINISHED`.
+SQLite requires a plain path. URI query options, `file:` and `:memory:` are unsupported.
 Startup requires the configured audit database to open successfully. After startup, call recording
 is best effort by default. With `--audit-required`, gomcp refuses a call whose start cannot be
 recorded. `audit_log` remains available and is itself recorded at completion. Combining
