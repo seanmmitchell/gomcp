@@ -178,6 +178,9 @@ off. Full launch replies, the [job list](tools/job_list.md) and output headers s
 Compact replies prioritize job IDs, status and read timeouts.
 Clients can repeat it alongside the job ID so a pending read identifies the work.
 
+A background pipe job can appear as finishing while its owner records the exit code.
+Other processes retain the job during that interval.
+
 Use [job_output](tools/job_output.md) to collect results, [job_input](tools/job_input.md) for
 interactive input and [job_kill](tools/job_kill.md) to signal a job. Immediate background jobs
 have a seven-day runtime limit by default. A `wait_for` started this way still times out after one minute

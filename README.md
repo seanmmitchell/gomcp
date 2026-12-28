@@ -394,6 +394,9 @@ A foreground wait that hands off can extend up to `--wait-max-timeout`. An inlin
 `wait_for` on a job ID alone can observe completion with `job_output` disabled. External helpers
 retain their own time limits.
 
+A background pipe job can appear as finishing while its owner records the exit code.
+Other processes retain the job during that interval.
+
 ### Recovering after an MCP server restart
 
 With auditing enabled, a call accepted by the execution worker can finish after a transport
