@@ -192,6 +192,10 @@ func cmdAudit(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 	if s.auditOff() {
 		return errors.New("the audit log is off (--audit-db)")
 	}
+	d, err := tools.ParseSince(since)
+	if err != nil {
+		return err
+	}
 	if s.defaultAuditDB() {
 		if err := s.checkDataDir(fs); err != nil {
 			return err
@@ -208,10 +212,6 @@ func cmdAudit(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 
 	q := tools.AuditQuery{ID: id, Tool: tool, Host: host, AgentSession: session, Failed: failed, Contains: grep, Limit: limit}
 	if id == 0 {
-		d, err := tools.ParseSince(since)
-		if err != nil {
-			return err
-		}
 		q.Since = time.Now().Add(-d)
 	}
 	recs, err := st.Query(ctx, q)

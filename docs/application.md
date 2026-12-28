@@ -11,7 +11,7 @@ account running gomcp determines which files, processes and services its clients
 | `gomcp` or `gomcp serve` | Serves MCP on stdin and stdout by default. Diagnostics go to stderr. An SSH client can launch one instance per connection. |
 | `gomcp serve --http <address>` | Serves stateless streamable HTTP at `/mcp`. Requests need `Authorization: Bearer <token>`. The bearer check returns HTTP 401 for missing or incorrect credentials. On connections to a loopback address, the MCP SDK also requires a loopback Host header and returns HTTP 403 otherwise. The request read timeout defaults to five minutes. The server sets the header timeout to the shorter of 10 seconds and the configured request read timeout. Tool execution has a separate deadline. TLS requires both `--tls-cert` and `--tls-key`. |
 | `GET /healthz` | On the HTTP listener, returns `ok` followed by a newline without bearer authentication. A configured Host allow-list applies before authentication on both endpoints. It compares hostnames case-insensitively, ignores ports and returns HTTP 403 for a disallowed host. |
-| `gomcp tools` | Lists tool names and whether the supplied configuration enables them. |
+| `gomcp tools` | Lists tool names and whether the supplied configuration enables them. Unexpected positional arguments return exit status 2. |
 | `gomcp audit` and `gomcp audit migrate` | Query recorded calls or create and upgrade the audit schema with the configured database credentials. |
 | `gomcp token` and `gomcp version` | Print a random 256-bit bearer token or the build version. |
 
@@ -37,10 +37,18 @@ Sessionless requests and stdio calls do not consume this per-session allowance.
 
 All three HTTP settings require positive values.
 
+Malformed nonempty `GOMCP_MAX_OUTPUT` or `GOMCP_AUDIT_OUTPUT` values prevent startup
+and `gomcp tools` from running unless overridden by the corresponding command-line flag.
+
 Serve flags override their environment variables, including `JOB_HANDOFF`. `gomcp serve -h` lists the flags,
-environment equivalents and defaults. Linux provides the full set of host inspections. Other
+environment equivalents and defaults. Usage text omits bearer token and audit DSN values.
+
+Linux provides the full set of host inspections. Other
 platforms advertise the configured tools but may return a partial report, use a fallback helper,
 or report an unsupported operation. [Installation and configuration](../README.md#configuration)
+
+`call-service` ignores HTTP bearer credentials. Stdio warns about HTTP-only settings,
+including a TLS key supplied on its own.
 
 On systemd 247 and later, `deploy/install.sh` enables the `audit-dsn` credential in both the
 transport and call-worker units when `/etc/gomcp/audit-dsn` exists. It regenerates these units
@@ -80,6 +88,9 @@ when required by the stateful schema. The default output budget is 100,000 bytes
 retain the beginning and end with an omission marker between them, so the returned text can
 exceed the budget. Individual tools document their limits and cursors.
 
+For small output budgets, `read_file` reserves at most half for the footer. Large line
+limits can extend through the end of the file.
+
 Directory listings, file metadata and search result paths display control characters as escapes
 such as `\n` for a newline and `\t` for a tab. The job list uses the same convention for
 working directories and commands.
@@ -95,7 +106,10 @@ sudo. A client that can reach a shell-enabled server can act as that OS user.
 | `--read-only` | Removes `bash`, `job_*`, `write_file`, `edit_file` and `session_close`. Read-only tools advertise `readOnlyHint`. |
 | `--disable <names>` | Omits named tools. Disabling `bash` also removes all four job tools. Stateful mode requires its session-management tools and rejects attempts to disable them individually with this flag. |
 | `--audit-db off` | Removes `audit_log` and disables receipts. With Bash enabled, a private worker owns jobs across stdio disconnects. |
-| `--wait-mode`, `--wait-targets` | Port and URL waits default to this host (`local`). Use `allow` to add destinations, `block` to exclude addresses or ranges, or `open` to permit any destination. The policy also applies on redirects. [Network policy](tools/wait_for.md#network-policy) |
+| `--wait-mode`, `--wait-targets` | Port and URL waits default to this host (`local`). Use `allow` to add destinations, `block` to exclude addresses or ranges, or `open` to permit any destination. IPv4-mapped IPv6 CIDRs require a prefix of at least `/96`. The policy also applies on redirects. [Network policy](tools/wait_for.md#network-policy) |
+
+When socket helpers are installed but fail, `network_info` includes a diagnostic in the
+sockets section. A successful fallback still supplies the listing.
 
 The HTTP token grants access to all tools exposed by that instance. Sessions and job IDs are
 shared within a server's state, so clients that need different privileges require separate OS
@@ -186,6 +200,9 @@ remain accessible through `job_list` using the same data directory.
 | Jobs and output | `<data-dir>/jobs`. At job launch, gomcp prunes older records beyond the most recent 50 confirmed finished jobs. Jobs of unknown state are retained. |
 | Sessions | `<data-dir>/sessions`. Exported values can include credentials. Shell workspaces default to `~/gomcp-workspaces/<id>`. |
 | Audit database | SQLite at `<data-dir>/audit.db` by default. PostgreSQL can collect records from multiple hosts. Completed records are retained unless a retention period is configured. |
+
+The `gomcp audit` command validates `--since` before opening the database. With `--id`,
+the duration still has to be valid but does not filter the result.
 
 An audit receipt records a call's start, identity and arguments, then its outcome, duration and
 retained output. A record without a result can appear as `RUNNING`, `INTERRUPTED` or `UNFINISHED`.

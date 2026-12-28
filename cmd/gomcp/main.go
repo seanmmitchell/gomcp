@@ -253,6 +253,7 @@ func addStateFlags(fs *flag.FlagSet, s *state) {
 	str(&s.dataDir, "data-dir", "GOMCP_DATA_DIR", defaultDataDir(), "directory for background jobs and the SQLite audit database")
 	str(&s.auditDB, "audit-db", "GOMCP_AUDIT_DB", "sqlite", "audit database: sqlite, postgres or off")
 	str(&s.auditDSN, "audit-dsn", "GOMCP_AUDIT_DSN", "", "SQLite file (default <data-dir>/audit.db) or PostgreSQL URL; prefer --audit-dsn-file for passwords")
+	fs.Lookup("audit-dsn").DefValue = "" // Keep the environment value out of usage text.
 	str(&s.auditDSNFile, "audit-dsn-file", "GOMCP_AUDIT_DSN_FILE", "", "file holding the audit DSN")
 	// false protects the schema, so another value is an error (checkEnv):
 	// a typo must not migrate with a role meant only to use it.
@@ -272,6 +273,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	}
 	str(&o.http, "http", "GOMCP_HTTP", "", "serve streamable HTTP on this address, e.g. 10.0.0.5:8765 (default: stdio)")
 	str(&o.token, "token", "GOMCP_TOKEN", "", "bearer token HTTP clients must send; prefer --token-file")
+	fs.Lookup("token").DefValue = "" // Keep the environment value out of usage text.
 	str(&o.tokenFile, "token-file", "GOMCP_TOKEN_FILE", "", "file holding the bearer token")
 	str(&o.allowedHosts, "allowed-hosts", "GOMCP_ALLOWED_HOSTS", "", "comma-separated Host header names to accept over HTTP (default: any)")
 	str(&o.tlsCert, "tls-cert", "GOMCP_TLS_CERT", "", "TLS certificate file: serve HTTPS")
@@ -291,8 +293,8 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.tmuxSocket, "tmux-socket", "GOMCP_TMUX_SOCKET", "gomcp", "tmux server name (tmux -L) background jobs run on")
 	str(&o.jobBackend, "job-backend", "GOMCP_JOB_BACKEND", "auto", "background jobs run in tmux (attachable, interactive), as plain processes (pipe), or auto: tmux when installed")
 	str(&o.auditRetain, "audit-retention", "GOMCP_AUDIT_RETENTION", "", "delete audit records older than this, e.g. 90d (default: keep all)")
-	fs.IntVar(&o.auditOutput, "audit-output", envInt("GOMCP_AUDIT_OUTPUT", 65536), "most bytes of each call's output to keep in the audit log; 0 keeps none (GOMCP_AUDIT_OUTPUT)")
 	addStateFlags(fs, &o.state)
+	fs.IntVar(&o.auditOutput, "audit-output", o.envInt("audit-output", "GOMCP_AUDIT_OUTPUT", 65536), "most bytes of each call's output to keep in the audit log; 0 keeps none (GOMCP_AUDIT_OUTPUT)")
 	// A GOMCP_* boolean that is neither true nor false (systemd keeps a
 	// comment after a value as part of it) is an error (checkEnv) when the
 	// flag turns on a protection: a typo must not leave --read-only or
@@ -315,7 +317,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	boolean(&o.auditRequired, "audit-required", "GOMCP_AUDIT_REQUIRED", true, "refuse every tool call but audit_log (which only reads the log) whose start cannot be recorded in the audit log, instead of running it unrecorded")
 	boolean(&o.auditAllHosts, "audit-log-all-hosts", "GOMCP_AUDIT_LOG_ALL_HOSTS", false, "let audit_log show the calls of every host sharing the audit database, not only this host's")
 	boolean(&o.auditLogDetails, "audit-log-details", "GOMCP_AUDIT_LOG_DETAILS", false, "let audit_log show the output, errors and arguments of every call on a server without bash (--read-only), which withholds them by default, and let its file tools open the data directory and audit database")
-	fs.IntVar(&o.maxOutput, "max-output", envInt("GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
+	fs.IntVar(&o.maxOutput, "max-output", o.envInt("max-output", "GOMCP_MAX_OUTPUT", 100_000), "most bytes of text a tool call returns (GOMCP_MAX_OUTPUT)")
 	// Keep the default on a bad environment value so an explicit flag can override it.
 	envFlag := func(f flag.Value, flagName, env, help string) {
 		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
@@ -477,23 +479,26 @@ func cmdServer(ctx context.Context, args []string, stderr io.Writer, workerServi
 
 	// systemd's LoadCredential (247+) hands the root-only token and DSN
 	// files to the service in $CREDENTIALS_DIRECTORY.
-	if err := pickSecret(fs, "token", &o.token, &o.tokenFile, "token"); err != nil {
-		return err
-	}
 	if err := pickSecret(fs, "audit-dsn", &o.auditDSN, &o.auditDSNFile, "audit-dsn"); err != nil {
 		return err
 	}
-	token, err := readToken(o.token, o.tokenFile)
-	if err != nil {
-		return err
+	var token string
+	var err error
+	if !workerService {
+		if err := pickSecret(fs, "token", &o.token, &o.tokenFile, "token"); err != nil {
+			return err
+		}
+		token, err = readToken(o.token, o.tokenFile)
+		if err != nil {
+			return err
+		}
+		if o.http == "" && (token != "" || o.tlsCert != "" || o.tlsKey != "" || o.allowedHosts != "") {
+			log.Warn("--token, --tls-cert, --tls-key and --allowed-hosts only apply with --http; serving stdio")
+		}
+		if o.http != "" && token == "" {
+			return errors.New("--http needs a bearer token: set --token-file (create one with `gomcp token`) or GOMCP_TOKEN")
+		}
 	}
-	if o.http == "" && (token != "" || o.tlsCert != "" || o.allowedHosts != "") {
-		log.Warn("--token, --tls-cert and --allowed-hosts only apply with --http; serving stdio")
-	}
-	if o.http != "" && token == "" {
-		return errors.New("--http needs a bearer token: set --token-file (create one with `gomcp token`) or GOMCP_TOKEN")
-	}
-
 	cfg := o.toolsConfig(log)
 	if err := tools.CheckWaitRules(cfg.WaitMode, cfg.WaitTargets); err != nil {
 		return err
@@ -653,6 +658,10 @@ func cmdTools(args []string, stdout, stderr io.Writer) error {
 		}
 		return errUsage
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "gomcp tools: unexpected argument %q\n", fs.Arg(0))
+		return errUsage
+	}
 	if err := o.checkEnv(fs); err != nil {
 		return err
 	}
@@ -790,11 +799,17 @@ func envBoolOr(key string, def bool) (bool, error) {
 	return def, fmt.Errorf("%s=%q: use true or false", key, v)
 }
 
-func envInt(key string, def int) int {
-	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil {
-		return n
+func (s *state) envInt(name, key string, def int) int {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return def
 	}
-	return def
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		s.envErrs[name] = fmt.Errorf("%s: expected a decimal integer", key)
+		return def
+	}
+	return n
 }
 
 // waitTargetsUnused warns about --wait-targets rules that nothing uses: with

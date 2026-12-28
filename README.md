@@ -89,6 +89,9 @@ Stateless mode has no `session` parameter.
 
 ### Host inspection
 
+When socket helpers are installed but fail, `network_info` includes a diagnostic in the
+sockets section. A successful fallback still supplies the listing.
+
 | Tool | Description | Optional parameters |
 | --- | --- | --- |
 | [`guest_health`](docs/tools/guest_health.md) | One-call health check of this host: OS, kernel, uptime, load, memory, swap, disk usage of /, open sessions, running background jobs, active MCP calls and their processes, failed systemd units, clock sync, the server's user and sudo access, and warnings for anything that looks wrong. Start here when asked how the machine is doing. | None |
@@ -102,6 +105,9 @@ Stateless mode has no `session` parameter.
 
 Paths accept `~`. Relative paths start in the service user's home directory, or the working
 directory of a shell-enabled session. On Windows the file tools accept local paths only.
+
+For small output budgets, `read_file` reserves at most half for the footer. Large line
+limits can extend through the end of the file.
 
 File tools run with the service account's permissions. On Unix, use `sudo -n` through `bash`
 to inspect a root-only file. For repeated searches or paged reads, the service account can
@@ -215,6 +221,9 @@ comma-separated list for `allow` or `block` with `--wait-targets` (`GOMCP_WAIT_T
 gomcp serve --wait-mode allow --wait-targets 192.0.2.0/24,db.example.com
 gomcp serve --wait-mode block --wait-targets 169.254.169.254,fd00:ec2::254
 ```
+
+For IPv4-mapped IPv6 targets, use `/96` or longer. Write an IPv4 network directly as
+`192.0.2.0/24` or use `::ffff:192.0.2.0/120`.
 
 The deprecated `--wait-hosts` and `GOMCP_WAIT_HOSTS` still work. A legacy list alone selects
 `allow`. When migrating that list to `--wait-targets`, also set `--wait-mode allow` to keep
@@ -421,6 +430,9 @@ gomcp audit --session s1a2b3c4d5e6f
 gomcp audit --id 42                      # one call and its retained output
 ```
 
+The CLI validates `--since` before opening the database. With `--id`, the duration must
+still be valid but does not filter the result.
+
 The MCP tool searches the last seven days by default. It returns 50 matches per page (maximum
 1,000). If the footer gives a `before_id`, repeat the same filters with that cursor. A record
 without a result shows `RUNNING` while its execution process is alive, `INTERRUPTED` when it
@@ -545,11 +557,16 @@ For example, `--wait-timeout 30s` is `GOMCP_WAIT_TIMEOUT=30s`.
 | Client instructions | `--name`, `--instructions`, `--instructions-file`, `--instructions-extra` | Report the name `gomcp` and describe the host, resources and service account on connection. |
 | Results and logs | `--max-output`, `--log-level` | Use a 100,000-byte content budget per result and log at `info` on stderr. Truncation markers can add bytes. |
 
+Use decimal integers for `GOMCP_MAX_OUTPUT` and `GOMCP_AUDIT_OUTPUT`. Keep comments
+on separate lines. A malformed value requires an explicit flag override.
+
 An absolute `XDG_STATE_HOME` puts state in `$XDG_STATE_HOME/gomcp`. Otherwise gomcp uses
 `~/.local/state/gomcp` on Unix or `%LocalAppData%/gomcp` on Windows. Give the
 service user a private directory. On Unix, gomcp checks ownership, permissions and links before
 using its state, audit database and session workspaces. A service account without a home or
 state directory needs an explicit `--data-dir`.
+
+`gomcp tools` accepts configuration flags only. A positional argument stops the listing with exit status 2.
 
 The CLI defaults to running helpers as the service user. The installer's example environment
 enables `GOMCP_SUDO=true`. With `--sudo`, a non-root server with `sudo` installed uses
@@ -559,7 +576,8 @@ sudo rules to the inspection commands and arguments the service needs. If sudo p
 `timeout` wrapper, gomcp uses it to stop the helper and its descendants. If the wrapper is
 unavailable or sudo refuses it, gomcp runs the authorized helper directly.
 
-Prefer credential files for the bearer token and PostgreSQL DSN. For values from the environment,
+Prefer credential files for the bearer token and PostgreSQL DSN. Help omits
+`GOMCP_TOKEN` and `GOMCP_AUDIT_DSN` values. For values from the environment,
 a direct value takes precedence over a file. With neither set, `gomcp serve` reads the
 corresponding `token` or `audit-dsn` credential from systemd. For `gomcp audit` and
 `gomcp audit migrate`, supply the DSN flag or environment setting when the database needs one.
@@ -569,6 +587,9 @@ corresponding `token` or `audit-dsn` credential from systemd. For `gomcp audit` 
 Edit `/etc/gomcp/gomcp.env` to configure an installed service. Unix release archives include
 the [example environment file](https://github.com/seanmmitchell/gomcp/blob/dev/deploy/systemd/gomcp.env.example)
 and [systemd units](https://github.com/seanmmitchell/gomcp/tree/dev/deploy/systemd) under `deploy/systemd/`.
+Only the transport needs the HTTP token. `call-service` skips token file checks even when
+it shares `GOMCP_HTTP` with the transport. Stdio warns about HTTP-only TLS keys.
+
 **Upgrading from a release without `--job-handoff`?** Let active calls and jobs
 finish before running the installer. It restarts the transport and keeps a running
 worker. Immediately after installation, run `sudo systemctl try-restart gomcp-calls.service`
