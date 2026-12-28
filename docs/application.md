@@ -56,6 +56,9 @@ and `gomcp tools` from running unless overridden by the corresponding command-li
 Serve flags override their environment variables, including `JOB_HANDOFF`. `gomcp serve -h` lists the flags,
 environment equivalents and defaults. Usage text omits bearer token and audit DSN values.
 
+If `systemctl show` exceeds the output limit, `service_status` returns an error. Narrow
+the unit glob or raise `--max-output` to retrieve complete properties.
+
 Linux provides the full set of host inspections. Other
 platforms advertise the configured tools but may return a partial report, use a fallback helper,
 or report an unsupported operation. [Installation and configuration](../README.md#configuration)

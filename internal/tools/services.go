@@ -113,10 +113,13 @@ func (r *registry) serviceStatus(ctx context.Context, in serviceIn) (string, err
 	if err != nil {
 		return "", err
 	}
+	units, err := checkedShowBlocks(props)
+	if err != nil {
+		return "", err
+	}
 	// A glob (ssh*) shows every loaded unit it matches, one block of
 	// properties each, separated by a blank line; none is printed when
 	// nothing matches.
-	units := parseShowBlocks(props)
 	if len(units) == 0 || len(units) == 1 && units[0]["LoadState"] == "not-found" {
 		return "", fmt.Errorf("unit %s not found (list services with an empty name)", in.Name)
 	}
@@ -155,6 +158,16 @@ func (r *registry) serviceStatus(ctx context.Context, in serviceIn) (string, err
 		b.WriteString(strings.TrimRight(res.Output, "\n"))
 	}
 	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+// capWriter puts this marker on its own line. Real property lines contain '='.
+var showClipped = regexp.MustCompile(`(?m)^\.\.\. \[[0-9]+ bytes elided\] \.\.\.$`)
+
+func checkedShowBlocks(props string) ([]map[string]string, error) {
+	if showClipped.MatchString(props) {
+		return nil, errors.New("systemctl show reached the output limit: narrow the unit name or increase --max-output")
+	}
+	return parseShowBlocks(props), nil
 }
 
 // parseShowBlocks splits `systemctl show` output into one map of
