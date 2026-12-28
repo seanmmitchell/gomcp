@@ -63,6 +63,9 @@ or report an unsupported operation. [Installation and configuration](../README.m
 `call-service` ignores HTTP bearer credentials. Stdio warns about HTTP-only settings,
 including a TLS key supplied on its own.
 
+Use brackets for IPv6 listen addresses, for example `--listen '[::1]:8765'`.
+The same rule applies to `GOMCP_HTTP` in a retained environment file.
+
 A non-loopback HTTP listener logs a warning when serving without TLS. The installer accepts
 `--tls-cert` and `--tls-key` together and displays an HTTPS endpoint when the effective
 environment file specifies TLS. When comparing supplied paths to retained settings,

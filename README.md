@@ -621,6 +621,9 @@ corresponding `token` or `audit-dsn` credential from systemd. For `gomcp audit` 
 
 ### Systemd installation and upgrades
 
+Use brackets for IPv6 listen addresses, for example `--listen '[::1]:8765'`.
+The same rule applies to `GOMCP_HTTP` in a retained environment file.
+
 For HTTPS, pass both `--tls-cert /etc/gomcp/tls.crt` and `--tls-key /etc/gomcp/tls.key`
 to the installer. Use absolute paths without spaces and give the service account read
 access. For an existing installation, edit `GOMCP_TLS_CERT` and `GOMCP_TLS_KEY` in the
