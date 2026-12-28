@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -16,6 +17,7 @@ import (
 // line is kept across reads so split writes, including terminal escapes,
 // are matched as the caller would see them through job_output.
 type jobLogWait struct {
+	gap      *outputGap
 	path     string
 	pattern  *regexp.Regexp
 	file     os.FileInfo
@@ -28,7 +30,7 @@ type jobLogWait struct {
 }
 
 func (m *jobManager) waitForPattern(j jobMeta, pattern *regexp.Regexp, existing bool) (waitCheck, string, error) {
-	t := &jobLogWait{path: m.path(j.ID, ".log"), pattern: pattern}
+	t := &jobLogWait{path: m.path(j.ID, ".log"), pattern: pattern, gap: j.Gap}
 	if !existing {
 		f, st, err := openRegular(t.path, os.O_RDONLY, 0)
 		if err == nil {
@@ -159,6 +161,9 @@ func (t *jobLogWait) check(ctx context.Context, final bool) (bool, string, error
 	r := bufio.NewReader(ctxReader{ctx, io.NewSectionReader(f, t.offset, st.Size()-t.offset)})
 	for {
 		chunk, err := r.ReadSlice('\n')
+		if g := t.gap; g != nil && t.offset+int64(len(chunk)) > g.Start && (t.offset < g.End || t.offset == g.End && g.Partial) {
+			t.skipLine = true
+		}
 		t.offset += int64(len(chunk))
 		complete := err == nil // ReadSlice found a newline
 		if complete {
@@ -192,4 +197,44 @@ func (t *jobLogWait) check(ctx context.Context, final bool) (bool, string, error
 			return false, "", err
 		}
 	}
+}
+
+// Search the two intact spans separately. Matching across a gap, including
+// matching the newlines in the omission notice, can manufacture a prompt.
+func matchesJobWindow(re *regexp.Regexp, data []byte, offset int64, path string, gap *outputGap) bool {
+	if gap == nil || offset+int64(len(data)) <= gap.Start || gap.pastCut(path, offset) {
+		return re.MatchString(cleanTerminal(data))
+	}
+	if offset < gap.Start && re.MatchString(cleanTerminal(data[:gap.Start-offset])) {
+		return true
+	}
+	if gap.End-offset >= int64(len(data)) {
+		return false
+	}
+	data = data[max(0, gap.End-offset):]
+	if gap.Partial {
+		i := bytes.IndexByte(data, '\n')
+		if i < 0 {
+			return false
+		}
+		data = data[i+1:]
+	}
+	return len(data) > 0 && re.MatchString(cleanTerminal(data))
+}
+
+// When the cut line continued after handoff, the writer records its first
+// newline separately. This keeps even a late offset read bounded.
+func (g *outputGap) pastCut(path string, offset int64) bool {
+	if !g.Partial {
+		return offset >= g.End
+	}
+	if offset <= g.End {
+		return false
+	}
+	b, err := os.ReadFile(path + ".gap")
+	if err != nil {
+		return false
+	}
+	end, err := strconv.ParseInt(string(b), 10, 64)
+	return err == nil && end > g.End && offset >= end
 }

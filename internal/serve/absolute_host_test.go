@@ -38,3 +38,28 @@ func TestAllowedAbsoluteHost(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultAbsoluteHost(t *testing.T) {
+	h, err := Handler(newServer(t), HTTPOptions{Token: token, Addr: "127.0.0.1:8765"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/healthz", "/mcp"} {
+		for _, host := range []string{"", ".", ".:8080", "localhost..", "localhost."} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Host = host
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			want := http.StatusForbidden
+			if host == "localhost." {
+				want = http.StatusOK
+				if path == "/mcp" {
+					want = http.StatusUnauthorized
+				}
+			}
+			if w.Code != want {
+				t.Errorf("%s host %q: got %d, want %d", path, host, w.Code, want)
+			}
+		}
+	}
+}

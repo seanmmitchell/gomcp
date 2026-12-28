@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -423,11 +424,82 @@ func TestSkipByIdentity(t *testing.T) {
 	}
 }
 
-// TestOpenedPath: on Linux, macOS and Windows the system gives the path of
+func TestRequireOpenedPath(t *testing.T) {
+	abs := t.TempDir()
+	for _, tc := range []struct {
+		path string
+		ok   bool
+	}{{"", false}, {"", true}, {"relative", true}, {abs, false}} {
+		if p, err := verifiedOpenedPath("sample", tc.path, tc.ok, true); p != "" || !errors.Is(err, errUnverifiedPath) {
+			t.Errorf("required lookup %+v: %q, %v", tc, p, err)
+		}
+		if p, err := verifiedOpenedPath("sample", tc.path, tc.ok, false); p != "" || err != nil {
+			t.Errorf("optional lookup %+v: %q, %v", tc, p, err)
+		}
+	}
+	if p, err := verifiedOpenedPath("sample", abs, true, true); p != abs || err != nil {
+		t.Errorf("absolute path: %q, %v", p, err)
+	}
+}
+
+func TestUnverifiedDirectory(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "nested")
+	if err := os.Mkdir(child, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(child, "notes.txt"), []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := privateOpenedPath
+	t.Cleanup(func() { privateOpenedPath = original })
+	privateOpenedPath = func(f *os.File) (string, error) {
+		if st, err := f.Stat(); err == nil && os.SameFile(info, st) {
+			return verifiedOpenedPath(f.Name(), "", false, true)
+		}
+		return original(f)
+	}
+	cs := connect(t, Config{DataDir: t.TempDir(), ReadOnly: true, Audit: &memAudit{}})
+	for _, tc := range []struct {
+		name, summary string
+		args          map[string]any
+	}{
+		{"find_files", "1 unreadable entries skipped", map[string]any{"type": "file"}},
+		{"search_text", "1 unreadable directories", map[string]any{"pattern": "hello"}},
+	} {
+		tc.args["path"] = root
+		out := ok(t, cs, tc.name, tc.args)
+		contains(t, out, tc.summary)
+		lacks(t, out, "notes.txt")
+		tc.args["path"] = child
+		fails(t, cs, tc.name, tc.args, "cannot verify opened path")
+	}
+
+	// The walk visits nested before z.txt. A later limit must not erase
+	// the count for an already skipped directory.
+	if err := os.WriteFile(filepath.Join(root, "z.txt"), []byte(strings.Repeat("hello\n", 100)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("match limit", func(t *testing.T) {
+		out := ok(t, cs, "search_text", map[string]any{"path": root, "pattern": "hello", "max_results": 1})
+		contains(t, out, "stopped at 1 matches", "1 unreadable directories")
+	})
+	t.Run("output limit", func(t *testing.T) {
+		small := connect(t, Config{DataDir: t.TempDir(), ReadOnly: true, Audit: &memAudit{}, MaxOutput: 1024})
+		out := ok(t, small, "search_text", map[string]any{"path": root, "pattern": "hello"})
+		contains(t, out, "when the output was full", "1 unreadable directories")
+	})
+}
+
+// TestOpenedPath: on Linux, macOS, FreeBSD and Windows the system gives the path of
 // an open file, which checkOpen checks.
 func TestOpenedPath(t *testing.T) {
 	switch runtime.GOOS {
-	case "linux", "darwin", "windows":
+	case "linux", "darwin", "freebsd", "windows":
 	default:
 		t.Skip("no path for an open file here")
 	}
