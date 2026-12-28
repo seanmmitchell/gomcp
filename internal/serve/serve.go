@@ -209,15 +209,15 @@ func hosts(allowed []string, log *slog.Logger, next http.Handler) http.Handler {
 		if host, _, err := net.SplitHostPort(h); err == nil {
 			h = host
 		}
-		norm = append(norm, strings.ToLower(strings.Trim(h, "[]")))
+		norm = append(norm, originName(strings.ToLower(strings.Trim(h, "[]"))))
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.Host
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
 		}
-		host = strings.ToLower(strings.Trim(host, "[]"))
-		if !slices.Contains(norm, host) {
+		host = originName(strings.ToLower(strings.Trim(host, "[]")))
+		if host == "" || !slices.Contains(norm, host) {
 			log.Warn("rejected request for a host not in the allow-list", "host", r.Host, "remote", r.RemoteAddr)
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return

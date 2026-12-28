@@ -56,7 +56,7 @@ uses `%25` before the interface zone. Clients can omit that zone from the Host h
 A wildcard bind includes local interface addresses. Set `--allowed-hosts` to replace this list, including
 any DNS aliases or browser origins you intend to use. Supply hostnames without schemes.
 On `/mcp`, an HTTP or HTTPS Origin must have a listed hostname when present.
-Origin comparisons ignore one trailing DNS dot and accept an optional port from 0 to 65535.
+Host and Origin comparisons ignore one trailing DNS dot. Origin accepts an optional port from 0 to 65535.
 The SDK also enforces a loopback Host on loopback connections.
 
 On a Linux host with systemd, run the installer from the extracted release directory. Replace
