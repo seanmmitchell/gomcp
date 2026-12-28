@@ -37,6 +37,10 @@ the terminating signal when a Unix pipe job recorded one. A journal wait
 matches message lines from `journalctl` and requires that executable. On a host with
 only syslog files, use a file condition.
 
+For file patterns, `wait_for` skips the rest of a line already in progress when a wait
+starts. If it cannot read the initial line boundary, the wait returns an error.
+Use `existing: true` to include earlier text.
+
 For a file pattern, each poll reads the newest 8 MiB of unread data and skips a line cut by
 that boundary. This limit also applies to the first poll with `existing: true`. A missing
 file can appear during the wait. If the service account lacks permission to inspect the path

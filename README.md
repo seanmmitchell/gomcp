@@ -210,6 +210,10 @@ interactive input and what happens at a deadline.
 | --- | --- |
 | [`wait_for`](docs/tools/wait_for.md) | Wait until one condition holds, instead of polling with sleep in bash: a systemd service reaches a state, a TCP port opens (or closes), a URL returns the expected status (and text), a file appears or gains a line matching pattern, the journal of a unit logs a line matching pattern, or a background job ends or prints a line matching pattern. A job pattern watches new lines. Set existing: true for a marker the job may already have printed, including output returned at launch. Give exactly one of service, port, url, file, journal or job. Returns as soon as the condition holds, with how long it took; a timeout is an error that reports the last thing seen. Timeout 1m by default, at most 2h. port and url connect only to this host (localhost and its own addresses); any other destination is refused at once. For long operations, set background: true and read the result with job_output. Set background_on_timeout to hand off at the foreground timeout. |
 
+For file patterns, `wait_for` skips the rest of a line already in progress when a wait
+starts. If it cannot read the initial line boundary, the wait returns an error.
+Use `existing: true` to include earlier text.
+
 Choose exactly one condition. Each also accepts `timeout` (seconds), `title`, `background` and
 `background_on_timeout`. The journal condition also requires `pattern`.
 
