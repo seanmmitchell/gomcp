@@ -43,6 +43,15 @@ claude mcp add my-vm -- ssh -T -o BatchMode=yes my-vm ./gomcp
 
 ### Open WebUI or another HTTP client
 
+HTTP defaults to the listen host, the machine hostname and loopback names. For IP addresses,
+the Host header can use either the configured or canonical spelling. A scoped IPv6 URL
+uses `%25` before the interface zone. Clients can omit that zone from the Host header.
+A wildcard bind includes local interface addresses. Set `--allowed-hosts` to replace this list, including
+any DNS aliases or browser origins you intend to use. Supply hostnames without schemes.
+On `/mcp`, an HTTP or HTTPS Origin must have a listed hostname when present.
+Origin comparisons ignore one trailing DNS dot and accept an optional port from 0 to 65535.
+The SDK also enforces a loopback Host on loopback connections.
+
 On a Linux host with systemd, run the installer from the extracted release directory. Replace
 `localadmin` with the service account, `192.0.2.10` with the server's address and `192.0.2.20`
 with the client's address. The installer generates a token. Its `--allow` rule permits loopback
