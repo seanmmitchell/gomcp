@@ -100,6 +100,9 @@ sudo. A client that can reach a shell-enabled server can act as that OS user.
 | `--audit-db off` | Removes `audit_log` and disables receipts. With Bash enabled, a private worker owns jobs across stdio disconnects. |
 | `--wait-mode`, `--wait-targets` | Port and URL waits default to this host (`local`). Use `allow` to add destinations, `block` to exclude addresses or ranges, or `open` to permit any destination. IPv4-mapped IPv6 CIDRs require a prefix of at least `/96`. The policy also applies on redirects. [Network policy](tools/wait_for.md#network-policy) |
 
+When socket helpers are installed but fail, `network_info` includes a diagnostic in the
+sockets section. A successful fallback still supplies the listing.
+
 The HTTP token grants access to all tools exposed by that instance. Sessions and job IDs are
 shared within a server's state, so clients that need different privileges require separate OS
 accounts and private state. Read-only access can still reveal information visible to the service

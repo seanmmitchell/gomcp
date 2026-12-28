@@ -87,6 +87,9 @@ Stateless mode has no `session` parameter.
 
 ### Host inspection
 
+When socket helpers are installed but fail, `network_info` includes a diagnostic in the
+sockets section. A successful fallback still supplies the listing.
+
 | Tool | Description | Optional parameters |
 | --- | --- | --- |
 | [`guest_health`](docs/tools/guest_health.md) | One-call health check of this host: OS, kernel, uptime, load, memory, swap, disk usage of /, open sessions, running background jobs, active MCP calls and their processes, failed systemd units, clock sync, the server's user and sudo access, and warnings for anything that looks wrong. Start here when asked how the machine is doing. | None |
