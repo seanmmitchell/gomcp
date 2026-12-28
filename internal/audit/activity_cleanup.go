@@ -21,6 +21,23 @@ func (s *Store) activityGate() (*flock.Flock, error) {
 	return flock.New(path), nil
 }
 
+// Keep sweeps out from file creation through acquisition of the exclusive
+// activity lock. Multiple workers can publish their activity concurrently.
+func (s *Store) publishActivity(createAndLock func() error) error {
+	if err := privfs.MkdirAll(s.activityDir); err != nil {
+		return err
+	}
+	gate, err := s.activityGate()
+	if err != nil {
+		return err
+	}
+	if err := gate.RLock(); err != nil {
+		return err
+	}
+	defer gate.Close()
+	return createAndLock()
+}
+
 // sweepActivity is best effort. Bound startup work even after many crashes.
 // Only files are candidates: a result retry can still finish its receipt.
 func (s *Store) sweepActivity(ctx context.Context) {

@@ -142,21 +142,14 @@ func TestActivitySweepPreservesUncertainFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Hold the same gate as a creator in the gap before its Lock.
-	gate, err := st.activityGate()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := gate.RLock(); err != nil {
-		t.Fatal(err)
-	}
-	defer gate.Close()
-	st.sweepActivity(t.Context())
-	if _, err := os.Stat(path); err != nil {
+	// Run a sweep inside the worker's publication window while the file
+	// exists but its exclusive lock has yet to be acquired.
+	if err := st.publishActivity(func() error {
+		st.sweepActivity(t.Context())
+		_, err := os.Stat(path)
+		return err
+	}); err != nil {
 		t.Fatalf("removed a file during publication: %v", err)
-	}
-	if err := gate.Close(); err != nil {
-		t.Fatal(err)
 	}
 
 	// Replace the entry between the scan and lock probe.
