@@ -607,6 +607,8 @@ including `job_list` and `job_kill` fail with `call worker configuration differs
   from the new release, then restart any running worker as described above. The installer replaces the
   installed units from the release templates and retains the token, environment file and firewall. `--force` replaces the environment file,
   `--allow` replaces the allow-list and `--no-firewall` removes the firewall.
+  If the nftables service cannot restore the gomcp rules on startup or reload, its drop-in
+  requests a stop of `gomcp.service`. Correct the rules before restarting gomcp.
   An installer-managed firewall follows the configured
   port. If the installer warns that an older token may have been readable by others, remove
   `/etc/gomcp/token`, rerun the installer and update clients with the replacement token.

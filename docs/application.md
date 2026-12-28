@@ -55,6 +55,10 @@ forwarded calls from the updated transport even with default settings. Follow th
 [systemd upgrade steps](../README.md#systemd-installation-and-upgrades) to let jobs
 finish and update both services together.
 
+With the installer firewall enabled, the nftables drop-in reloads the gomcp table as one
+transaction and requests a service stop if that fails. This applies to nftables service
+starts and reloads. A manual ruleset replacement bypasses the drop-in.
+
 ## Discovery and invocation
 
 1. Initialize the MCP connection. The server reports its identity, capabilities and instructions.
