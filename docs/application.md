@@ -34,6 +34,9 @@ Sessionless requests and stdio calls do not consume this per-session allowance.
 
 All three HTTP settings require positive values.
 
+Malformed nonempty `GOMCP_MAX_OUTPUT` or `GOMCP_AUDIT_OUTPUT` values prevent startup
+and `gomcp tools` from running unless overridden by the corresponding command-line flag.
+
 Serve flags override their environment variables, including `JOB_HANDOFF`. `gomcp serve -h` lists the flags,
 environment equivalents and defaults. Usage text omits bearer token and audit DSN values.
 

@@ -547,6 +547,9 @@ For example, `--wait-timeout 30s` is `GOMCP_WAIT_TIMEOUT=30s`.
 | Client instructions | `--name`, `--instructions`, `--instructions-file`, `--instructions-extra` | Report the name `gomcp` and describe the host, resources and service account on connection. |
 | Results and logs | `--max-output`, `--log-level` | Use a 100,000-byte content budget per result and log at `info` on stderr. Truncation markers can add bytes. |
 
+Use decimal integers for `GOMCP_MAX_OUTPUT` and `GOMCP_AUDIT_OUTPUT`. Keep comments
+on separate lines. A malformed value requires an explicit flag override.
+
 An absolute `XDG_STATE_HOME` puts state in `$XDG_STATE_HOME/gomcp`. Otherwise gomcp uses
 `~/.local/state/gomcp` on Unix or `%LocalAppData%/gomcp` on Windows. Give the
 service user a private directory. On Unix, gomcp checks ownership, permissions and links before
