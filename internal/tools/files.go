@@ -81,7 +81,7 @@ func (r *registry) addFiles() {
 			"mix of old and new, and readers can see a partly written file. " +
 			"Files in /proc, /sys and similar are opened with O_TRUNC and written at once, and so is a file " +
 			"on a FUSE mount that refuses in-place writes (mountpoint-s3, rclone mount without a VFS cache), " +
-			"which a failed write there can leave short (on macOS and FreeBSD only while bash is enabled). " +
+			"which a failed write there can leave short (on macOS and FreeBSD only when bash or --audit-log-details is enabled). " +
 			"A symlink is " +
 			"written through: its target changes, the link stays. Only regular files can be written. For a " +
 			"small change to an existing file use edit_file instead.",
