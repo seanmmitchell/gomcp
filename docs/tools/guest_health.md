@@ -10,6 +10,9 @@ Check the host and the amount of work gomcp is handling in one call. Available i
 
 ## Result and behavior
 
+If Linux omits `MemAvailable`, `guest_health` shows total RAM and marks availability
+unknown. Only a measured value can trigger the low-memory warning.
+
 The first line is `status: ok` or `status: WARNING` with the reasons. Fields below describe the
 host, service account, server, open sessions, running jobs and active MCP calls. Warnings cover
 conditions such as less than 10% memory available, a root filesystem at least 90% full, failed

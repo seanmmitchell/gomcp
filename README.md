@@ -107,6 +107,9 @@ Stateless mode has no `session` parameter.
 
 ### Host inspection
 
+If Linux omits `MemAvailable`, `guest_health` shows total RAM and marks availability
+unknown. Only a measured value can trigger the low-memory warning.
+
 When socket helpers are installed but fail, `network_info` includes a diagnostic in the
 sockets section. A successful fallback still supplies the listing.
 

@@ -61,6 +61,9 @@ warn on stderr even when `JOB_HANDOFF` or `--job-handoff` supplies the actual wa
 If `systemctl show` exceeds the output limit, `service_status` returns an error. Narrow
 the unit glob or raise `--max-output` to retrieve complete properties.
 
+If Linux omits `MemAvailable`, `guest_health` shows total RAM and marks availability
+unknown. Only a measured value can trigger the low-memory warning.
+
 Linux provides the full set of host inspections. Other
 platforms advertise the configured tools but may return a partial report, use a fallback helper,
 or report an unsupported operation. [Installation and configuration](../README.md#configuration)
