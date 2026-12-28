@@ -1,22 +1,104 @@
 package tools
 
 import (
+	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
+// An inline shell can leave a child holding the log. Share deletion so
+// cleanup can unlink it even before the child closes its inherited handle.
+func openManagedLog(path string) (*os.File, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "create", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
+const groupPrefix = `Global\gomcp-`
+
+var openJobObject = windows.NewLazySystemDLL("kernel32.dll").NewProc("OpenJobObjectW")
+
+// The reaper retains the private, randomly named job object during drain.
+// A peer can reopen that object even after its original leader has gone.
+func drainIdentity(_ context.Context, j jobMeta) []byte {
+	return []byte(j.WindowsGroup)
+}
+
+func signalDrain(j jobMeta, proof []byte, _ string) error {
+	if j.WindowsGroup == "" || j.WindowsGroup != string(proof) {
+		return errors.New("cannot verify the draining Windows job")
+	}
+	return stopNamedGroup(j.WindowsGroup, 0)
+}
+
+// While the shell is still live, verify membership before stopping it.
+func signalJobGroup(j jobMeta, pid int, sig string) error {
+	if j.WindowsGroup == "" {
+		return signalGroup(pid, sig)
+	}
+	return stopNamedGroup(j.WindowsGroup, pid)
+}
+
+func stopNamedGroup(group string, pid int) error {
+	name, err := windows.UTF16PtrFromString(groupPrefix + group)
+	if err != nil {
+		return err
+	}
+	const queryAndTerminate = 0x0004 | 0x0008 // JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE
+	h, _, err := openJobObject.Call(queryAndTerminate, 0, uintptr(unsafe.Pointer(name)))
+	if h == 0 {
+		return err
+	}
+	job := windows.Handle(h)
+	defer windows.CloseHandle(job)
+	pids, err := jobProcesses(job)
+	if err != nil {
+		return err
+	}
+	if len(pids) == 0 || pid != 0 && !slices.Contains(pids, uint32(pid)) {
+		return errors.New("shell no longer belongs to the recorded Windows job")
+	}
+	return stopStartupGroup(job)
+}
+
 // Start the session wrapper inside a private Windows job object. MSYS can
 // reparent helpers, so walking the shell's descendants after a failed
 // startup can miss a process holding its log or workspace open. Supplying
 // the job at process creation also covers children of a fast login profile.
 func startSessionPipe(cmd *exec.Cmd, log *os.File) (startedPipe, error) {
+	return startWindowsSession(cmd, log, nil)
+}
+
+func (m *jobManager) startManagedPipe(ctx context.Context, cmd *exec.Cmd, log *os.File) (startedPipe, error) {
+	// Native tool workers read a private request from stdin. All foreground
+	// shells, including cmd and PowerShell, need group ownership through EOF.
+	if cmd.Stdin != nil {
+		return startManagedCommand(cmd)
+	}
+	if err := ctx.Err(); err != nil {
+		return startedPipe{}, err
+	}
+	return startWindowsSession(cmd, log, ctx)
+}
+
+func startWindowsSession(cmd *exec.Cmd, log *os.File, foreground context.Context) (startedPipe, error) {
 	if cmd.Err != nil {
 		return startedPipe{}, cmd.Err
 	}
@@ -32,7 +114,11 @@ func startSessionPipe(cmd *exec.Cmd, log *os.File) (startedPipe, error) {
 	if err != nil {
 		return startedPipe{}, err
 	}
-	line, err := windows.UTF16PtrFromString(cmd.SysProcAttr.CmdLine)
+	commandLine := windows.ComposeCommandLine(cmd.Args)
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.CmdLine != "" {
+		commandLine = cmd.SysProcAttr.CmdLine
+	}
+	line, err := windows.UTF16PtrFromString(commandLine)
 	if err != nil {
 		return startedPipe{}, err
 	}
@@ -45,20 +131,26 @@ func startSessionPipe(cmd *exec.Cmd, log *os.File) (startedPipe, error) {
 		return startedPipe{}, err
 	}
 	defer input.Close()
-	job, err := windows.CreateJobObject(nil, nil)
+	var group string
+	var name *uint16
+	if foreground != nil {
+		group = rand.Text()
+		name = windows.StringToUTF16Ptr(groupPrefix + group)
+	}
+	job, err := windows.CreateJobObject(nil, name)
 	if err != nil {
 		writer.Close()
 		return startedPipe{}, err
 	}
-	proc, err := createSessionProcess(exe, line, dir, input, log, job)
+	proc, err := createSessionProcess(cmd, exe, line, dir, input, log, job)
 	if err != nil {
 		windows.CloseHandle(job)
 		writer.Close()
 		return startedPipe{}, err
 	}
 	windows.CloseHandle(proc.Thread)
-	return startedPipe{
-		pid: int(proc.ProcessId), stdin: writer,
+	p := startedPipe{
+		pid: int(proc.ProcessId), stdin: writer, windowsGroup: group,
 		wait: func() int {
 			defer windows.CloseHandle(proc.Process)
 			defer writer.Close()
@@ -87,7 +179,31 @@ func startSessionPipe(cmd *exec.Cmd, log *os.File) (startedPipe, error) {
 			}
 			return nil
 		},
-	}, nil
+	}
+	if foreground != nil {
+		// Managed foreground shells keep stdin closed. Unlike an interactive
+		// launch, there is no wrapper waiting for a release marker. Keep the
+		// group for cancellation and the original deadline, even after yield.
+		writer.Close()
+		p.stdin, p.finishStartup = nil, nil
+		stopped := make(chan struct{})
+		unlink := context.AfterFunc(foreground, func() {
+			defer close(stopped)
+			_ = stopStartupGroup(job)
+		})
+		// An inherited writer may still be running after the shell exits.
+		// The caller retains the job object until it finishes reading.
+		p.releaseGroup = func() {
+			defer windows.CloseHandle(job)
+			if unlink() {
+				// Normal exit must not kill intentionally detached children.
+				_ = setStartupLimits(job, 0)
+			} else {
+				<-stopped
+			}
+		}
+	}
+	return p, nil
 }
 
 func releaseSessionProcess(job windows.Handle, ready string) error {
@@ -104,7 +220,7 @@ func releaseSessionProcess(job windows.Handle, ready string) error {
 	return errors.Join(err, f.Close())
 }
 
-func createSessionProcess(exe, line, dir *uint16, input, log *os.File, job windows.Handle) (windows.ProcessInformation, error) {
+func createSessionProcess(cmd *exec.Cmd, exe, line, dir *uint16, input, log *os.File, job windows.Handle) (windows.ProcessInformation, error) {
 	var proc windows.ProcessInformation
 	if err := setStartupLimits(job, windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE); err != nil {
 		return proc, err
@@ -115,8 +231,7 @@ func createSessionProcess(exe, line, dir *uint16, input, log *os.File, job windo
 	}
 	defer attrs.Delete()
 	// Only these two handles may be inherited, including during concurrent
-	// launches. The session wrapper inherits gomcp's environment and sources
-	// the saved exports itself, as it does on Unix.
+	// launches.
 	var handles [2]windows.Handle
 	self := windows.CurrentProcess()
 	for i, f := range []*os.File{input, log} {
@@ -136,7 +251,23 @@ func createSessionProcess(exe, line, dir *uint16, input, log *os.File, job windo
 	si.Cb = uint32(unsafe.Sizeof(si))
 	si.Flags = windows.STARTF_USESTDHANDLES
 	si.StdInput, si.StdOutput, si.StdErr = handles[0], handles[1], handles[1]
-	err = windows.CreateProcess(exe, line, nil, nil, true, windows.EXTENDED_STARTUPINFO_PRESENT, nil, dir, &si.StartupInfo, &proc)
+	// The POSIX wrapper restores session variables itself. Other shells
+	// receive them in the same environment exec.Cmd would supply, encoded
+	// as NUL-terminated UTF-16 entries followed by a final NUL.
+	var env *uint16
+	if cmd.Env != nil {
+		var block []uint16
+		for _, entry := range cmd.Environ() {
+			value, err := windows.UTF16FromString(entry)
+			if err != nil {
+				return proc, err
+			}
+			block = append(block, value...)
+		}
+		block = append(block, 0, 0)
+		env = &block[0]
+	}
+	err = windows.CreateProcess(exe, line, nil, nil, true, windows.EXTENDED_STARTUPINFO_PRESENT|windows.CREATE_UNICODE_ENVIRONMENT, env, dir, &si.StartupInfo, &proc)
 	return proc, err
 }
 
