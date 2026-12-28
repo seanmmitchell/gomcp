@@ -20,6 +20,9 @@ An inline result combines stdout and stderr and ends with the numeric exit code 
 notice. A command that exits nonzero still returns a normal shell result. An empty command or
 a shell that cannot be started produces a tool error. Foreground stdin is closed.
 
+Job logs have no configured size cap. Monitor disk usage and redirect high-volume output
+to storage with a rotation policy. `job_list` and stream reads warn at 1 GiB when space permits.
+
 On Unix, a signal that kills the directly observed process produces a result
 such as `[killed by SIGTERM] [exit code 143]`. The code is 128 plus the signal
 number. An ordinary `exit 143` produces only `[exit code 143]`. A surviving

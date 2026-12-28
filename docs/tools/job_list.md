@@ -10,6 +10,8 @@ Find jobs and the IDs needed to read or control them. Available when `bash` and 
 
 ## Result and behavior
 
+A warning in the state column identifies logs of at least 1 GiB. There is no size cap.
+
 A background pipe job can appear as finishing while its owner records the exit code.
 Other processes retain the job during that interval.
 
@@ -25,7 +27,7 @@ whose pane ownership can be verified. An empty inventory returns `no background 
 
 If the table exceeds the server output budget, the response lists as many complete
 job IDs and states as fit, newest first. The last row can contain just the ID
-if there is no room for its state.
+if there is no room for its state. This compact list omits log size warnings.
 An automatic early Bash handoff first appears here when the job is published.
 An extension that waits for the foreground timeout can appear from launch,
 even when the command later finishes inline.

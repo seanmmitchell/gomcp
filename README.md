@@ -332,6 +332,10 @@ the service user's home. A server with `--read-only` closes sessions by idle exp
 
 ## Background jobs
 
+Background logs have no size cap. When space permits, `job_list` and `job_output`
+stream reads warn at 1 GiB.
+Remove finished jobs with `job_kill` and `remove: true` to reclaim space.
+
 ### When a command takes longer than expected
 
 Call `bash` with `{"command":"make build","title":"Build the project","timeout":600}`.

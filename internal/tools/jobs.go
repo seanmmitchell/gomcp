@@ -1043,11 +1043,21 @@ func (m *jobManager) output(ctx context.Context, j jobMeta, o outputOpts) (strin
 	if waitExpired {
 		header += "; output wait expired after " + FormatDuration(o.Wait)
 	}
-	header += fmt.Sprintf("; next offset %d]", size)
+	header += fmt.Sprintf("; next offset %d", size)
 	if text == "" {
 		text = "(no new output)"
 	}
 	body := clip(strings.TrimRight(text, "\n"), o.Max)
+	if size >= largeJobLog {
+		// A warning must not push the cursor into the clipped middle or
+		// force an otherwise complete header into compact mode.
+		const warning = "; warning: log >= 1 GiB"
+		length := len(header) + len(warning) + 1 // include closing bracket
+		if n := o.ReplyLimit; n <= 0 || length <= n/2 || length+1+len(body) <= n {
+			header += warning
+		}
+	}
+	header += "]"
 	// The outer tool clip keeps only the first and last half. A long title
 	// can otherwise hide the entire status, including a read timeout.
 	reply := header + "\n" + body
@@ -1093,6 +1103,8 @@ func compactOutput(id int, st jobState, matched, waitExpired bool, body string, 
 	}
 	return header, false
 }
+
+var largeJobLog int64 = 1 << 30 // lowered in tests to avoid creating large files
 
 // errBadMark is readMark's error for a read mark file that holds no byte
 // offset: an older gomcp, which wrote it in place, died or ran out of disk

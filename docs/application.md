@@ -218,6 +218,10 @@ wait reports the job's observed state separately from the wait. Use `job_kill` t
 An automatic job continues collecting output after the shell exits while children
 hold the pipe open. Its execution deadline still applies.
 
+Background logs have no size cap. When space permits, `job_list` and `job_output`
+stream reads warn at 1 GiB.
+Remove finished jobs with `job_kill` and `remove: true` to reclaim space.
+
 Shell and native tool calls can supply a short `title` when starting a job or handing one
 off. Full launch replies, the [job list](tools/job_list.md) and output headers show the saved title.
 Compact replies prioritize job IDs, status and read timeouts.
