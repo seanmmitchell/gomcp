@@ -382,8 +382,13 @@ func waitFile(in waitIn, pattern *regexp.Regexp, private privateState) (waitChec
 		if f != nil {
 			t.offset, t.id = st.Size(), st
 			t.mark = markAt(f, t.offset)
-			t.midLine = len(t.mark) > 0 && t.mark[len(t.mark)-1] != '\n'
 			f.Close()
+			if t.offset > 0 {
+				if len(t.mark) == 0 {
+					return nil, "", fmt.Errorf("cannot read the end of %s to start the wait", path)
+				}
+				t.midLine = t.mark[len(t.mark)-1] != '\n'
+			}
 		}
 	}
 	return t.check, fmt.Sprintf("a line matching %s in %s", displayPattern(pattern.String()), path), nil
