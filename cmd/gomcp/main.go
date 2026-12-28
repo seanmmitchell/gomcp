@@ -275,7 +275,7 @@ func flagSet(name string, o *options, stderr io.Writer) *flag.FlagSet {
 	str(&o.token, "token", "GOMCP_TOKEN", "", "bearer token HTTP clients must send; prefer --token-file")
 	fs.Lookup("token").DefValue = "" // Keep the environment value out of usage text.
 	str(&o.tokenFile, "token-file", "GOMCP_TOKEN_FILE", "", "file holding the bearer token")
-	str(&o.allowedHosts, "allowed-hosts", "GOMCP_ALLOWED_HOSTS", "", "allowed HTTP Host and MCP Origin names (default: listener, machine and loopback names)")
+	str(&o.allowedHosts, "allowed-hosts", "GOMCP_ALLOWED_HOSTS", "", "comma-separated HTTP Host and MCP Origin names (default: listener, machine and loopback names)")
 	str(&o.tlsCert, "tls-cert", "GOMCP_TLS_CERT", "", "TLS certificate file: serve HTTPS")
 	str(&o.tlsKey, "tls-key", "GOMCP_TLS_KEY", "", "TLS private key file")
 	str(&o.name, "name", "GOMCP_NAME", "gomcp", "server name reported to clients")

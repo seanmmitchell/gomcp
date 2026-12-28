@@ -1,6 +1,8 @@
 package serve
 
 import (
+	"bufio"
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -77,6 +79,43 @@ func TestDefaultIPv6Listener(t *testing.T) {
 			h.ServeHTTP(w, req)
 			if w.Code != tc.want {
 				t.Errorf("Host %s path %s Origin %q got %d, want %d", host, tc.path, tc.origin, w.Code, tc.want)
+			}
+		}
+	}
+}
+
+func TestScopedIPv6Listener(t *testing.T) {
+	for _, ip := range []string{"fe80::1", "fe80:0:0:0:0:0:0:1"} {
+		addr := "[" + ip + "%3]:8765"
+		h, err := Handler(newServer(t), HTTPOptions{Addr: addr, Token: token})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, host := range []string{ip, "fe80::1"} {
+			for _, path := range []string{"/healthz", "/mcp"} {
+				req, err := http.NewRequest(http.MethodGet, "http://["+host+"%253]:8765"+path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Origin", "http://[fe80::1]:8765")
+				var wire bytes.Buffer
+				if err := req.Write(&wire); err != nil {
+					t.Fatal(err)
+				}
+				got, err := http.ReadRequest(bufio.NewReader(&wire))
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, got)
+				got.Body.Close()
+				want := http.StatusUnauthorized
+				if path == "/healthz" {
+					want = http.StatusOK
+				}
+				if w.Code != want {
+					t.Errorf("bind %s Host %s path %s got %d, want %d", addr, got.Host, path, w.Code, want)
+				}
 			}
 		}
 	}

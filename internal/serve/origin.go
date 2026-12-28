@@ -18,11 +18,16 @@ func defaultHosts(addr string) []string {
 	if err != nil {
 		return allowed
 	}
-	ip := net.ParseIP(host)
+	// HTTP clients strip the IPv6 interface zone from the Host header.
+	literal, _, scoped := strings.Cut(host, "%")
+	ip := net.ParseIP(literal)
 	if host != "" && !ip.IsUnspecified() {
 		allowed = append(allowed, host)
 		// The listener URL uses the canonical IP even when the bind address did not.
-		if ip != nil && ip.String() != host {
+		if ip != nil && scoped {
+			allowed = append(allowed, literal)
+		}
+		if ip != nil && ip.String() != literal {
 			allowed = append(allowed, ip.String())
 		}
 		return allowed
