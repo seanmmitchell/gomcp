@@ -18,8 +18,14 @@ func defaultHosts(addr string) []string {
 	if err != nil {
 		return allowed
 	}
-	if host != "" && !net.ParseIP(host).IsUnspecified() {
-		return append(allowed, host)
+	ip := net.ParseIP(host)
+	if host != "" && !ip.IsUnspecified() {
+		allowed = append(allowed, host)
+		// The listener URL uses the canonical IP even when the bind address did not.
+		if ip != nil && ip.String() != host {
+			allowed = append(allowed, ip.String())
+		}
+		return allowed
 	}
 	addrs, _ := net.InterfaceAddrs()
 	for _, addr := range addrs {

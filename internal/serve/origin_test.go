@@ -50,3 +50,34 @@ func TestHostAndOriginPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultIPv6Listener(t *testing.T) {
+	const configured = "[2001:0db8:0:0:0:0:0:1]:8765"
+	const advertised = "[2001:db8::1]:8765"
+	h, err := Handler(newServer(t), HTTPOptions{Addr: configured, Token: token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{configured, advertised} {
+		for _, tc := range []struct {
+			path, origin string
+			want         int
+		}{
+			{"/healthz", "", http.StatusOK},
+			{"/mcp", "http://" + configured, http.StatusUnauthorized},
+			{"/mcp", "https://" + advertised, http.StatusUnauthorized},
+			{"/mcp", "https://[2001:db8::2]:8765", http.StatusForbidden},
+		} {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.Host = host
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != tc.want {
+				t.Errorf("Host %s path %s Origin %q got %d, want %d", host, tc.path, tc.origin, w.Code, tc.want)
+			}
+		}
+	}
+}

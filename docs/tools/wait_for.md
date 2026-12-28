@@ -42,6 +42,8 @@ file can appear during the wait. If the service account lacks permission to insp
 or read a file for a pattern, the wait returns the permission error.
 
 Job patterns scan the selected range, skipping individual lines longer than 8 MiB.
+If Bash clipped output before handoff, they also skip the omission marker and
+any lines cut by it.
 They match terminal-cleaned lines both with and without their LF or CRLF ending, so
 `ready$` and `ready\s` can match the same completed line. A growing prompt can match
 before a newline arrives. If a line was already in progress when a new-only wait
@@ -82,7 +84,8 @@ its extended deadline, subject to `--wait-max-timeout` and the job maximum.
   is refused before dialing. A hostname or `*` in the block list fails startup.
 - `open` permits any destination and skips target validation.
 
-Separate targets with commas. Address rules apply across interfaces, so a rule with an IPv6
+Separate targets with commas. IPv4-mapped IPv6 CIDRs require `/96` or longer. For example,
+`::ffff:192.0.2.0/120` is equivalent to `192.0.2.0/24`. Address rules apply across interfaces, so a rule with an IPv6
 zone is invalid. A hostname ending in an all-numeric label also fails validation. The deprecated
 `--wait-hosts` (`GOMCP_WAIT_HOSTS`) supplies the list when the new setting is absent and
 selects `allow` if the mode was omitted. An explicit `--wait-targets=` clears an inherited list.

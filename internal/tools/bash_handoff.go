@@ -7,13 +7,36 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/gofrs/flock"
 )
 
+// DefaultJobHandoff bounds the initial wait for a foreground Bash command.
+const DefaultJobHandoff = 15 * time.Second
+
+// Only detach automatically when the client can recover, read and stop
+// the job. Never shorten a command to fit a smaller background job cap.
+func (cfg Config) canYieldBash(timeout time.Duration) bool {
+	return cfg.MaxOutput >= len("job 9223372036854775807") &&
+		cfg.JobHandoff > 0 && cfg.JobHandoff < timeout &&
+		(cfg.JobMaxTimeout <= 0 || timeout <= cfg.JobMaxTimeout) &&
+		!slices.Contains(cfg.Disabled, "job_list") && !slices.Contains(cfg.Disabled, "job_output") &&
+		!slices.Contains(cfg.Disabled, "job_kill")
+}
+
 func handoffHelp(cfg Config) string {
-	return fmt.Sprintf("Set background_on_timeout to continue a foreground command as a job at its timeout (default %t). "+
+	var early string
+	longest := cfg.MaxTimeout
+	if cfg.JobMaxTimeout > 0 {
+		longest = min(longest, cfg.JobMaxTimeout)
+	}
+	if cfg.canYieldBash(longest) {
+		early = fmt.Sprintf("Omit background_on_timeout for a job ID after %s if Bash is still running and its timeout fits the job limit. "+
+			"The deadline stays the same and stdin stays closed. Cancelling Bash before handoff stops it. Cancelling job_output leaves the job running. Recover its ID with job_list. ", FormatDuration(cfg.JobHandoff))
+	}
+	return early + fmt.Sprintf("Set background_on_timeout explicitly to wait until the execution timeout and then stop (false) or continue as a job (true). The default for extending the timeout is %t. "+
 		"For foreground limits under 8h, 1d or 3d it grants another 1d, 3d or 7d respectively, subject to the server's job maximum. "+
 		"At 3d and above or if the cap leaves no extra time, the command stops.", cfg.BackgroundOnTimeout)
 }
@@ -45,14 +68,14 @@ type managedCommand struct {
 	command    string
 	title      string
 	limit      time.Duration
+	yieldAfter time.Duration // initial wait for Bash, if shorter than the execution timeout
 	background bool
 	input      func(ready string) (io.Reader, error) // private native worker request
 	waitCursor bool
 }
 
-// Recording the pipe job from launch gives the same process and complete log
-// to job_output at handoff. A foreground Bash command keeps its cwd, environment
-// and closed stdin. Native workers receive their request through private stdin.
+// Explicit timeout extensions and native workers use a job log from launch.
+// Ordinary Bash calls only acquire a job ID and log if they actually yield.
 func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ...string) (result, error) {
 	m := h.jobs
 	m.prune(ctx)
@@ -67,7 +90,7 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 			m.removeFiles(id)
 		}
 	}()
-	log, err := os.OpenFile(m.path(id, ".log"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	log, err := openManagedLog(m.path(id, ".log"))
 	if err != nil {
 		return result{}, err
 	}
@@ -92,13 +115,78 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 		return result{}, err
 	}
 
-	// Only a live foreground call may stop this process on cancellation.
-	// After handoff the existing job manager owns it and enforces its expiry.
+	start := time.Now().UTC()
 	processCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
-	cmd := exec.CommandContext(processCtx, name, args...)
-	cmd.Dir, cmd.Env = o.Dir, o.Env
-	cmd.Stdin = input
-	cmd.Stdout, cmd.Stderr = log, log
+	// Waiting for a process identity or the registry lock must not delay
+	// cancellation. Detach only when the job is ready to take over.
+	unlink := context.AfterFunc(ctx, stop)
+	defer unlink()
+	p, err := h.start(processCtx, o, input, log, name, args...)
+	if err != nil {
+		stop()
+		_ = publishing.Close()
+		return result{}, err
+	}
+	j := jobMeta{ID: id, AgentSession: session.ID, Backend: "pipe", PID: p.pid, WindowsGroup: p.windowsGroup,
+		Command: h.command, Title: cleanJobTitle(h.title), Cwd: o.Dir, Started: start}
+	if h.limit > 0 {
+		deadline := start.Add(h.limit)
+		j.Deadline = &deadline
+	}
+	done := make(chan struct{})
+	var exitCode int
+	m.trackPipe(&j, startedPipe{published: func() { _ = publishing.Close() }, wait: func() int {
+		exitCode = p.wait()
+		if p.releaseGroup != nil {
+			p.releaseGroup()
+		}
+		stop()
+		return exitCode
+	}}, done)
+	if err := m.saveWith(ctx, j, os.Rename); err != nil {
+		stop()
+		<-done
+		return result{}, fmt.Errorf("recording foreground job: %w", err)
+	}
+	handoff := h.background
+	if !handoff {
+		timer := time.NewTimer(time.Until(start.Add(o.Timeout)))
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		case <-timer.C:
+			handoff = true
+		}
+	}
+	if handoff && ctx.Err() == nil {
+		if err := awaitJobReady(ctx, o.ready, done, j.Deadline); err != nil {
+			stop()
+			<-done
+			return result{}, err
+		}
+		// The command may have finished while restoring the session.
+		// Only immediate jobs always return a handle.
+		select {
+		case <-done:
+			handoff = h.background
+		default:
+		}
+		if handoff && unlink() && ctx.Err() == nil {
+			keep = true
+			return result{job: &j}, nil
+		}
+	}
+	stop()
+	<-done
+	out, err := foregroundLog(log, o.Max)
+	return result{Output: out, ExitCode: exitCode}, err
+}
+
+func (h managedCommand) start(ctx context.Context, o runOpts, input io.Reader, out *os.File, name string, args ...string) (startedPipe, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir, cmd.Env, cmd.Stdin = o.Dir, o.Env, input
+	cmd.Stdout, cmd.Stderr = out, out
 	if o.QuoteArgs {
 		quoteArgs(cmd)
 	}
@@ -109,62 +197,26 @@ func (h managedCommand) run(ctx context.Context, o runOpts, name string, args ..
 		release, err = stopProcessGroup(cmd, killGrace)
 		return err
 	}
-	start := time.Now().UTC()
+	p, err := h.jobs.startManagedPipe(ctx, cmd, out)
+	if err == nil {
+		wait := p.wait
+		p.wait = func() int {
+			code := wait()
+			release()
+			return code
+		}
+	}
+	return p, err
+}
+
+func startManagedCommand(cmd *exec.Cmd) (startedPipe, error) {
 	if err := cmd.Start(); err != nil {
-		stop()
-		_ = publishing.Close()
-		return result{}, err
+		return startedPipe{}, err
 	}
-	j := jobMeta{ID: id, AgentSession: session.ID, Backend: "pipe", PID: cmd.Process.Pid,
-		Command: h.command, Title: cleanJobTitle(h.title), Cwd: o.Dir, Started: start}
-	if h.limit > 0 {
-		deadline := start.Add(h.limit)
-		j.Deadline = &deadline
-	}
-	done := make(chan struct{})
-	m.trackPipe(&j, startedPipe{published: func() { _ = publishing.Close() }, wait: func() int {
+	return startedPipe{pid: cmd.Process.Pid, wait: func() int {
 		_ = cmd.Wait()
-		release()
-		stop()
 		return cmd.ProcessState.ExitCode()
-	}}, done)
-	if err := m.save(j); err != nil {
-		stop()
-		<-done
-		return result{}, fmt.Errorf("recording foreground job: %w", err)
-	}
-	if !h.background {
-		timer := time.NewTimer(time.Until(start.Add(o.Timeout)))
-		defer timer.Stop()
-		select {
-		case <-done:
-		case <-ctx.Done():
-		case <-timer.C:
-		}
-	}
-	// An immediate background call returns a handle even if it already
-	// finished. Foreground calls prefer an available inline result.
-	handoff := h.background
-	select {
-	case <-done:
-	default:
-		handoff = true
-	}
-	if handoff && ctx.Err() == nil {
-		if err := awaitJobReady(ctx, o.ready, done, j.Deadline); err != nil {
-			stop()
-			<-done
-			return result{}, err
-		}
-		if ctx.Err() == nil {
-			keep = true
-			return result{job: &j}, nil
-		}
-	}
-	stop()
-	<-done
-	out, err := foregroundLog(log, o.Max)
-	return result{Output: out, ExitCode: cmd.ProcessState.ExitCode()}, err
+	}}, nil
 }
 
 // The child owns its initial cursor or shell snapshot. Publish a handle
@@ -213,11 +265,11 @@ func foregroundLog(f *os.File, maxBytes int) (string, error) {
 	}
 	out := newCapWriter(maxBytes)
 	size := info.Size()
-	head := min(size, int64(out.half))
+	head := min(size, int64(out.headMax))
 	if _, err := io.Copy(out, io.NewSectionReader(f, 0, head)); err != nil {
 		return "", err
 	}
-	tail := min(size-head, int64(out.half))
+	tail := min(size-head, int64(out.tailMax))
 	if _, err := io.Copy(out, io.NewSectionReader(f, size-tail, tail)); err != nil {
 		return "", err
 	}
