@@ -161,7 +161,10 @@ func (toolCall) TableName() string { return "tool_calls" }
 // Plain paths (including directories containing '=') remain valid.
 func postgresKeyword(key string) bool {
 	switch key {
-	case "user", "password", "host", "hostaddr", "port", "dbname", "database", "service", "servicefile", "passfile", "sslmode", "sslrootcert", "sslcert", "sslkey", "connect_timeout", "application_name", "options", "target_session_attrs", "channel_binding", "search_path", "client_encoding":
+	case "user", "password", "host", "hostaddr", "port", "dbname", "database", "service", "servicefile", "passfile",
+		"sslmode", "sslrootcert", "sslcert", "sslkey", "sslcertmode", "sslnegotiation", "sslpassword", "sslsni",
+		"krbspn", "krbsrvname", "min_protocol_version", "max_protocol_version", "require_auth",
+		"connect_timeout", "application_name", "options", "target_session_attrs", "channel_binding", "search_path", "client_encoding":
 		return true
 	}
 	return false

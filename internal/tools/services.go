@@ -177,6 +177,14 @@ func parseShowBlocks(out string) []map[string]string {
 	return units
 }
 
+const noJournalEntries = "-- No entries --"
+
+func (r *registry) journalOptions() runOpts {
+	// Classify an empty grep result before the tool's output budget clips
+	// the marker. Allow either LF or CRLF from the helper.
+	return runOpts{Timeout: 60 * time.Second, Max: max(r.cfg.MaxOutput, len(noJournalEntries+"\r\n")), Sudo: r.sudo()}
+}
+
 func (r *registry) journal(ctx context.Context, in journalIn) (string, error) {
 	lines := in.Lines
 	if lines <= 0 {
@@ -221,20 +229,26 @@ func (r *registry) journal(ctx context.Context, in journalIn) (string, error) {
 	if in.Kernel {
 		args = append(args, "--dmesg")
 	}
-	res, err := run(ctx, runOpts{Timeout: 60 * time.Second, Max: r.cfg.MaxOutput, Sudo: r.sudo()}, "journalctl", args...)
+	res, err := run(ctx, r.journalOptions(), "journalctl", args...)
 	if err != nil {
 		return "", err
 	}
 	if res.TimedOut {
 		return "", errors.New("journalctl timed out after 60s: narrow the query with unit, since or lines")
 	}
+	return journalEntries(res, in.Grep)
+}
+
+func journalEntries(res result, grep string) (string, error) {
 	out := strings.TrimRight(res.Output, "\n")
-	// journalctl --grep exits 1 when nothing matched.
-	if res.ExitCode != 0 && !(res.ExitCode == 1 && in.Grep != "") {
+	// Both a grep miss and a failed query can exit 1.
+	trimmed := strings.TrimSpace(out)
+	empty := trimmed == "" || trimmed == noJournalEntries
+	if res.ExitCode != 0 && !(res.ExitCode == 1 && grep != "" && empty) {
 		return "", fmt.Errorf("journalctl exited with status %d: %s", res.ExitCode, out)
 	}
-	if out == "" {
-		out = "-- No entries --"
+	if empty {
+		out = noJournalEntries
 	}
 	return out, nil
 }
