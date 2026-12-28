@@ -20,14 +20,18 @@ Inspect a service or list services matching a state. Available in stateless and 
 When `systemctl status` or `service` reaches its 30-second limit, `service_status` marks
 the output as potentially incomplete, even if the helper returned no text.
 
+If `systemctl show` exceeds the output limit, `service_status` returns an error. Narrow
+the unit glob or raise `--max-output` to retrieve complete properties.
+
 With systemd and a unit name, the report includes available unit properties and recent status
 output. An inactive unit is a valid result. A missing unit is an error. Without a name,
 systemd returns a table of matching loaded services and a count. Invalid unit names fail
 validation before either backend runs.
 
-On hosts without systemd, gomcp tries `service --status-all` or `service <name> status` and
-reports its output and exit code, including a nonzero exit from the helper. The state and
-journal-line options apply to the systemd path.
+On hosts without systemd, gomcp tries `service --status-all` or `service <name> status`.
+When the helper completes, the report includes its output and exit code, even for a
+nonzero exit. On timeout, the warning replaces the exit code. The state and journal-line
+options apply to the systemd path.
 
 With `background: true`, the initial result is a job ID. Read the completed report or diagnostic
 with [job_output](job_output.md).

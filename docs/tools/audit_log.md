@@ -19,6 +19,9 @@ Query recorded calls and retrieve the retained result of a particular call. Avai
 
 ## Result and behavior
 
+With auditing enabled, gomcp records calls refused during shutdown even when the tool
+would normally run in the call worker.
+
 List results are ordered by descending record ID. Repeat the same filters with the footer's
 `before_id` to continue. Each page evaluates `since` relative to its request time. A record can
 age out or finish between pages. If a row exceeds the output budget, the tool can return just
@@ -32,6 +35,10 @@ records the requested tool name and a reason (`unknown tool` or `invalid tool ar
 Its arguments and the SDK validation message are omitted. In stateful mode, the record
 includes the session ID only if the arguments contain one unambiguous, well-formed
 top-level `session` field.
+
+If a worker exits before recording a result, its unfinished receipt remains searchable
+even after the audit store removes the abandoned activity file. A late result can
+still complete the receipt.
 
 An unknown record ID, disallowed host, invalid cursor or unavailable text search produces an
 error. Servers without `bash` redact sensitive arguments, output and errors unless
