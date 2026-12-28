@@ -37,7 +37,8 @@ All three HTTP settings require positive values.
 The default HTTP list contains the bind host (local interface addresses for wildcard binds),
 machine hostname, `localhost`, `127.0.0.1` and `::1`. Explicit `--allowed-hosts` replaces it.
 For a concrete IP bind, both configured and canonical IP forms are allowed.
-IPv6 headers may omit the interface zone used for binding.
+The logged URL escapes an IPv6 interface zone separator as `%25`. The Host header can
+omit the zone used for binding.
 On `/mcp`, a present Origin must be one HTTP or HTTPS origin with a listed hostname.
 Origin matching ignores one trailing DNS dot. An explicit port must be an integer from 0 to 65535.
 A disallowed Origin returns 403 before bearer authentication. Clients may omit Origin.

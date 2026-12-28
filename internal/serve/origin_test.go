@@ -3,6 +3,7 @@ package serve
 import (
 	"bufio"
 	"bytes"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -117,6 +118,27 @@ func TestScopedIPv6Listener(t *testing.T) {
 					t.Errorf("bind %s Host %s path %s got %d, want %d", addr, got.Host, path, w.Code, want)
 				}
 			}
+		}
+	}
+}
+
+func TestListenerURL(t *testing.T) {
+	for _, tc := range []struct{ bind, want string }{
+		{"[fe80::1%3]:8765", "https://[fe80::1%253]:8765/mcp"},
+		{"[fe80::1%test0]:8765", "https://[fe80::1%25test0]:8765/mcp"},
+		{"[2001:db8::1]:8765", "https://[2001:db8::1]:8765/mcp"},
+		{"127.0.0.1:8765", "https://127.0.0.1:8765/mcp"},
+	} {
+		addr, err := net.ResolveTCPAddr("tcp", tc.bind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := listenerURL("https", addr)
+		if got != tc.want {
+			t.Errorf("listenerURL(%q) = %q, want %q", tc.bind, got, tc.want)
+		}
+		if _, err := http.NewRequest(http.MethodPost, got, nil); err != nil {
+			t.Error(err)
 		}
 	}
 }

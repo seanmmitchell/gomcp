@@ -17,10 +17,10 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -123,7 +123,7 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 		scheme = "https"
 	}
 	if o.Logger != nil {
-		o.Logger.Info("serving MCP", "url", fmt.Sprintf("%s://%s/mcp", scheme, ln.Addr()))
+		o.Logger.Info("serving MCP", "url", listenerURL(scheme, ln.Addr()))
 	}
 
 	errc := make(chan error, 1)
@@ -148,6 +148,12 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 		return err
 	}
 	return nil
+}
+
+// URL.String escapes the percent sign of an IPv6 zone for use by clients.
+func listenerURL(scheme string, addr net.Addr) string {
+	u := url.URL{Scheme: scheme, Host: addr.String(), Path: "/mcp"}
+	return u.String()
 }
 
 func newHTTPServer(h http.Handler, readTimeout time.Duration) *http.Server {

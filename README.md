@@ -40,9 +40,9 @@ claude mcp add my-vm -- ssh -T -o BatchMode=yes my-vm ./gomcp
 ### Open WebUI or another HTTP client
 
 HTTP defaults to the listen host, the machine hostname and loopback names. For IP addresses,
-both the configured spelling and the displayed listener address work. Clients can omit
-an IPv6 interface zone from the Host header. A wildcard bind
-includes local interface addresses. Set `--allowed-hosts` to replace this list, including
+the Host header can use either the configured or canonical spelling. A scoped IPv6 URL
+uses `%25` before the interface zone. Clients can omit that zone from the Host header.
+A wildcard bind includes local interface addresses. Set `--allowed-hosts` to replace this list, including
 any DNS aliases or browser origins you intend to use. Supply hostnames without schemes.
 On `/mcp`, an HTTP or HTTPS Origin must have a listed hostname when present.
 Origin comparisons ignore one trailing DNS dot and accept an optional port from 0 to 65535.
