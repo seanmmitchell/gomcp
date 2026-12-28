@@ -25,3 +25,21 @@ func TestJournalGrepErrors(t *testing.T) {
 		t.Error("exit 2 succeeded")
 	}
 }
+
+func TestJournalGrepCapture(t *testing.T) {
+	for _, budget := range []int{1, 8, 16, 17, 18, 4096} {
+		r := registry{cfg: Config{MaxOutput: budget}}
+		for _, line := range []string{"-- No entries --\n", "-- No entries --\r\n", "-- No entries --\nfailed\n"} {
+			w := newCapWriter(r.journalOptions().Max)
+			_, _ = w.Write([]byte(line))
+			out, err := journalEntries(result{Output: w.String(), ExitCode: 1}, "absent")
+			if strings.Contains(line, "failed") {
+				if err == nil {
+					t.Errorf("budget %d: lost diagnostic in %q", budget, line)
+				}
+			} else if err != nil || out != "-- No entries --" {
+				t.Errorf("budget %d, %q: got %q, %v", budget, line, out, err)
+			}
+		}
+	}
+}
