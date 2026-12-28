@@ -3,7 +3,7 @@
 // Over HTTP the MCP endpoint is /mcp (stateless streamable HTTP). Every
 // request to it must carry "Authorization: Bearer <token>"; the token is
 // compared in constant time. /healthz answers "ok" without a token, for
-// load balancers and monitoring. An optional Host allow-list guards
+// load balancers and monitoring. A Host allow-list guards
 // against DNS rebinding.
 //
 // The server is stateless: a tool call runs in the request that carries
@@ -17,10 +17,10 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -29,19 +29,29 @@ import (
 	"github.com/seanmmitchell/gomcp/internal/tools"
 )
 
+const (
+	DefaultHTTPReadTimeout              = 5 * time.Minute
+	DefaultHTTPMaxConnections           = 400
+	DefaultHTTPMaxConnectionsPerSession = 40
+)
+
 // HTTPOptions configures the HTTP transport.
 type HTTPOptions struct {
-	Addr         string   // listen address, e.g. 10.0.0.5:8765
-	Token        string   // required bearer token
-	AllowedHosts []string // permitted Host header names (port ignored); empty allows any
-	TLSCert      string   // optional certificate and key files for HTTPS
-	TLSKey       string
-	Logger       *slog.Logger
+	Addr                     string   // listen address, e.g. 10.0.0.5:8765
+	Token                    string   // required bearer token
+	AllowedHosts             []string // permitted Host header names (port ignored); empty derives local names
+	TLSCert                  string   // optional certificate and key files for HTTPS
+	TLSKey                   string
+	ReadTimeout              time.Duration
+	MaxConnections           int
+	MaxConnectionsPerSession int
+	Stateful                 bool // GoMCP tool sessions are enabled
+	Logger                   *slog.Logger
 }
 
 // Stdio serves s on stdin/stdout until the client disconnects or ctx ends.
 func Stdio(ctx context.Context, s *mcp.Server) error {
-	err := s.Run(ctx, &mcp.StdioTransport{})
+	err := s.Run(ctx, stdioTransport())
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
@@ -51,6 +61,9 @@ func Stdio(ctx context.Context, s *mcp.Server) error {
 // Handler returns the HTTP handler: /mcp behind the bearer token and the
 // host check, and /healthz.
 func Handler(s *mcp.Server, o HTTPOptions) (http.Handler, error) {
+	if o.ReadTimeout < 0 || o.MaxConnections < 0 || o.MaxConnectionsPerSession < 0 {
+		return nil, errors.New("HTTP read timeout and connection limits must be positive")
+	}
 	if o.Token == "" {
 		return nil, errors.New("an HTTP server needs a bearer token")
 	}
@@ -68,12 +81,25 @@ func Handler(s *mcp.Server, o HTTPOptions) (http.Handler, error) {
 		r.Header.Set(tools.RemoteHeader, r.RemoteAddr)
 		mcpHandler.ServeHTTP(w, r.WithContext(tools.WithRequest(r.Context())))
 	})
-	mux.Handle("/mcp", bearer(o.Token, o.Logger, withRemote))
+	var calls http.Handler = withRemote
+	if o.Stateful {
+		limit := o.MaxConnectionsPerSession
+		if limit == 0 {
+			limit = DefaultHTTPMaxConnectionsPerSession
+		}
+		calls = limitSessionCalls(s, limit, calls)
+	}
+	mux.Handle("/mcp", bearer(o.Token, o.Logger, calls))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	return hosts(o.AllowedHosts, o.Logger, mux), nil
+	allowed := o.AllowedHosts
+	if len(allowed) == 0 {
+		allowed = defaultHosts(o.Addr)
+		o.Logger.Info("using default HTTP hosts", "hosts", allowed)
+	}
+	return hosts(allowed, o.Logger, mux), nil
 }
 
 // HTTP serves s over streamable HTTP until ctx ends, then shuts down
@@ -90,18 +116,15 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{
-		Handler:           h,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       2 * time.Minute,
-		// No write timeout: a bash call may run for up to a day (--max-timeout).
-	}
+	o.warnPlaintext(ln.Addr().(*net.TCPAddr).IP)
+	ln = limitConnections(ln, o.MaxConnections)
+	srv := newHTTPServer(h, o.ReadTimeout)
 	scheme := "http"
 	if o.TLSCert != "" {
 		scheme = "https"
 	}
 	if o.Logger != nil {
-		o.Logger.Info("serving MCP", "url", fmt.Sprintf("%s://%s/mcp", scheme, ln.Addr()))
+		o.Logger.Info("serving MCP", "url", listenerURL(scheme, ln.Addr()))
 	}
 
 	errc := make(chan error, 1)
@@ -126,6 +149,31 @@ func HTTP(ctx context.Context, s *mcp.Server, o HTTPOptions) error {
 		return err
 	}
 	return nil
+}
+
+// URL.String escapes the percent sign of an IPv6 zone for use by clients.
+func listenerURL(scheme string, addr net.Addr) string {
+	u := url.URL{Scheme: scheme, Host: addr.String(), Path: "/mcp"}
+	return u.String()
+}
+
+func newHTTPServer(h http.Handler, readTimeout time.Duration) *http.Server {
+	if readTimeout == 0 {
+		readTimeout = DefaultHTTPReadTimeout
+	}
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: min(10*time.Second, readTimeout),
+		ReadTimeout:       readTimeout,
+		IdleTimeout:       2 * time.Minute,
+		// No write timeout: a bash call may run for up to a day (--max-timeout).
+	}
+}
+
+func (o HTTPOptions) warnPlaintext(ip net.IP) {
+	if o.Logger != nil && o.TLSCert == "" && !ip.IsLoopback() {
+		o.Logger.Warn("HTTP bearer tokens and traffic are unencrypted on this non-loopback listener. Configure TLS or use a loopback proxy")
+	}
 }
 
 // bearer rejects requests without "Authorization: Bearer <token>".
@@ -172,6 +220,10 @@ func hosts(allowed []string, log *slog.Logger, next http.Handler) http.Handler {
 		if !slices.Contains(norm, host) {
 			log.Warn("rejected request for a host not in the allow-list", "host", r.Host, "remote", r.RemoteAddr)
 			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if r.URL.Path != "/healthz" && !validOrigin(r.Header.Values("Origin"), norm) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
 		next.ServeHTTP(w, r)
