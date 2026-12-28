@@ -100,6 +100,13 @@ asks the Go module proxy for that version, `proxy.golang.org` and
 `sum.golang.org` record it for good (`go install …@latest` picks the highest
 one).
 
+## Audit migration review
+
+For a shared PostgreSQL table, check how long each migration holds its strongest lock.
+Keep a short schema change separate from a long index build. For a concurrent index,
+plan for interrupted builds and invalid indexes before retrying. Document a maintenance
+window for any upgrade that blocks audit traffic. Preserve migrations that have shipped.
+
 ## Cutting a release
 
 1. Open a pull request from `dev` into `main` titled `Release vX.Y.Z`, with

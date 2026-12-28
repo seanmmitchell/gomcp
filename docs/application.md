@@ -263,6 +263,10 @@ the duration still has to be valid but does not filter the result.
 With auditing enabled, gomcp records calls refused during shutdown even when the tool
 would normally run in the call worker.
 
+PostgreSQL upgrades from before schema version 4 can block access to `tool_calls` during
+an index build. For shared databases, use the [owner migration procedure](../README.md#audit-log)
+and configure servers with `--audit-migrate=false` to check the schema at startup.
+
 An audit receipt records a call's start, identity and arguments, then its outcome, duration and
 retained output. A record without a result can appear as `RUNNING`, `INTERRUPTED` or `UNFINISHED`.
 SQLite requires a plain path. URI query options, `file:` and `:memory:` are unsupported.
