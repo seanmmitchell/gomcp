@@ -110,6 +110,9 @@ directory of a shell-enabled session. On Windows the file tools accept local pat
 For small output budgets, `read_file` reserves at most half for the footer. Large line
 limits can extend through the end of the file.
 
+Before appending, `write_file` checks that the opened file still matches the resolved
+target. If they differ, it refuses the append.
+
 File tools run with the service account's permissions. On Unix, use `sudo -n` through `bash`
 to inspect a root-only file. For repeated searches or paged reads, the service account can
 make a private copy in its working directory and pass the printed path to the file tools.

@@ -121,6 +121,9 @@ Stateless calls start independent shells. The file tools expand `~` and resolve 
 against the service user's home directory. Windows file tools accept local paths and refuse
 network shares, mapped network drives and device paths.
 
+Before appending, `write_file` checks that the opened file still matches the resolved
+target. If they differ, it refuses the append.
+
 In `--mode stateful`, [session_start](tools/session_start.md) allocates an ID. It is required
 on subsequent calls except for `guest_health`, `session_start` and `session_list`. With shell
 access, each session owns a workspace and resolves relative paths against its working directory.
