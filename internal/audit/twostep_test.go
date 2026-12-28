@@ -382,7 +382,7 @@ func TestPruneRespectsLiveCallLock(t *testing.T) {
 		}
 	}
 	check(tools.StateInterrupted) // receipt committed, activity lock not yet published
-	lock, err := st.lockCall(row)
+	lock, err := st.lockCall(t.Context(), row)
 	if err != nil {
 		t.Fatal(err)
 	}

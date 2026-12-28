@@ -499,6 +499,8 @@ On PostgreSQL, automatic pruning covers only the current host.
 
 When the audit store opens, gomcp also checks a limited batch of activity files
 for abandoned locks. Removing an abandoned file leaves its receipt available.
+If a worker times out waiting for cleanup, it keeps the recorded call and can still
+save its result. Other processes may see the call as `UNFINISHED` while it runs.
 
 <details>
 <summary>Audit privacy and storage failures</summary>

@@ -11,7 +11,7 @@ import (
 func TestActivityProbeAllowsWorkerCleanup(t *testing.T) {
 	st := open(t, Options{Driver: "sqlite", DSN: filepath.Join(privateDir(t), "audit.db")})
 	row := toolCall{ID: 1}
-	lock, err := st.lockCall(row)
+	lock, err := st.lockCall(t.Context(), row)
 	if err != nil {
 		t.Fatal(err)
 	}
