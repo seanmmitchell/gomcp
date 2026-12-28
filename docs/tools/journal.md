@@ -23,6 +23,8 @@ Read recent system logs under the service account's access policy. Available in 
 
 ## Result and behavior
 
+The `journal` syslog fallback rejects unit globs. Supply a literal unit name or use a host with `journalctl`.
+
 With `journal` and `grep`, exit status 1 from `journalctl` succeeds only for empty output
 or the standard `-- No entries --` marker. Other diagnostics return a tool error.
 

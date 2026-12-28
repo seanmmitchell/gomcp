@@ -125,6 +125,8 @@ sockets section. A successful fallback still supplies the listing.
 If `systemctl show` exceeds the output limit, `service_status` returns an error. Narrow
 the unit glob or raise `--max-output` to retrieve complete properties.
 
+The `journal` syslog fallback rejects unit globs. Supply a literal unit name or use a host with `journalctl`.
+
 With `journal` and `grep`, exit status 1 from `journalctl` succeeds only for empty output
 or the standard `-- No entries --` marker. Other diagnostics return a tool error.
 

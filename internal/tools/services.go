@@ -217,7 +217,7 @@ func (r *registry) journal(ctx context.Context, in journalIn) (string, error) {
 		}
 	}
 	if !have("journalctl") {
-		return r.syslog(ctx, in, lines)
+		return r.syslog(ctx, in, lines, "/var/log/syslog", "/var/log/messages")
 	}
 	// Values go in --opt=value form so none can be read as another option.
 	args := []string{"--no-pager", "-o", "short-iso", "-n", strconv.Itoa(lines)}
@@ -267,9 +267,12 @@ func journalEntries(res result, grep string) (string, error) {
 }
 
 // syslog is the journal fallback for hosts without journald.
-func (r *registry) syslog(ctx context.Context, in journalIn, lines int) (string, error) {
+func (r *registry) syslog(ctx context.Context, in journalIn, lines int, paths ...string) (string, error) {
+	if strings.ContainsAny(in.Unit, "*?[") {
+		return "", errors.New("unit globs require journalctl. Use a literal unit name for syslog")
+	}
 	var path string
-	for _, p := range []string{"/var/log/syslog", "/var/log/messages"} {
+	for _, p := range paths {
 		if _, err := os.Stat(p); err == nil {
 			path = p
 			break
